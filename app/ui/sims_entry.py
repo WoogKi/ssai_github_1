@@ -69,6 +69,7 @@ def _panel_sidebar() -> Dict[str, str]:
         "재고관리",
         "입출고/명세서/재고",
         "입출금 관리",
+        "거래관리",
         "분석/KPI",
         "KPIS",
     ]
@@ -236,6 +237,8 @@ def _panel_sidebar() -> Dict[str, str]:
             return "분석/KPI"
         if cat == "KPIS":
             return "KPIS"
+        if cat == "거래관리":
+            return "거래관리"
         if cat == "입출금":
             return "입출금 관리"
 
@@ -376,6 +379,10 @@ def _panel_sidebar() -> Dict[str, str]:
             category = "입출금"
             action = st.selectbox("작업선택", list(menu_actions(
                 business_group="입출금 관리", target="입출금")), key="__sims_action_payment")
+        elif business_group == "거래관리":
+            category = "거래관리"
+            action = st.selectbox("기준 원본 및 작업", list(menu_actions(
+                business_group="거래관리", target="거래관리")), key="__sims_action_transaction")
 
         elif business_group == "KPIS":
             category = "KPIS"

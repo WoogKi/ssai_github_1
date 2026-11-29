@@ -309,7 +309,7 @@ HOSPITAL_ORDER_CALCULATION = ErpTableFeatureSpec(
 )
 
 def _payment_features():
-    from app.sims.meta.rddbc_payment_meta import PRIMARY_KEYS, TITLES, detail_spec
+    from app.sims.meta.rddbc_payment_meta import PRIMARY_KEYS, TITLES, REPORT_TITLES, detail_spec, report_filter_labels
 
     def filters(table):
         spec = detail_spec(table, "")
@@ -327,7 +327,19 @@ def _payment_features():
             view_function=f"app.sims.views.rddbc_payment_views.view_rddbc{table}",
             payload_key=f"__io{table}_last_payload", nlq_period_policy="calendar_month",
         ),), menu_business_group="입출금 관리", menu_target="입출금", scope_bound=True,
-    ) for table in TITLES)
+    ) for table in TITLES) + tuple(ErpTableFeatureSpec(
+        table_key=key, source_table="dbo.Rddbc"+key[-3:], category="거래관리", required_permission="IO_READ",
+        primary_key=PRIMARY_KEYS[key[-3:]], filters=filters(key[-3:]) + tuple(
+            ErpFilterSpec(k, label, "Rd"+key[-3:-1]+"_Maturit_YyMmDd" if k in ("maturity_from","maturity_to") else label,
+                          "date" if k in ("maturity_from","maturity_to") else "char")
+            for k,label in report_filter_labels(key).items()),
+        actions=(ErpTableActionSpec(action=title, aliases={"link320":("어음 연계 조회",),"link330":("담보 연계 조회",)}.get(key,()), mode="detail",
+            service_function=f"app.services.transaction_reports.get_{key}_result",
+            export_function=f"app.services.transaction_reports.get_{key}_export_df",
+            view_function=f"app.sims.views.rddbc_payment_views.view_{key}",
+            payload_key=f"__{key}_last_payload", nlq_period_policy="as_of" if key.startswith("due") else "calendar_month"),),
+        menu_business_group="거래관리", menu_target="거래관리", scope_bound=True,
+    ) for key,title in REPORT_TITLES.items())
 
 
 ERP_TABLE_FEATURES: tuple[ErpTableFeatureSpec, ...] = (RDDBC070, RDDBC230, RDDBC170_RDDBC180, ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION) + _payment_features()
@@ -455,7 +467,7 @@ def registry_completeness_errors() -> list[str]:
         if not action.payload_key:
             errors.append(f"missing payload key: {action.action}")
         if action.nlq_period_policy not in {"list_detail", "explicit_only"} and not (
-            feature.scope_bound and action.nlq_period_policy == "calendar_month"
+            feature.scope_bound and action.nlq_period_policy in {"calendar_month","as_of"}
         ):
             errors.append(f"unsupported NLQ period policy: {action.action}")
     return errors

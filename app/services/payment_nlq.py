@@ -10,7 +10,7 @@ from app.services.erp_table_query_service import (
     calendar_month_period,
     normalize_detail_params,
 )
-from app.sims.meta.rddbc_payment_meta import TITLES
+from app.sims.meta.rddbc_payment_meta import ACTION_TITLES, NOTE_BUSINESS_CODES, REPORT_TITLES, TITLES
 from app.services.io_nlq import NLQ_PERIOD_CLAUSE, match_nlq_period_prefix, resolve_nlq_period_clause
 
 _DOMAIN = {"입출금": "310", "입금": "310", "출금": "310", "어음": "320", "담보": "330"}
@@ -48,6 +48,14 @@ _MONEY = rf"-?{_NUMBER}(?:\s*(?:천만|억|만|천)(?:\s*{_NUMBER})?)*\s*원?"
 _DAY = r"(?:\d{4}-\d{2}-\d{2}|\d{8})"
 _END = r"(?=\s|$)"
 _BAD = "업무·조회조건 또는 집계 기준을 확인해 주세요. 조회하지 않았습니다."
+_REPORT_ANCHOR = re.compile(r"(?<![가-힣\w])(?:(입출금|어음|담보)\s*(만기\s*(?:현황|조회)|연계\s*(?:조회|현황)|이력(?:\s*조회)?)"
+                            r"|(?:연결된|연계된)\s*(입출금|어음|담보)|거래\s*연계\s*조회"
+                            r"|(입출금|어음|담보)의\s*(?:연결|관련)\s*(입출금|어음|담보)\s*건수)(?:을|를)?(?=\s|$|[?!.])")
+
+
+def _report_id(match):
+    table = _DOMAIN.get(match[1] or match[3] or match[4], "320")
+    return ("due" if (match[2] or "").startswith("만기") else "link")+table
 
 
 def _alternatives(words):
@@ -72,12 +80,16 @@ def _field_hint(spec, key):
     return ConditionHint(f'{spec["filter_labels"][key]} 조건: {form[kind]}')
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=8)
 def contract(table):
     from importlib import import_module
     from app.ui.current_table_followups.generic import _group_aliases
 
-    spec = import_module(f"app.services.rddbc{table}_service").SPEC
+    if table in REPORT_TITLES or table=="link310":
+        from app.services.transaction_reports import report_spec
+        spec = report_spec(table)
+    else:
+        spec = import_module(f"app.services.rddbc{table}_service").SPEC
     labels, groups, roles = {}, {}, {}
     for k, (_, kind, _) in spec["filters"].items():
         label = spec["filter_labels"][k].replace("거레처", "거래처")
@@ -98,7 +110,15 @@ def contract(table):
         if col in groups.values():
             groups[term] = col
     groups.update({"업무구분": spec["category_label"], "거래처": "거래처명"})
-    if table == "310":
+    groups.update({dim: dim for dim in spec.get("dimensions", ())})
+    groups["담당자"] = spec["filter_labels"]["vendor_staff_name"]
+    if table.startswith("due"):
+        groups.update({"월": "만기월","만기상태":"만기 상태"})
+    if table in REPORT_TITLES or table=="link310":
+        labels["순번"] = "note_seq"
+    if table == "link330":
+        labels.update({"담보번호":"note_no","담보번호순번":"note_seq","담보순번":"note_seq"})
+    if table.endswith("310"):
         groups.update(
             {
                 "담당자": "거래처 담당자명",
@@ -107,13 +127,13 @@ def contract(table):
                 "입금/출금": "입금/출금 구분",
             }
         )
-    if table == "330":
+    if table.endswith("330"):
         groups["여수신구분"] = "여수신구분"
     for r in spec["dates"]:
         roles.update(dict.fromkeys(_ROLE_LABELS[r], r))
     for term in ("일자", "월", "연도", "요일"):
-        groups[term] = term
-    if table == "310":
+        groups.setdefault(term, term)
+    if table.endswith("310"):
         labels["구분코드"] = "flow_code"
     return spec, labels, {k.replace(" ", ""): v for k, v in groups.items()}, roles
 
@@ -134,9 +154,53 @@ def _separate_role(text):
     return pattern.sub(lambda m: m[0] if any(a <= m.start() < b for a, b in protected) else m[0] + " ", text)
 
 
+_NOTE_KIND = _alternatives(NOTE_BUSINESS_CODES)
+_PLEDGE_KIND = r"부동산|보증보험|지불보증|유가증권|채권|현금"
+_BUSINESS_NOUN = re.compile(
+    rf"(?<![가-힣\w])(?P<qual>미도래|만기)?\s*(?:(?P<note>{_NOTE_KIND})|"
+    rf"(?P<kind>{_PLEDGE_KIND}|어음(?=\s*담보))(?:\s*(?P<pledge>담보))?|(?P<side>제공|수취)\s*담보|"
+    r"(?P<base>어음|담보))(?:(?P<due_tail>\s+만기\s*(?:현황|조회))|(?P<status>\s*현황))?(?=조회|\s|$|[?!.])"
+)
+
+
+def _business_terms(text):
+    if not _BUSINESS_NOUN.search(text) and not re.match(r"어음\s*번호",text):
+        return text
+    protected = [m.span() for p in (_QUOTE, _ownership_slots()) for m in p.finditer(text)]
+
+    def expand(m):
+        if any(a < m.end() and m.start() < b for a,b in protected):
+            return m[0]
+        qual,kind,side = m["qual"],m["kind"],m["side"]
+        if kind and not (qual or m["pledge"]):
+            return m[0]
+        domain = m["base"] or ("어음" if m["note"] else "담보")
+        if not (qual or kind or side or m["note"] or m["status"]):
+            return m[0]
+        # Keep explicit ordinary date-role lookup ("다음달 만기 어음 조회").
+        basic_date = qual=="만기" and m["base"] and re.match(r"\s*조회",text[m.end():])
+        if basic_date:
+            return "만기 "+domain+" "
+        action = domain+" 만기현황" if qual or m["due_tail"] else domain
+        terms = (("기간 내 " if qual=="미도래" else "")+action)
+        if m["note"]:
+            terms+=" 입출금구분코드 "+NOTE_BUSINESS_CODES[re.sub(r"\s+","",m["note"])]
+        if kind:
+            terms+=" 담보종류명 "+kind
+        if side:
+            terms+=" 여수신구분 "+{"제공":"1","수취":"2"}[side]
+        return terms+" "
+
+    # Already canonical report names must not consume the next business noun.
+    text = _BUSINESS_NOUN.sub(expand,text)
+    if re.fullmatch(r"어음\s*번호\s+[^\s]+\s+(?:조회|검색)",text.strip()):
+        text="어음 "+text
+    return text.strip()
+
+
 def match_payment(text):
-    raw = _separate_role(str(text or "").strip())
-    if not _ANCHOR.search(raw) and not re.search(
+    raw = _separate_role(_business_terms(str(text or "").strip()))
+    if not _ANCHOR.search(raw) and not _REPORT_ANCHOR.search(raw) and not re.search(
         r"(?:담보종류|어음번호분류|어음구분)(?:명)?별\s+집계", raw
     ):
         return None
@@ -153,6 +217,10 @@ def match_payment(text):
         or re.search(r"(?i)(?<![A-Za-z0-9_])KPIS(?![A-Za-z0-9_])", raw)
     ):
         return None
+    report = _REPORT_ANCHOR.search(scrub)
+    if report:
+        key = _report_id(report)
+        return key if key in REPORT_TITLES else None
     found = []
     for m in _ANCHOR.finditer(scrub):
         before = scrub[: m.start()].rstrip(" :=")
@@ -164,7 +232,7 @@ def match_payment(text):
     if found:
         return found[0]
     # A unique, explicitly grouped business role may own a source request.
-    m = re.fullmatch(r"(담보종류|어음번호분류)(?:명)?별\s+집계[?]?", scrub)
+    m = re.fullmatch(r"(?:거래처(?:명)?별\s+)?(담보종류|어음번호분류)(?:명)?별\s+집계[?]?", scrub)
     return {"담보종류": "330", "어음번호분류": "320"}[m[1]] if m else None
 
 
@@ -190,6 +258,9 @@ def revision(text):
     raw = re.sub(r"^(?:(?:입출금|입금|출금|어음|담보)\s+)?같은\s*조건으로\s*", "", raw)
     if raw == "다시 조회":
         return ""
+    m = re.fullmatch(r"(.+?)만\s*다시\s*조회", raw)
+    if m:
+        return m[1]
     m = re.fullmatch(r"(입금|출금)만\s*보여\s*줘", raw)
     if m:
         return m[1]
@@ -206,6 +277,10 @@ def is_detail_edit(table, phrase):
     if not phrase or phrase in ("입금", "출금") or match_nlq_period_prefix(phrase):
         return True
     _, fields, _, dates = contract(table)
+    if table.startswith("due") and re.match(r"(?:전체|만기|기준일|미도래|경과|당일|수취|지급|제공)", phrase):
+        return True
+    if table in {"link320","link330"} and re.fullmatch(r"수취|제공|지급",phrase):
+        return True
     return bool(
         re.match(
             r"(" + _alternatives(set(fields) | set(dates)) + r")(?=\s|[:=]|$)", phrase
@@ -239,10 +314,25 @@ def _money(raw):
 
 def parse_payment(text, table, *, today, previous=None):
     """Consume every token. Only normalized service input and a bounded operation leave here."""
-    spec, labels, groups, roles = contract(table)
-    terms = labels
-    raw = _separate_role(text.strip().rstrip("?!")).strip()
+    raw = _separate_role(_business_terms(text.strip().rstrip("?!"))).strip()
     base = dict(previous or {})
+    detail = base.get("detail_source")
+    if table in ("link320","link330"):
+        part = re.search(r"(?<!\S)관련\s+(입출금|어음|담보)\s+상세$", raw)
+        if part and not any(m.start() <= part.start() < m.end() for m in _QUOTE.finditer(raw)):
+            detail = _DOMAIN[part[1]]
+            raw = raw[:part.start()].rstrip()
+    physical = "link"+detail if detail else table
+    spec, labels, groups, roles = contract(physical)
+    if detail and table=="link330":
+        labels = {**labels,"담보번호":"note_no","담보번호순번":"note_seq"}
+    terms = labels
+    report = table in REPORT_TITLES
+    due = table.startswith("due")
+    as_of = None
+    related = dict(base.get("related", {}))
+    related_patch = {}
+    needs_exact_key = False
     filters, patch, groups_used = dict(base.get("filters", {})), {}, []
     role = period = direction = rank = metric = None
     aggregate = False
@@ -266,6 +356,77 @@ def parse_payment(text, table, *, today, previous=None):
         return m
 
     while raw:
+        if due and pop(r"전체(?:\s*만기기간)?" + _END):
+            base["maturity_window"] = "all"
+            base.pop("date_from",None)
+            base.pop("date_to",None)
+            for k in ("maturity_from","maturity_to","maturity_status","maturity_month"):
+                if k not in patch:
+                    filters.pop(k,None)
+            continue
+        if report:
+            action = pop(_REPORT_ANCHOR.pattern)
+            if action:
+                if _report_id(action) != table:
+                    raise ValueError(_BAD)
+                has_domain = True
+                if action[3]:
+                    set_filter("link_status","연결")
+                    needs_exact_key = True
+                if action[4] and action[4]==action[5]:
+                    raise ValueError(_BAD)
+                if action[5]:
+                    metric = "고유 관련 "+action[5]+" 건수"
+                continue
+            if re.match(r"등록\s+",raw) and period and not due:
+                pop(r"등록\s+")
+                role = "Add_Date"
+                continue
+            if not due:
+                m = pop(r"""관련\s*(원본|거래처코드|담당자코드|거래처명|담당자명|시작일|종료일)\s+("[^"]+"|'[^']+'|[^\s]+)""" + _END)
+                if m:
+                    k={"원본":"table","거래처코드":"vendor","담당자코드":"staff","거래처명":"vendor_name",
+                       "담당자명":"staff_name","시작일":"from","종료일":"to"}[m[1]]
+                    value=m[2].strip("'\u0022")
+                    value = _DOMAIN.get(value, value) if k=="table" else value
+                    if k in related_patch and related_patch[k] != value:
+                        raise ValueError(_BAD)
+                    related_patch[k] = value
+                    continue
+            if due:
+                if pop(r"(?:만기\s*)?기간\s*내(?:만)?" + _END):
+                    set_filter("maturity_status", "기간 내")
+                    continue
+                m = pop(r"(?:만기\s*)?(미도래|당일|경과|만기일\s*미등록|미등록|날짜\s*확인\s*필요)(?:만)?" + _END)
+                if m:
+                    v=m[1].replace(" ","")
+                    set_filter("maturity_status", ("만기일 미등록" if "미등록" in v else "날짜 확인 필요"
+                               if v=="날짜확인필요" else "만기 "+v))
+                    continue
+                m = pop(r"기준일(?:을)?\s+")
+                if m:
+                    span=match_nlq_period_prefix(raw)
+                    if not span:
+                        raise ValueError(_BAD)
+                    lo,hi=resolve_nlq_period_clause(span,today=today)
+                    if lo!=hi or (as_of and as_of!=lo):
+                        raise ValueError(_BAD)
+                    as_of=lo
+                    raw=raw[span.end():].lstrip()
+                    continue
+            if "side" in spec["filters"] and (m := pop(r"(수취|지급|제공)(?:만)?" + _END)):
+                set_filter("side",m[1])
+                continue
+            if pop(r"담당자\s+미등록"+_END):
+                set_filter("staff_registration","미등록")
+                continue
+        if physical.endswith("330"):
+            if m := pop(r"(제공|수취)(?:만)?" + _END):
+                set_filter("offer_kind", {"제공":"1", "수취":"2"}[m[1]])
+                continue
+            if m := pop(r"(" + _PLEDGE_KIND + r")(?:만)?" + _END):
+                set_filter("collateral_kind_name", m[1])
+                continue
         if "amount_from" in patch or "amount_to" in patch:
             bound = pop(r"(" + _MONEY + r")\s*(이상|이하|초과|미만)" + _END)
             if bound:
@@ -275,7 +436,7 @@ def parse_payment(text, table, *, today, previous=None):
                     n + int(bound[2] == "초과") - int(bound[2] == "미만"),
                 )
                 continue
-        m = pop(r"(" + _alternatives(groups) + r")\s*별" + _END)
+        m = pop(r"(" + _alternatives(groups) + r")\s*별" + (r"(?:로)?" if report else "") + _END)
         if m:
             col = groups[re.sub(r"\s+", "", m[1])]
             if not col or col in groups_used:
@@ -318,13 +479,37 @@ def parse_payment(text, table, *, today, previous=None):
                 raise ValueError(_BAD)
             role = resolved_role
             continue
+        if due:
+            raw = re.sub(r"^(\d{1,2})월\s*(\d{1,2})일(?=\s|$)",
+                         lambda x: f"{today.year:04}-{int(x[1]):02}-{int(x[2]):02}", raw)
         m = match_nlq_period_prefix(raw)
         if m:
             raw = raw[m.end():].lstrip()
             try:
+                if due and m["open"]:
+                    lo,_ = resolve_nlq_period_clause(match_nlq_period_prefix(m["first"]),today=today)
+                    set_filter("maturity_from",lo)
+                    pop(r"만기(?:인)?"+_END)
+                    continue
                 p = resolve_nlq_period_clause(m, today=today, rolling_month_start=calendar_month_period(today)[0])
             except ValueError:
                 raise ConditionHint("조회기간을 확인해 주세요. 예: 최근 한 달, 지난달, YYYY-MM-DD.") from None
+            if due and pop(r"기준"+_END):
+                if p[0]!=p[1] or (as_of and as_of!=p[0]):
+                    raise ValueError(_BAD)
+                as_of=p[0]
+                continue
+            if due and pop(r"이후(?:\s+만기(?:인)?)?"+_END):
+                if p[0]!=p[1]:
+                    raise ValueError(_BAD)
+                set_filter("maturity_from",p[0])
+                continue
+            if due and pop(r"초과(?:\s+만기(?:인)?)?"+_END):
+                from datetime import date, timedelta
+                if p[0]!=p[1]:
+                    raise ValueError(_BAD)
+                set_filter("maturity_from",(date.fromisoformat(p[0])+timedelta(days=1)).strftime("%Y%m%d"))
+                continue
             if period and p != period:
                 raise ValueError(_BAD)
             period = p
@@ -359,7 +544,7 @@ def parse_payment(text, table, *, today, previous=None):
                 "integer": r"(-?\d+(?:\s*~\s*-?\d+)?)",
                 "date": r"(" + _DAY + r")",
             }.get(kind, r"""('[^']+'|"[^"]+"|[^\s'":=]+)""")
-            v = pop(pattern + _END)
+            v = pop(pattern + (r"(?:에)?" if report and key=="note_seq" else "") + _END)
             if not v:
                 raise _field_hint(spec, key)
             value = v[1]
@@ -383,7 +568,7 @@ def parse_payment(text, table, *, today, previous=None):
             continue
         m = pop(r"(입출금|입금|출금|담보|어음)(?:만)?" + _ACTION_END)
         if m:
-            if _DOMAIN[m[1]] != table:
+            if _DOMAIN[m[1]] != table[-3:]:
                 raise ValueError(_BAD)
             d = {"입금": "receipt", "출금": "payment"}.get(m[1])
             if d and direction and direction != d:
@@ -414,6 +599,12 @@ def parse_payment(text, table, *, today, previous=None):
             filters.pop("amount_from", None)
             filters.pop("amount_to", None)
     filters.update(patch)
+    if needs_exact_key and (not filters.get("note_no") or filters.get("note_seq") is None or
+                            isinstance(filters.get("note_seq"), (tuple, list))):
+        raise ConditionHint("연결 상세는 어음번호와 순번을 함께 지정해 주세요.")
+    if related_patch.get("table", related.get("table")) != related.get("table"):
+        related.clear()
+    related.update(related_patch)
     if "amount" in filters and not filters.get("amount_from", -(10**18)) <= filters[
         "amount"
     ] <= filters.get("amount_to", 10**18):
@@ -426,22 +617,39 @@ def parse_payment(text, table, *, today, previous=None):
     }
     if role:
         args["date_role"] = role
+    if due and (period or {"maturity_from","maturity_to"} & patch.keys()):
+        args.pop("date_from",None)
+        args.pop("date_to",None)
+        for bound in ("maturity_from","maturity_to"):
+            if bound not in patch:
+                filters.pop(bound,None)
     if period:
+        args.pop("maturity_window",None)
         args["date_from"], args["date_to"] = period
     try:
-        args = normalize_detail_params(spec, args, today=today)
+        if report:
+            from app.services.transaction_reports import normalize_report
+            if detail:
+                args["detail_source"] = detail
+            if related:
+                args["related"]=related
+            if as_of:
+                args["as_of"]=as_of
+            _, args = normalize_report(table,args,today=today)
+        else:
+            args = normalize_detail_params(spec, args, today=today)
     except ValueError:
         if len(patch) == 1 and not direction:
             raise _field_hint(spec, next(iter(patch))) from None
         fields = "·".join(spec["filter_labels"][k] for k in patch)
         raise ConditionHint((fields or "조회기간") + " 조건의 형식, 범위와 조건 간 일치 여부를 확인해 주세요.") from None
     if metric in ("입금금액", "출금금액") and (
-        table != "310"
+        not physical.endswith("310")
         or args["direction"] == {"출금금액": "receipt", "입금금액": "payment"}[metric]
     ):
         raise ValueError(_BAD)
     if (
-        table == "310"
+        physical.endswith("310")
         and rank
         and groups_used
         and metric not in ("입금금액", "출금금액", "건수")
@@ -459,19 +667,22 @@ def parse_payment(text, table, *, today, previous=None):
             ],
         )
     )
+    default_period = "future_calendar_month" if due else "calendar_month"
+    automatic = (args.get("maturity_window")=="default" if due else
+                 bool(args.get("date_from") and args.get("date_to"))) and not period and not previous
     return {
-        "action": TITLES[table],
+        "action": ACTION_TITLES[table],
         "params": args,
         "operation": operation,
         "period_policy": {
             "action_class": "list_detail",
-            "default_policy": "calendar_month",
-            "explicit_period_present": bool(period),
-            "auto_applied": not period and not previous,
+            "default_policy": default_period,
+            "explicit_period_present": bool(period or {"maturity_from","maturity_to"} & patch.keys()),
+            "auto_applied": automatic,
             "policy_reason": "explicit"
             if period
             else "retained"
             if previous
-            else "calendar_month",
+            else default_period if automatic else "filter_scope",
         },
     }

@@ -2,7 +2,7 @@
 from app.services.erp_table_query_service import normalize_detail_params, read_detail_result
 from app.sims.meta.rddbc_payment_meta import detail_spec
 
-SPEC = detail_spec("320", "어음구분명")
+SPEC = detail_spec("320", "입출금구분명")
 
 
 def normalize_rddbc320_params(params=None, *, today=None):

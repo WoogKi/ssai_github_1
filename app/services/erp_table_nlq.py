@@ -702,7 +702,7 @@ def resolve_registered_erp_table_nlq(
     from app.services.payment_nlq import match_payment, parse_payment
     table = detail_table or match_payment(text)
     if table:
-        from app.sims.meta.rddbc_payment_meta import TITLES
+        from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
         try:
             plan = parse_payment(text, table, today=today or kst_today(), previous=previous_params)
         except ValueError as exc:

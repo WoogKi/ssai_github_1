@@ -201,10 +201,12 @@ def build_feature_result(
 
 
 
-def calendar_month_period(today=None):
+def calendar_month_period(today=None, *, forward=False):
     today = today or date.today()
-    year, month = (today.year - 1, 12) if today.month == 1 else (today.year, today.month - 1)
-    return date(year, month, min(today.day, monthrange(year, month)[1])), today
+    year, index = divmod(today.year * 12 + today.month - 1 + (1 if forward else -1), 12)
+    month = index + 1
+    edge = date(year, month, min(today.day, monthrange(year, month)[1]))
+    return (today, edge) if forward else (edge, today)
 
 
 def query_scope(permission, *, expected=None, export=False, fresh=True):
@@ -281,12 +283,18 @@ def normalize_detail_params(spec, raw, *, today=None):
                             "_display_context", "display_top", "top"}
     if unknown:
         raise ValueError("지원하지 않는 조회조건입니다.")
-    if ("date_from" in raw) != ("date_to" in raw):
+    if bool(raw.get("date_from")) != bool(raw.get("date_to")):
         raise ValueError("시작일과 종료일을 함께 입력해 주세요.")
     start, end = calendar_month_period(today)
     role = raw.get("date_role", spec["dates"][0])
-    start, end = _day(raw.get("date_from", start)), _day(raw.get("date_to", end))
-    if role not in spec["dates"] or start > end:
+    requested = raw.get("filters", {})
+    optional = spec.get("optional_period") or (isinstance(requested, dict) and
+        str(requested.get(spec.get("number_period_key")) or "").strip())
+    if optional and not raw.get("date_from") and not raw.get("date_to"):
+        start = end = None
+    else:
+        start, end = _day(raw.get("date_from", start)), _day(raw.get("date_to", end))
+    if role not in spec["dates"] or (start and start > end):
         raise ValueError("조회 기준일 또는 날짜 범위를 확인해 주세요.")
     values = {}
     filters = raw.get("filters", {})
@@ -335,22 +343,31 @@ def normalize_detail_params(spec, raw, *, today=None):
             "direction": direction, "filters": values}
 
 
+def literal_name_pattern(value):
+    return like_value(value.replace("[", "[[]").replace("%", "[%]").replace("_", "[_]"))
+
+
 def build_detail_select(spec, params, *, missing=()):
     from app.db.schema_map import SCHEMA
     limits = registered_query_limits(params)
     limit = min(limits.source_top, limits.export_limit_rows)
     day = spec["date_columns"][params["date_role"]]
-    clauses, args = [f"S.[{day}] BETWEEN ? AND ?"], [params["date_from"], params["date_to"]]
+    clauses, args = [], list(spec.get("join_args", ()))
+    if params.get("date_from") and params.get("date_to"):
+        clauses.append(spec.get("period_expr", f"S.[{day}]") + " BETWEEN ? AND ?")
+        args.extend((params["date_from"], params["date_to"]))
+    elif not (spec.get("optional_period") or params["filters"].get(spec.get("number_period_key"))):
+        raise ValueError("조회기간을 확인해 주세요.")
+    clauses.extend(spec.get("required_clauses", ()))
     for key, value in sorted(params["filters"].items()):
         expr, kind, _ = spec["filters"][key]
         if isinstance(value, tuple):
             clauses.append(expr + " BETWEEN ? AND ?")
             args.extend(value)
-        elif kind == "name":
+        elif kind == "name" or key in spec.get("literal_contains", ()):
             # MSSQL LIKE metacharacters in a name are data, not search operators.
-            literal = value.replace("[", "[[]").replace("%", "[%]").replace("_", "[_]")
             clauses.append(expr + " LIKE ?")
-            args.append(like_value(literal))
+            args.append(literal_name_pattern(value))
         else:
             operator = " >= ?" if key.endswith("_from") else " <= ?" if key.endswith("_to") else " LIKE ?" if kind == "text" else " = ?"
             clauses.append(expr + operator)
@@ -362,7 +379,7 @@ def build_detail_select(spec, params, *, missing=()):
                else f"S.[{f.column}]" for f in spec["fields"]] + list(spec["extra_select"])
     order = ", ".join(f"S.[{k}]" for k in spec["pk"])
     sql = (f"SELECT TOP ({limit+1}) " + ", ".join(columns) + " FROM " + SCHEMA["tables"][spec["table"]]
-           + " S " + " ".join(spec["joins"]) + " WHERE " + " AND ".join(clauses) + " ORDER BY " + order)
+           + " S " + " ".join(spec["joins"]) + (" WHERE " + " AND ".join(clauses) if clauses else "") + " ORDER BY " + order)
     return sql, tuple(args), limit, limits.display_top
 
 
@@ -408,6 +425,10 @@ def read_detail_result(spec, params, *, export=False, expected_scope=None):
     if len(frame) > limit:
         raise ValueError(f"조회 상한 {limit:,}건을 초과했습니다. 조회조건을 좁혀 주세요.")
     _stage("source_keys")
+    for check in spec.get("cardinality_checks", ()):
+        if check not in frame or frame[check].gt(1).any():
+            raise ValueError("대응 원본의 연결키가 유일하지 않아 결과를 게시하지 않습니다.")
+        frame = frame.drop(columns=[check])
     if (not set(f.column for f in spec["fields"]).issubset(frame.columns)
             or not frame.columns.is_unique or frame[list(spec["pk"])].isna().any().any()
             or frame.duplicated(list(spec["pk"])).any()):
@@ -428,7 +449,11 @@ def read_detail_result(spec, params, *, export=False, expected_scope=None):
     if export:
         return full
     business_day = labels[spec["date_columns"][params["date_role"]]]
-    criteria = [f'{business_day}: {params["date_from"]} ~ {params["date_to"]}']
+    criteria = list(spec.get("criteria", ()))
+    if spec["table"]=="rddbc330":
+        criteria.append("어음번호 열: 담보 관리번호 (어음 담보에서만 어음번호)")
+    if params.get("date_from") and params.get("date_to"):
+        criteria.append(f'{business_day}: {params["date_from"]} ~ {params["date_to"]}')
     if params["direction"] != "all":
         criteria.append("입금" if params["direction"] == "receipt" else "출금")
     criteria.extend(f"{spec['filter_labels'][k]}: {v}" for k, v in params["filters"].items())
@@ -441,11 +466,15 @@ def read_detail_result(spec, params, *, export=False, expected_scope=None):
     meta = out["meta"]
     meta.update(query_scope=scope, exact_columns=[f.label for f in spec["fields"] if f.kind == "decimal"],
                 integer_columns=[f.label for f in spec["fields"] if f.kind == "smallint"],
-                date_columns=[f.label for f in spec["fields"] if f.size == 8 and f.kind == "char"],
+                date_columns=[f.label for f in spec["fields"] if f.size == 8 and f.kind == "char"] + list(spec.get("extra_date_labels", ())),
                 analysis_roles={"date": business_day, "amount": spec["amount_label"], "vendor": "거래처명",
+                                "related_counts": spec.get("related_counts", {}),
+                                "relation_keys": spec.get("relation_keys", ()),
+                                "time_dimensions": {"month": "만기월"} if "만기월" in spec.get("dimensions", ()) else {},
                                 "category": spec["category_label"],
                                 "staff": spec["filter_labels"].get("vendor_staff_name", ""),
                                 "aliases": spec.get("group_aliases", {}),
+                                "literal_codes": spec.get("literal_codes", {}),
                                 "code_aliases": spec.get("code_aliases", {}),
                                 "staff_keys": spec.get("staff_keys", {}),
                                 "codes": [spec["filter_labels"][key] for key, (_, kind, _) in spec["filters"].items()
@@ -453,10 +482,12 @@ def read_detail_result(spec, params, *, export=False, expected_scope=None):
                                 "distinct_terms": spec.get("distinct_terms", {}),
                                 "dimensions": [spec["filter_labels"][key] for key, (_, kind, _) in spec["filters"].items()
                                                if kind == "name" and spec["filter_labels"][key] in full]
-                                              + [col for col in ("여수신구분", "입금/출금 구분") if col in full],
+                                              + [col for col in ("여수신구분", "입금/출금 구분", *spec.get("dimensions", ())) if col in full],
                                 "split": "입금/출금 구분" if spec["direction_sql"] else "",
                                 "split_values": ["입금", "출금"] if spec["direction_sql"] else []},
                 pinned_columns=list(spec["leading"][:2]), query_summary=summary,
                 row_count_total=len(full), row_count=len(full), displayed_rows=len(shown), row_count_display=len(shown),
                 export_row_count=len(full), full_source_verified=True, source_table=spec["table"])
+    if "related_counts" in spec:
+        meta["unrestricted_link_counts"] = not (params.get("related") or params.get("detail_source"))
     return out

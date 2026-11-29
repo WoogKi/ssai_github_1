@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-BOOK = ROOT / "docs/NLQ 정리 20261128.xlsx"
+BOOK = ROOT / "docs/NLQ 정리 20261129.xlsx"
+PREVIOUS_BOOK = BOOK.with_name("NLQ 정리 20261128.xlsx")
 MONTH = ("20261028", "20261128")
 LAST = ("20261001", "20261031")
 NEXT = ("20261201", "20261231")
@@ -167,6 +168,8 @@ def coverage(legacy, additions):
     missing = required - (old.keys() | new.keys())
     if missing != {"거래처 상세"} or set(ALIASES) != set(KPIS_TITLES) or set(KPIS_TITLES.values()) - new.keys():
         raise ValueError(f"업무별 범위 재검토 필요: {sorted(missing)}")
+    if "입출금 연계 조회" in required | new.keys():
+        raise ValueError("내부 연계 서비스를 독립 NLQ로 등록하면 안 됩니다.")
     return old, new
 
 
@@ -258,21 +261,30 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     rows = _read_rows(args.casebook)
-    if [int(r["순번"]) for r in rows] != list(range(1, 315)):
-        raise ValueError("Expected consecutive official case IDs 0001..0314")
+    historical = args.casebook.resolve() == PREVIOUS_BOOK.resolve()
+    last_id = 314 if historical else 334
+    if [int(r["순번"]) for r in rows] != list(range(1, last_id + 1)):
+        raise ValueError(f"Expected consecutive official case IDs 0001..{last_id:04d}")
+    if not historical and rows[:314] != _read_rows(PREVIOUS_BOOK):
+        raise ValueError("기존 314건의 질문 또는 기대값이 변경되었습니다.")
     import pyodbc
 
     with (patch.object(pyodbc, "connect", side_effect=AssertionError("offline")),
           patch.object(socket.socket, "connect", side_effect=AssertionError("offline")),
           patch.object(socket, "create_connection", side_effect=AssertionError("offline"))):
         legacy = run(args.casebook, last_id=249)["cases"]
-        coverage(legacy, rows[249:])
+        if not historical:
+            coverage(legacy, rows[249:])
         result = [(r["case_id"], r["result"], "; ".join(r["reasons"]) or "기존 공식 감사") for r in legacy]
         for row in rows[249:]:
             try:
                 seq = int(row["순번"])
-                status, detail = "PASS", (verify_row(row) if seq <= 277 else
-                                         verify_business(seq, row["질문"], row["기준 기능 (action)"]))
+                if seq > 314:
+                    from tools.check_transaction_reports import verify_official_history_case
+                    detail = verify_official_history_case(row)
+                else:
+                    detail = verify_row(row) if seq <= 277 else verify_business(seq, row["질문"], row["기준 기능 (action)"])
+                status = "PASS"
             except Exception as exc:
                 status, detail = "FAIL", f"{type(exc).__name__}: {exc}"
             result.append((f"NLQ-{int(row['순번']):04d}", status, detail))

@@ -82,6 +82,7 @@ Company isolation is mandatory:
 - Before adding or extending an ERP feature, follow the [ERP feature development standard](docs/02_design/SIMS_AI_ERP_FEATURE_DEVELOPMENT_STANDARD.md).
 - For NLQ changes, follow [SIMS NLQ development policy](docs/02_design/SIMS_NLQ_DEVELOPMENT_POLICY.md).
 - Prefer small, reviewable patches.
+- Store external task reports in the sibling directory `..\_codex_diffs\LmStudion_project1\YYYYMMDD`, not in a directory named `Python_Project_codex_diffs`. Verify hashes before copying existing reports.
 - Avoid broad common-module changes unless impact is clear.
 - For stable screens, patch narrow service/view layer first.
 - Keep existing Korean labels and ERP terminology consistent.

@@ -1382,7 +1382,7 @@ def _is_explicit_codes_master_intent(txt: str) -> bool:
 
 def _registered_detail_request(text, state, room):
     from app.services.payment_nlq import is_detail_edit, match_payment, revision
-    from app.sims.meta.rddbc_payment_meta import TITLES
+    from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
 
     pending = (state or {}).get("__sims_registered_pick")
     if pending and (
@@ -1489,7 +1489,7 @@ def _run_registered_detail(request, room, state):
     from app.ui.current_table_followups.generic import _exact_role_result
 
     table, phrase, previous = request
-    from app.sims.meta.rddbc_payment_meta import TITLES
+    from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
     calls, params, phase = 0, {}, "ownership"
     condition_hint = ""
     trace_id = uuid.uuid4().hex
@@ -1789,7 +1789,7 @@ def resolve_new_sims_nlq_candidate(txt: str, *, session_state=None, room=None) -
         return None
     registered = _registered_detail_request(normalized, session_state, room)
     if registered:
-        from app.sims.meta.rddbc_payment_meta import TITLES
+        from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
         return {"route": "io", "action": TITLES[registered[0]]}
 
     # Mirror the deterministic codes-first boundary used at execution time.

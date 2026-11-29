@@ -154,6 +154,7 @@ docs/**/*.docx
 docs/**/*.pdf
 docs/**/*.xlsx
 !/docs/NLQ 정리 20261128.xlsx
+!/docs/NLQ 정리 20261129.xlsx
 docs/**/*.xls
 docs/**/*.csv
 docs/**/*.png

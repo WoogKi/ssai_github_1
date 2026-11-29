@@ -4930,6 +4930,8 @@ def _download_source_context(
         for key in ("date_columns", "integer_columns", "pinned_columns", "exact_columns"):
             context[key] = list(meta.get(key) or ())
         context["full_source_verified"] = meta.get("full_source_verified") is True
+        if "unrestricted_link_counts" in meta:
+            context["unrestricted_link_counts"] = meta["unrestricted_link_counts"] is True
     for key in ("result_metric", "result_grain", "filter_column", "filter_value"):
         value = str(meta.get(key) or "").strip()
         if value:

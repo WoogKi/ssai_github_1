@@ -171,10 +171,14 @@ def _canonical_conditions(params: Mapping[str, Any], *, action: str = "") -> dic
             result[output_key] = values
         else:
             result[output_key] = values[0]
-    if action in {"입출금 조회", "어음 조회", "담보 조회"}:
-        from app.sims.meta.rddbc_payment_meta import TITLES, detail_spec
-        table = next(t for t, name in TITLES.items() if name == action)
-        spec = detail_spec(table, "")
+    from app.sims.meta.rddbc_payment_meta import ACTION_TITLES, REPORT_TITLES, detail_spec
+    if action in ACTION_TITLES.values():
+        table = next(t for t, name in ACTION_TITLES.items() if name == action)
+        if table in REPORT_TITLES:
+            from app.services.transaction_reports import report_spec
+            spec = report_spec(table)
+        else:
+            spec = detail_spec(table, "")
         if params.get("date_role") in spec["dates"]:
             result["date_role"] = params["date_role"]
         if params.get("direction") in {"all", "receipt", "payment"}:

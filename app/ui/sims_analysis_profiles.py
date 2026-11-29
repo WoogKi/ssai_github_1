@@ -408,6 +408,12 @@ def build_sims_analysis_profile(
     if meta.get("analysis_roles") and action_name == "입출금 조회":
         from app.sims.meta.rddbc_payment_meta import STAFF_HELP
         focus = [*focus, STAFF_HELP, "입금/출금 구분과 부호 있는 원본 금액; 실제 현금 이동이나 잔액으로 해석하지 않음"]
+    elif meta.get("analysis_roles", {}).get("staff"):
+        focus = [*focus, "현재 거래처 담당자를 코드와 이름으로 구분하고 미등록 자료도 포함합니다."]
+        if meta["analysis_roles"].get("related_counts") or action_name.endswith("만기현황"):
+            focus.append("원천별 기록 금액만 설명합니다. 만기는 보유·결제·잔액이 아니며 관련 건수는 단순 합산하지 않습니다.")
+    if meta.get("analysis_roles", {}).get("literal_codes"):
+        focus.append("어음 원본의 입출금구분과 어음 자체의 종류는 별개입니다. 관련 입출금의 수취·지급이나 상계 완료를 원본에서 추정하지 않습니다.")
 
     return {
         "profile_id": profile_id,

@@ -78,7 +78,10 @@ class Contracts(unittest.TestCase):
     def test_registry_panel_and_registered_detail_actions(self):
         actions = registry.menu_actions(business_group="입출금 관리", target="입출금")
         self.assertEqual(list(actions), list(TITLES.values()))
-        self.assertEqual(set(actions), {a.action for f,a in registry.iter_action_specs(nlq_only=True) if f.scope_bound})
+        self.assertEqual(set(actions), {a.action for f,a in registry.iter_action_specs(nlq_only=True)
+                                      if f.scope_bound and f.menu_business_group == "입출금 관리"})
+        self.assertEqual(set(registry.menu_actions(business_group="거래관리", target="거래관리")),
+                         {"어음이력조회","담보이력조회","어음 만기현황","담보 만기현황"})
         self.assertFalse(registry.registry_completeness_errors())
         for title in actions:
             feature, action = registry.get_action_spec(title)
@@ -269,7 +272,8 @@ class Contracts(unittest.TestCase):
             sql, args, *_ = common.build_detail_select(spec, normalize({
                 "amount_from": low, "amount_to": "0", "add_date_from": "2026-10-10",
                 "mod_date_to": "20261127", "note_no": "0001"}))
-            for val in (low, 0, "20261010", "20261127", "0001"):
+            number = "%0001%" if spec["table"] == "rddbc320" else "0001"
+            for val in (low, 0, "20261010", "20261127", number):
                 self.assertIn(val, args)
             self.assertEqual(sql.count("?"), len(args))
             for bounds in ({"amount_from": 1, "amount_to": 0},

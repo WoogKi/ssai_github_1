@@ -1538,6 +1538,14 @@ def _apply_role_predicates(df, body, roles, aliases):
     body = re.sub(rf"(?<!\S)(?:(?:{labels})\s*(?:별|기준)(?=\s|$)|"
                   rf"({labels})(\s*[:=]\s*|\s+)('[^']+'|\"[^\"]+\"|[^\s,]+))",
                   lambda m: text_value(m) if m[1] else m[0], body)
+    for term, predicates in roles.get("literal_codes", {}).items():
+        body, count = re.subn(r"(?<!\S)" + re.escape(term) + r"(?:만)?(?=\s|$)", " ", body)
+        if count:
+            for column, value in predicates.items():
+                if column not in work:
+                    raise ValueError("원본 업무코드 컬럼을 확인할 수 없습니다.")
+                work = work.loc[work[column].astype("string").str.strip().eq(value)]
+            filtered = True
     ops = {"이상": ">=", "이하": "<=", "초과": ">", "미만": "<", "동일": "=="}
     operator = "|".join(ops)
     metric, day = roles["amount"], roles["date"]
@@ -1614,6 +1622,18 @@ def _exact_role_result(df, query, top_n, roles, *, statistics=None, separate_dir
 
     body = re.sub(r"^(현재\s*표|현재\s*조회\s*결과|현재\s*결과)", "", _normalize_common_filter_query(query)).strip()
     body = re.sub(r"^에서\s*", "", body)
+    for target, count_col in roles.get("related_counts", {}).items():
+        if re.fullmatch(r"(?:전체\s*|고유\s*)?(?:연결|관련)\s*"+re.escape(target)+r"\s*건수(?:\s*(?:집계|합계))?[?]?", body):
+            keys = list(roles["relation_keys"])
+            data = df.loc[df[count_col].notna() & df[count_col].gt(0), [*keys, count_col]]
+            unique = data.drop_duplicates()
+            if unique.duplicated(keys).any():
+                raise ValueError("같은 연결키의 관련 건수가 일치하지 않습니다.")
+            label = "고유 "+count_col
+            out = pd.DataFrame([{label:sum(map(int,unique[count_col]))}], dtype=object)
+            if statistics is not None:
+                statistics["before_rank"] = 1
+            return out, {"date":"","category":"","vendor":"","amount":label}, [label]
     if re.search(r"현재\s*표", body):
         raise ValueError("두 현재표 질문은 각각 입력해 주세요. 두 기준을 함께 보려면 '현재표 월별 거래처별 집계'처럼 입력하세요.")
     work = df
@@ -1657,13 +1677,20 @@ def _exact_role_result(df, query, top_n, roles, *, statistics=None, separate_dir
     for token in named_groups or tuple(m[1] for m in group_pattern.finditer(compact)):
         if token in time_terms:
             period, col = time_terms[token]
-            work = work.assign(**{col: derive_current_table_time_grouping(work[date], period)})
+            dimension = roles.get("time_dimensions", {}).get(period)
+            if dimension and dimension in dims:
+                col = dimension
+            else:
+                work = work.assign(**{col: derive_current_table_time_grouping(work[date], period)})
         else:
             col = aliases[token]
         if col == roles.get("vendor") and "거래처코드" in work:
             group_keys.append("거래처코드")
         staff_code = roles.get("staff_keys", {roles.get("staff"): "거래처 담당자코드"}).get(col)
         if staff_code and staff_code in work:
+            codes = work[staff_code].astype("string").str.strip().fillna("")
+            names = work[col].astype("string").str.strip().replace("", pd.NA)
+            work = work.assign(**{staff_code: codes, col: names.fillna("명칭 미확인").where(codes.ne(""), "미등록")})
             group_keys.append(staff_code)
         group_keys.append(col)
     compact = group_pattern.sub("", compact)
@@ -1693,6 +1720,9 @@ def _exact_role_result(df, query, top_n, roles, *, statistics=None, separate_dir
                       any(c in {"일자", "월", roles.get("vendor"), roles.get("staff")} for c in keys))))
     out = _build_common_group_summary(work, keys[0], dimensions=tuple(keys[1:]),
                                       exact_amount=metric, split=split if use_split else "", split_values=split_values)
+    for staff_code in roles.get("staff_keys", {}).values():
+        if staff_code in out:
+            out[staff_code] = out[staff_code].replace("(미지정)", "")
     if selected_metric:
         out = out.rename(columns={c: selected_metric + c for c in ("건수", "금액")})
     amounts = [c for c in out if c.endswith("금액")]

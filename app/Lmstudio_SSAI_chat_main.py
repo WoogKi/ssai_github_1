@@ -6468,7 +6468,8 @@ def build_messages_with_system(
 
     # Bound results may reach the model only as permission-checked, verified facts.
     from app.services.erp_table_query_service import scoped_action
-    if isinstance(sims_data, dict) and scoped_action(sims_data.get("action")):
+    if isinstance(sims_data, dict) and (scoped_action(sims_data.get("action")) or sims_data.get("query_scope")
+            or (isinstance(sims_data.get("meta"), dict) and sims_data["meta"].get("query_scope"))):
         sims_data, sims_ctx = None, None
 
     # 2) ✅ SIMS 관련 질문일 때만 SIMS JSON/CONTEXT를 주입

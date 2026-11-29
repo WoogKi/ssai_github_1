@@ -175,13 +175,17 @@ def _exact_source_facts(frame, roles):
                  sum=sum(valid) if valid else None, min=min(valid, default=None), max=max(valid, default=None),
                  zero_count=valid.count(0), negative_count=sum(v < 0 for v in valid), aggregation="sum")
     breakdown = {}
-    for role in ("date", "category", "vendor"):
-        col = roles[role]
+    for role in ("date", "category", "vendor", "staff"):
+        col = roles.get(role)
         if col not in frame:
             continue
         keys = frame[col].tolist()
         if role == "vendor" and "거래처코드" in frame:
             keys = [f"{cd} / {name}" for cd, name in zip(frame["거래처코드"], keys)]
+        if role == "staff" and (code := roles.get("staff_keys", {}).get(col)) in frame:
+            keys = [f"{cd} / {name if pd.notna(name) and str(name).strip() else '명칭 미확인'}"
+                    if pd.notna(cd) and str(cd).strip() else "담당자 미등록"
+                    for cd, name in zip(frame[code], keys)]
         totals = {}
         for key, amount in zip(keys, values):
             name = sanitize_llm_text(str(key), label=col) if pd.notna(key) else "미지정"

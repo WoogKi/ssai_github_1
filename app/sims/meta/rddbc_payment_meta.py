@@ -113,8 +113,8 @@ FIELDS_330 = (
     PaymentField("Rd33_Mod_Date", "수정일", "char", 8),
     PaymentField("Rd33_Mod_Cd", "수정자코드", "char", 5),
     PaymentField("Rd33_Offer_Di", "여수신구분", "char", 1),
-    PaymentField("Rd33_Collect_YyMmDd", "Rd33_Collect_YyMmDd", "char", 8),
-    PaymentField("Rd33_Collect_Remark ", "Rd33_Collect_Remark ", "varchar", 60),
+    PaymentField("Rd33_Collect_YyMmDd", "회수 관련 일자", "char", 8),
+    PaymentField("Rd33_Collect_Remark ", "회수 관련 비고", "varchar", 60),
 )
 
 FIELDS_260 = (
@@ -192,6 +192,10 @@ FILTER_COLUMNS = {
 }
 
 
+COLLATERAL_SIDE_SQL = "CASE S.Rd33_Offer_Di WHEN '1' THEN N'제공' WHEN '2' THEN N'수취' ELSE N'미확인' END"
+NOTE_BUSINESS_CODES = {"받을어음": "11", "지급어음": "61"}
+
+
 def detail_spec(table, category_label, *, direction_sql=None):
     filters = FILTER_COLUMNS[table]
     fields = FIELDS[table]
@@ -221,8 +225,10 @@ def detail_spec(table, category_label, *, direction_sql=None):
         join = f"LEFT JOIN dbo.{source} {alias} ON {alias}.{key}=S.[{field.column}]"
         if source == "Rddbc010":
             join += f" AND {alias}.Rd01_Gcode=S.[{group.column}]"
+            if table == "320" and suffix in ("Receive_Di", "Note_Di"):
+                join += f" AND {alias}.Rd01_Gcode='{CODE_GROUPS[suffix]}'"
         joins.append(join)
-        if table == "310" and suffix == "Ven_Cd":
+        if suffix == "Ven_Cd":
             from app.services.rddbc030_service import COL060_USERNM, COL_SALES_MAN, vendor_staff_key_match
             joins.append("LEFT JOIN dbo.Rddbc060 OwnerStaff ON " + vendor_staff_key_match(alias, "OwnerStaff"))
             extra.extend((f"{alias}.{COL_SALES_MAN} AS [거래처 담당자코드]",
@@ -233,6 +239,13 @@ def detail_spec(table, category_label, *, direction_sql=None):
             specs["vendor_staff_cd"] = (f"{alias}.{COL_SALES_MAN}", "code", 5)
             sources["vendor_staff_cd"] = (COL_SALES_MAN, "char")
             labels["vendor_staff_cd"] = "거래처 담당자코드"
+            staff_state = (f"CASE WHEN NULLIF(LTRIM(RTRIM({alias}.{COL_SALES_MAN})), '') IS NULL THEN N'미등록' "
+                           f"WHEN NULLIF(LTRIM(RTRIM(OwnerStaff.{COL060_USERNM})), '') IS NULL "
+                           "THEN N'명칭 미확인' ELSE N'등록' END")
+            extra.append(staff_state+" AS [담당자 등록상태]")
+            specs["staff_registration"] = (staff_state, "code", 10)
+            sources["staff_registration"] = (COL_SALES_MAN, "char")
+            labels["staff_registration"] = "담당자 등록상태"
         label = field.label.removesuffix("코드") + "명"
         extra.append(f"{alias}.{name} AS [{label}]")
         if suffix in name_ids:
@@ -244,6 +257,9 @@ def detail_spec(table, category_label, *, direction_sql=None):
         f = lookup[suffix]
         kind = {"decimal": "money", "smallint": "integer", "varchar": "text"}.get(f.kind, "code")
         specs[key] = (f"S.[{f.column}]", kind, f.size)
+        if table == "320" and suffix in ("Receive_Di", "Note_Di"):
+            group_column = lookup[suffix+"_Gcode"].column
+            specs[key] = (f"CASE WHEN S.[{group_column}]='{CODE_GROUPS[suffix]}' THEN S.[{f.column}] END", kind, f.size)
         labels[key] = f.label
         sources[key] = (f.column, f.kind)
     for stem, column, kind, size in (
@@ -266,21 +282,45 @@ def detail_spec(table, category_label, *, direction_sql=None):
         spelling: labels[key] for key, terms in STAFF_TERMS.items() if key in labels for term in terms
         for spelling in ((term, "입출금 " + term) if term.startswith("당시 ") else (term,))
     }
+    if table=="330":
+        extra.append(COLLATERAL_SIDE_SQL+" AS [담보 제공/수취]")
     return dict(table="rddbc"+table, title=TITLES[table], fields=fields, pk=PRIMARY_KEYS[table],
+                dimensions=("담보 제공/수취",) if table=="330" else (),
                 filters=specs, filter_labels=labels, filter_sources=sources, dates=dates,
                 date_columns={s: prefix+s for s in dates},
                 leading=LEADING[table], direction_sql=direction_sql, direction_boundary=direction_boundary,
+                number_period_key="note_no" if table=="320" else None,
+                literal_contains=("note_no",) if table=="320" else (),
                 joins=joins, extra_select=extra,
-                filter_aliases=STAFF_TERMS if table == "310" else {},
-                group_aliases={"입출금": "입금/출금 구분", "입출금부분명": "입출금구분명",
-                               **{term: col for term, col in staff_aliases.items() if col.endswith("명")}} if table == "310" else {},
+                filter_aliases={**{k: terms for k, terms in STAFF_TERMS.items() if k in labels},
+                                **({"note_no": ("담보번호","담보 관리번호")} if table=="330" else {})},
+                group_aliases={**({"입출금": "입금/출금 구분", "입출금부분명": "입출금구분명"} if table == "310" else {}),
+                               **({"입출금구분": "입출금구분명", "어음 업무구분":"입출금구분명"} if table == "320" else {}),
+                               **{term: col for term, col in staff_aliases.items() if col.endswith("명")}},
                 code_aliases={term: col for term, col in staff_aliases.items() if col.endswith("코드")},
                 staff_keys={labels[k]: labels[cd] for k, cd in
                             (("vendor_staff_name", "vendor_staff_cd"), ("sales_user_name", "sales_user_cd")) if k in labels},
                 distinct_terms={"입출고구분": "입출금구분명"} if table == "310" else {},
+                literal_codes={name: {"입출금구분 대분류":CODE_GROUPS["Receive_Di"], "입출금구분":code}
+                               for name, code in NOTE_BUSINESS_CODES.items()} if table == "320" else {},
                 category_label=category_label, amount_label="금액")
 
 TITLES = {"310": "입출금 조회", "320": "어음 조회", "330": "담보 조회"}
+REPORT_TITLES = {"link320": "어음이력조회", "link330": "담보이력조회",
+                 "due320": "어음 만기현황", "due330": "담보 만기현황"}
+ACTION_TITLES = {**TITLES, **REPORT_TITLES}
+
+
+def report_filter_labels(report):
+    if report.startswith("link"):
+        labels = {"link_status": "연결 상태"}
+        if report[-3:] in ("320", "330"):
+            labels["side"] = "어음 수취/지급" if report.endswith("320") else "담보 제공/수취"
+        return labels
+    return {"maturity_status": "만기 상태", "maturity_month": "만기월",
+            "side": "어음 수취/지급" if report == "due320" else "담보 제공/수취",
+            "maturity_from": "만기일 시작", "maturity_to": "만기일 종료"}
+
 CODE_GROUPS = {"Receive_Di": "0023", "Bank_Cd": "0020", "Note_Gu": "0014", "Note_Di": "0016", "Mortgage_Kind": "0017", "Physic_Group": "0013"}
 TABLES = {"rddbc" + t: "dbo.Rddbc" + t for t in FIELDS}
 COLS = {"rddbc" + t: {f.column.split("_", 1)[1]: f.column for f in fields} for t, fields in FIELDS.items()}
@@ -291,5 +331,5 @@ DATE_ROLES = {"310": ("Receive_YyMmDd", "Slip_YyMmDd", "Add_Date", "Mod_Date"),
 LEADING = {
     "310": ("입출금일자", "거래처명", "거래처 담당자명", "입금/출금 구분", "입출금구분명", "금액", "입출금순번", "거래처코드", "입출금구분코드", "원본 담당영업사원명", "매출참조거래처명", "어음번호", "어음번호순번", "전표일자", "전표번호", "비고"),
     "320": ("거래처명", "어음번호", "어음번호순번", "어음구분명", "금액", "발행년월일", "만기년월일", "은행명", "발행처", "입출금구분명", "거래처코드", "비고"),
-    "330": ("거래처명", "담보종류명", "어음번호", "어음번호순번", "여수신구분", "금액", "발행년월일", "만기년월일", "Rd33_Collect_YyMmDd", "은행명", "거래처코드", "담보종류코드", "비고"),
+    "330": ("거래처명", "담보종류명", "담보 제공/수취", "어음번호", "어음번호순번", "여수신구분", "금액", "발행년월일", "만기년월일", "회수 관련 일자", "은행명", "거래처코드", "담보종류코드", "비고"),
 }

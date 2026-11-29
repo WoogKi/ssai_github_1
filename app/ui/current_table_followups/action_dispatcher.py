@@ -2077,7 +2077,7 @@ def handle_current_table_followup_by_action(
       질문에 답 없이 끝나는 일을 막는다.
     """
     from app.services.erp_table_query_service import scoped_action, allow_result
-    if scoped_action(source_action):
+    if scoped_action(source_action) or (source_meta or {}).get("query_scope"):
         meta = source_meta or {}
         authorized = (allow_result(source_action, meta) and len(df) == meta.get("row_count_total")
                       and meta.get("action", source_action) == source_action
