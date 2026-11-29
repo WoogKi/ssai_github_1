@@ -507,13 +507,16 @@ def _format_display_yyyymmdd(value: Any) -> Any:
     return s
 
 
-def normalize_display_df_for_streamlit(df: pd.DataFrame) -> pd.DataFrame:
+def normalize_display_df_for_streamlit(df: pd.DataFrame, *, meta: dict | None = None) -> pd.DataFrame:
     """
     Return a display-only DataFrame that is safer for Streamlit/Arrow conversion.
     The source DataFrame is not mutated.
     """
     if not isinstance(df, pd.DataFrame):
         return df
+
+    if meta and meta.get("exact_columns"):
+        return prepare_exact_table_cells(df, meta)
 
     out = df.copy()
     for col in list(out.columns):
@@ -1058,6 +1061,15 @@ def _format_numeric_display_value(value: Any, kind: str) -> str:
     if _is_display_missing_token(value):
         return ""
 
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return ""
+        if kind == "percent2":
+            return f"{value:,.2f}%"
+        if kind == "int":
+            return f"{value:,.0f}"
+        return format(value, ",f")
+
     try:
         numeric = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
     except Exception:
@@ -1079,6 +1091,7 @@ def _format_numeric_null_columns_for_display(
     df: pd.DataFrame,
     *,
     preserve_numeric_nulls: bool = False,
+    exclude_columns: set[Any] | None = None,
 ) -> tuple[pd.DataFrame, set[Any]]:
     """Convert only numeric columns with missing values for the display copy.
 
@@ -1096,6 +1109,8 @@ def _format_numeric_null_columns_for_display(
     out = df.copy()
     text_columns: set[Any] = set()
     for col in out.columns:
+        if col in (exclude_columns or ()):
+            continue
         if not _is_numeric_display_col(df, col):
             continue
 
@@ -1516,6 +1531,17 @@ def ensure_row_no(df: pd.DataFrame, *, col_name: str = "순번") -> pd.DataFrame
     return out
 
 
+def _exact_integer_cell(value):
+    if _is_display_missing_token(value):
+        return None
+    if isinstance(value, float) and abs(value) >= 2**53:
+        raise ValueError("정밀도를 확인할 수 없는 실수형 정수입니다.")
+    number = Decimal(str(value).strip())
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError("정수가 아닌 표 값입니다.")
+    return int(number)
+
+
 def prepare_exact_table_cells(df: pd.DataFrame, meta: dict) -> pd.DataFrame:
     """Normalize presentation cells only; keep exact numeric values for export."""
     out = df.copy()
@@ -1523,10 +1549,8 @@ def prepare_exact_table_cells(df: pd.DataFrame, meta: dict) -> pd.DataFrame:
     integers = set(meta.get("integer_columns", ()))
     dates = set(meta.get("date_columns", ()))
     for col in out:
-        if col in integers:
-            out[col] = pd.Series((None if pd.isna(v) else int(v) for v in out[col]), index=out.index, dtype=object)
-            continue
-        if col in exact:
+        if col in integers or col in exact:
+            out[col] = pd.Series((_exact_integer_cell(v) for v in out[col]), index=out.index, dtype=object)
             continue
         values = ("" if _is_display_missing_token(v) else v for v in out[col])
         if col in dates:
@@ -1591,6 +1615,10 @@ def build_sims_table_display_config(
         formatted_numeric_columns = set(meta["exact_columns"]) | set(meta.get("integer_columns", ()))
         for col in formatted_numeric_columns.intersection(final_view_df.columns):
             final_view_df[col] = ["" if pd.isna(v) else format(int(v), ",d") for v in final_view_df[col]]
+        final_view_df, nullable_text_columns = _format_numeric_null_columns_for_display(
+            final_view_df, exclude_columns=formatted_numeric_columns,
+        )
+        formatted_numeric_columns.update(nullable_text_columns)
         if enable_pinning:
             pinned_cols = set(meta.get("pinned_columns", ())) | {row_no_name}
     else:

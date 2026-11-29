@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-BOOK = ROOT / "docs/NLQ 정리 20261129.xlsx"
+BOOK = ROOT / "docs/NLQ 정리 20261130.xlsx"
+PRIOR_BOOK = BOOK.with_name("NLQ 정리 20261129.xlsx")
 PREVIOUS_BOOK = BOOK.with_name("NLQ 정리 20261128.xlsx")
 MONTH = ("20261028", "20261128")
 LAST = ("20261001", "20261031")
@@ -155,7 +156,7 @@ def verify_business(seq, q, title):
     return "마스터 핸들러·합성 서비스·결과/안내"
 
 
-def coverage(legacy, additions):
+def coverage(legacy, additions, *, ledger_registered=False):
     from app.sims.nlq.action_inventory import implemented_actions
     from app.services.kpis_nlq import ALIASES
     alias = {"제품코드목록": "제품코드 목록", "사용자조회": "사용자목록 + 부서명", "업무코드 조회": "그룹코드조회"}
@@ -166,11 +167,124 @@ def coverage(legacy, additions):
     # R030's dedicated detail card is panel-only in practice; record rather
     # than count a list delivery as a successful independent detail action.
     missing = required - (old.keys() | new.keys())
-    if missing != {"거래처 상세"} or set(ALIASES) != set(KPIS_TITLES) or set(KPIS_TITLES.values()) - new.keys():
+    expected_missing = {"거래처 상세"} if ledger_registered else {"거래처 상세", "매출원장", "매입원장"}
+    if missing != expected_missing or set(ALIASES) != set(KPIS_TITLES) or set(KPIS_TITLES.values()) - new.keys():
         raise ValueError(f"업무별 범위 재검토 필요: {sorted(missing)}")
     if "입출금 연계 조회" in required | new.keys():
         raise ValueError("내부 연계 서비스를 독립 NLQ로 등록하면 안 됩니다.")
     return old, new
+
+
+LEDGER_EXPECTED = {
+    335: ("sales", "detail", "거래명세서별", None, "00001"),
+    336: ("purchase", "detail", "거래명세서별", None, "00001"),
+    337: ("sales", "candidate", None, None, None),
+    338: ("sales", "detail", "거래명세서별", None, "00001"),
+    339: ("sales", "detail", "거래명세서별", None, "00002"),
+    340: ("sales", "staff_candidate", None, None, None),
+    341: ("sales", "detail", "거래명세서별", ("20261001", "20261031"), "00001"),
+    342: ("purchase", "detail", "품목별", ("20261101", "20261130"), "00001"),
+    343: ("sales", "detail", "거래명세서별", None, "00001"),
+    344: ("sales", "detail", "품목별", None, "00001"),
+    345: ("sales", "detail", "거래명세서별", None, "00001"),
+    346: ("sales", "detail", "거래명세서별", ("20261001", "20261031"), "00001"),
+    347: ("sales", "current_table", None, None, "00001"),
+    348: ("sales", "cancel", None, None, None),
+    349: ("sales", "input_required", None, None, None),
+    350: ("sales", "detail", "거래명세서별", None, "00001"),
+}
+
+
+def verify_ledger_case(row):
+    """Verify L3 examples through the same offline chat submission as the live router."""
+    from decimal import Decimal
+    import pandas as pd
+    from tools.check_payment_source_nlq import SourceQuery, vendor_rows
+    from tools.check_transaction_ledger import sample
+    from app.services import erp_table_query_service as common
+    from app.ui.current_table_followups.action_dispatcher import handle_current_table_followup_by_action
+
+    seq = int(row["순번"])
+    side, route, mode, dates, vendor = LEDGER_EXPECTED[seq]
+    title = "매출원장" if side == "sales" else "매입원장"
+    test = SourceQuery("runTest")
+    test.setUp()
+    try:
+        test.assertEqual(row["기준 기능 (action)"], title)
+        code = vendor or "00001"
+        opening_code, item_code, paid_code = (("00", "500", "01") if side == "sales" else ("50", "100", "51"))
+        events = [
+            sample("item", "20261029", 1, item_code, Decimal(30), vendor=code),
+            sample("item", "20261120", 2, item_code, Decimal(50), vendor=code),
+            sample("payment", "20261121", 3, paid_code, paid=Decimal(10), vendor=code),
+        ]
+
+        def read_period(*args, **kwargs):
+            common._stage("execute")
+            binds = args[1]
+            month, start, end = binds[:3]
+            prior_year, prior_month = divmod(int(month[:4]) * 12 + int(month[4:]) - 2, 12)
+            opening_month = f"{prior_year:04d}{prior_month + 1:02d}"
+            in_period = [event for event in events if start <= event["day"] <= end]
+            return pd.DataFrame([
+                sample("month", opening_month, 0, opening_code, Decimal(100), vendor=code),
+                *in_period,
+            ], dtype=object)
+
+        test.sql.side_effect = read_period
+        options = vendor_rows(("00001", "가상병원"), ("00002", "가상의원"))
+        if seq == 350:
+            options = options[:1]
+        with patch.object(common, "scoped_vendor_options", return_value=options) as choices:
+            if row.get("선행질문"):
+                test.submit(row["선행질문"])
+            previous_calls = test.sql.call_count
+            if route == "current_table":
+                source_key = test.state["__sims_current_table_source_key"]
+                source = test.state["sims_export_tables"][source_key]
+                push, notice = Mock(return_value=True), Mock(return_value=True)
+                test.sql.reset_mock()
+                handle_current_table_followup_by_action(
+                    df=source, query=row["질문"], top_n=10, table_key=source_key,
+                    source_action=title,
+                    helpers={"push_table": push, "push_notice": notice}, log=None,
+                    source_meta=test.state["__sims_export_table_provenance_by_key"][source_key],
+                )
+                push.assert_called_once()
+                notice.assert_not_called()
+                test.sql.assert_not_called()
+                return "상세 원본 → 현재표 집계; 원천 재조회 0"
+            message = test.submit(row["질문"])
+        if route in {"candidate", "staff_candidate"}:
+            test.assertEqual(message["meta"]["result_status"], "candidate_required")
+            test.sql.assert_not_called()
+            choices.assert_called_once()
+            if route == "staff_candidate":
+                test.assertEqual(choices.call_args.kwargs["staff_name"], "가상담당")
+            return "거래처 후보 표; 원장 본조회 0"
+        if route == "cancel":
+            test.sql.assert_not_called()
+            test.assertNotIn("__sims_registered_pick", test.state)
+            return "후보선택 취소; 원장 본조회 0"
+        if route == "input_required":
+            test.sql.assert_not_called()
+            test.assertEqual(message["meta"]["result_status"], "input_required")
+            return "거래처 미확정 안내; 원장 본조회 0"
+        test.assertEqual(message["action"], title, (message.get("content"), test.sql.call_args))
+        test.assertEqual(message["meta"]["result_status"], "success")
+        test.assertEqual(test.sql.call_count, previous_calls + 1)
+        test.assertIn(vendor, test.sql.call_args.args[1])
+        source_key = test.state["__sims_current_table_source_key"]
+        provenance = test.state["__sims_export_table_provenance_by_key"][source_key]
+        params = provenance["revision_params"]
+        test.assertEqual(params["mode"], mode)
+        test.assertEqual(params["filters"]["vendor_cd"], vendor)
+        if dates:
+            test.assertEqual((params["date_from"], params["date_to"]), dates)
+        test.assertEqual(message["meta"]["source_call_count"], 1)
+        return "채팅 제출→원장 서비스 1회→전체 원본·카드 게시"
+    finally:
+        test.doCleanups()
 
 
 def verify_row(row):
@@ -262,11 +376,14 @@ def main():
     args = parser.parse_args()
     rows = _read_rows(args.casebook)
     historical = args.casebook.resolve() == PREVIOUS_BOOK.resolve()
-    last_id = 314 if historical else 334
+    prior = args.casebook.resolve() == PRIOR_BOOK.resolve()
+    last_id = 314 if historical else 334 if prior else 350
     if [int(r["순번"]) for r in rows] != list(range(1, last_id + 1)):
         raise ValueError(f"Expected consecutive official case IDs 0001..{last_id:04d}")
     if not historical and rows[:314] != _read_rows(PREVIOUS_BOOK):
         raise ValueError("기존 314건의 질문 또는 기대값이 변경되었습니다.")
+    if not historical and not prior and rows[:334] != _read_rows(PRIOR_BOOK):
+        raise ValueError("기존 334건의 질문 또는 기대값이 변경되었습니다.")
     import pyodbc
 
     with (patch.object(pyodbc, "connect", side_effect=AssertionError("offline")),
@@ -274,12 +391,14 @@ def main():
           patch.object(socket, "create_connection", side_effect=AssertionError("offline"))):
         legacy = run(args.casebook, last_id=249)["cases"]
         if not historical:
-            coverage(legacy, rows[249:])
+            coverage(legacy, rows[249:], ledger_registered=not prior)
         result = [(r["case_id"], r["result"], "; ".join(r["reasons"]) or "기존 공식 감사") for r in legacy]
         for row in rows[249:]:
             try:
                 seq = int(row["순번"])
-                if seq > 314:
+                if seq > 334:
+                    detail = verify_ledger_case(row)
+                elif seq > 314:
                     from tools.check_transaction_reports import verify_official_history_case
                     detail = verify_official_history_case(row)
                 else:

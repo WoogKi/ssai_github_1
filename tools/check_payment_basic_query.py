@@ -76,12 +76,14 @@ class Contracts(unittest.TestCase):
             self.assertTrue(all("["+k+"]" in ddl.split("PRIMARY KEY",1)[1].split(")",1)[0] for k in PRIMARY_KEYS[table]))
 
     def test_registry_panel_and_registered_detail_actions(self):
-        actions = registry.menu_actions(business_group="입출금 관리", target="입출금")
-        self.assertEqual(list(actions), list(TITLES.values()))
-        self.assertEqual(set(actions), {a.action for f,a in registry.iter_action_specs(nlq_only=True)
-                                      if f.scope_bound and f.menu_business_group == "입출금 관리"})
-        self.assertEqual(set(registry.menu_actions(business_group="거래관리", target="거래관리")),
-                         {"어음이력조회","담보이력조회","어음 만기현황","담보 만기현황"})
+        actions = list(TITLES.values())
+        for target, expected in (("입출금", {"입출금 조회"}), ("어음", {"어음 조회","어음이력조회","어음 만기현황"}),
+                                 ("담보", {"담보 조회","담보이력조회","담보 만기현황"})):
+            self.assertEqual(set(registry.menu_actions(business_group="장부관리", target=target)), expected)
+        self.assertEqual({a.action for f,a in registry.iter_action_specs(nlq_only=True)
+                          if f.scope_bound and f.menu_business_group == "장부관리"},
+                     {*actions, "어음이력조회","담보이력조회","어음 만기현황","담보 만기현황",
+                      "매출원장", "매입원장"})
         self.assertFalse(registry.registry_completeness_errors())
         for title in actions:
             feature, action = registry.get_action_spec(title)

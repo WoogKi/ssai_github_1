@@ -6,6 +6,7 @@ import hashlib
 import math
 import marshal
 import re
+from decimal import Decimal, InvalidOperation
 from numbers import Number
 
 import pandas as pd
@@ -768,6 +769,39 @@ def build_structured_analysis_options(facts: dict | None) -> list[dict]:
             check_id: str, check: str) -> None:
         options.append({"evidence_id": evidence_id, "topic": topic,
                         "statement": statement, "check_id": check_id, "check": check})
+
+    ledger = facts.get("ledger_summary")
+    if isinstance(ledger, dict):
+        def amount(label: str) -> str | None:
+            raw = ledger.get(label)
+            if raw is None or str(raw).strip() == "":
+                return None
+            try:
+                value = Decimal(str(raw).replace(",", ""))
+            except InvalidOperation:
+                return None
+            return f"{value:,.0f}" if value.is_finite() and value == value.to_integral_value() else None
+
+        opening, closing = amount("이월금액"), amount("잔액")
+        if opening is not None and closing is not None:
+            add("ledger_balance", "장부잔고",
+                f"이월금액 {opening}원, 잔액 {closing}원.",
+                "check_ledger_balance", "두 잔고는 시점 값이며 기간별로 합산하지 않습니다.")
+        direction = "매출" if "매출금액 합계" in ledger else "매입" if "매입금액 합계" in ledger else ""
+        if direction:
+            supply = amount("출고 공급가액 합계" if direction == "매출" else "입고 공급가액 합계")
+            tax = amount("출고 세액 합계" if direction == "매출" else "입고 세액 합계")
+            total = amount(direction + "금액 합계")
+            if supply is not None and tax is not None and total is not None:
+                add("ledger_transactions", direction + " 거래",
+                    f"기간 {direction}금액 {total}원(공급가액 {supply}원, 세액 {tax}원).",
+                    "check_ledger_transactions", "부가세 포함 거래이며 상세·소계·월계·기간계를 중복 합산하지 않습니다.")
+            settled = amount("입금 합계" if direction == "매출" else "출금 합계")
+            change = amount("기간변동")
+            if settled is not None and change is not None:
+                add("ledger_settlement", "결제와 기간변동",
+                    f"기간 {'입금' if direction == '매출' else '출금'} 합계 {settled}원, 기간변동 {change}원.",
+                    "check_ledger_settlement", "기간변동은 검증된 기간계 기준이며 실잔고로 해석하지 않습니다.")
 
     for i, (label, group) in enumerate((facts.get("group_metrics") or {}).items()):
         top = group["top_groups"][:3]

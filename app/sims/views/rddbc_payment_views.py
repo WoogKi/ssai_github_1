@@ -17,9 +17,17 @@ def _note_business_selector(prefix):
     return st.selectbox("어음 업무구분 (입출금구분)", list(options), format_func=options.get, key=prefix+"_flow")
 
 
-def _vendor_submission(prefix, cd, nm, find_vendor, submitted, scope, filters):
+def _vendor_submission(prefix, cd, nm, find_vendor, submitted, scope, filters, *, vendor_scope=""):
     if find_vendor:
-        found = _vendor_candidates(nm, scope)
+        if vendor_scope:
+            if not (cd.strip() or nm.strip() or filters.get("staff_cd") or filters.get("staff_name") or filters.get("unassigned")):
+                raise ValueError("거래처 또는 담당자 조건을 입력해 주세요.")
+            found = _vendor_candidates(nm, scope, code=cd, vendor_scope=vendor_scope,
+                                       staff_cd=filters.get("staff_cd", ""), staff_name=filters.get("staff_name", ""),
+                                       unassigned=filters.get("unassigned", False))
+            st.session_state[prefix+"_vendor_lookup_inputs"] = (cd.strip(), nm.strip())
+        else:
+            found = _vendor_candidates(nm, scope)
         st.session_state[prefix+"_vendor_candidates"] = found
         st.session_state[prefix+"_vendor_lookup_name"] = nm.strip()
         st.session_state[prefix+"_vendor_msg"] = f"거래처 후보 {len(found)}건"
@@ -32,7 +40,7 @@ def _vendor_submission(prefix, cd, nm, find_vendor, submitted, scope, filters):
     vendor = _apply_vendor_pick(prefix, vendor)
     if vendor["ven_cd"]:
         filters["vendor_cd"] = vendor["ven_cd"]
-    elif vendor["ven_nm"]:
+    if vendor["ven_nm"] and (not vendor["ven_cd"] or (vendor_scope and cd.strip())):
         filters["vendor_name"] = vendor["ven_nm"]
     return True
 

@@ -692,6 +692,86 @@ def _resolve_hospital_calculation_nlq(text: str, *, today: date | None) -> dict[
     return {"action": action, "table": HOSPITAL_ORDER_CALCULATION.table_key, "params": params}
 
 
+_LEDGER_ACTIONS = {"sales_ledger": "매출원장", "purchase_ledger": "매입원장"}
+_LEDGER_MODE_LABELS = (
+    (r"품목\s*별", "품목별"),
+    (r"(?:거래명세서|명세서|명세)\s*별", "거래명세서별"),
+)
+
+
+def ledger_mode_edit(text: str) -> str | None:
+    """Resolve an explicit ledger view-mode follow-up without taking other intents."""
+    raw = str(text or "").strip()
+    for label, mode in _LEDGER_MODE_LABELS:
+        if re.fullmatch(label + r"(?:로)?\s*(?:보여\s*줘|조회(?:해\s*줘)?)", raw):
+            return mode
+    return None
+
+
+def match_ledger_nlq(text: str) -> str | None:
+    from app.services.io_nlq import _period_search_text
+    raw = str(text or "").strip()
+    if raw.startswith(("현재표", "현재 표", "/")) or re.search(r"무엇|어떻게|설명|방법|인터넷|뉴스|이란", raw):
+        return None
+    raw = _period_search_text(raw)
+    found = [key for key, title in _LEDGER_ACTIONS.items()
+             if re.search(title.replace("원장", r"\s*원장"), raw)]
+    return found[0] if len(found) == 1 else None
+
+
+def parse_ledger_nlq(text: str, table: str, *, today: date, previous=None) -> dict[str, Any]:
+    from app.services.io_nlq import iter_nlq_period_clauses, resolve_nlq_period_clause
+    from app.services.erp_table_query_service import calendar_month_period
+    from app.services import transaction_ledger as ledger
+    raw = str(text or "").strip().rstrip("?!")
+    raw = re.sub(_LEDGER_ACTIONS[table].replace("원장", r"\s*원장"), " ", raw, count=1)
+    base = dict(previous or {})
+    filters = dict(base.get("filters") or {})
+    candidate = {}
+    mode = base.get("mode", ledger.MODES[0])
+    raw = re.sub(r"(?:조회|검색|보여줘|보여주세요)\s*$", "", raw).strip()
+    for label, selected in _LEDGER_MODE_LABELS:
+        raw, n = re.subn(label + r"(?:로)?", " ", raw)
+        if n:
+            mode = selected
+    raw = raw.strip()
+    period = None
+    spans = list(iter_nlq_period_clauses(raw))
+    if len(spans) > 1:
+        raise ValueError("조회기간은 하나만 지정해 주세요.")
+    if spans:
+        span = spans[0]
+        period = resolve_nlq_period_clause(span, today=today,
+                    rolling_month_start=calendar_month_period(today)[0])
+        raw = (raw[:span.start()] + " " + raw[span.end():]).strip()
+    for label, field in ((r"(?:현재\s*)?담당자코드", "staff_cd"),
+                         (r"(?:현재\s*)?담당자(?:명)?", "staff_name")):
+        match = re.search(label + r"\s*[:=]?\s*([^\s]+)", raw)
+        if match:
+            candidate[field] = match[1]
+            raw = (raw[:match.start()] + " " + raw[match.end():]).strip()
+    match = re.search(r"거래처(?!코드)(?:명)?\s*[:=]?\s*([^\s]+)", raw)
+    if match:
+        filters["vendor_name"] = match[1]
+        raw = (raw[:match.start()] + raw[match.end():]).strip()
+    match = re.search(r"(?<!\w)(?:거래처코드\s*[:=]?\s*)?([0-9A-Za-z]{5})(?!\w)", raw)
+    if match:
+        filters["vendor_cd"] = match[1]
+        raw = (raw[:match.start()] + raw[match.end():]).strip()
+    if raw:
+        if not re.fullmatch(r"[가-힣A-Za-z0-9()·.]+", raw):
+            raise ValueError("원장 거래처·기간·조회단위를 확인해 주세요.")
+        filters["vendor_name"] = raw
+    if not filters and not candidate:
+        raise ValueError("원장은 거래처 한 곳을 지정해 주세요.")
+    params = dict(base, filters=filters, mode=mode)
+    if period:
+        params.update(date_from=period[0], date_to=period[1])
+    return {"action": _LEDGER_ACTIONS[table], "table": table, "params": params,
+            "period_policy": "calendar_month", "operation": None,
+            "candidate_filters": candidate}
+
+
 def resolve_registered_erp_table_nlq(
     text: str,
     *,
@@ -699,6 +779,9 @@ def resolve_registered_erp_table_nlq(
     detail_table: str | None = None,
     previous_params: dict[str, Any] | None = None,
 ) -> Optional[dict[str, Any]]:
+    if detail_table in {"sales_ledger", "purchase_ledger"}:
+        return parse_ledger_nlq(text, detail_table, today=today or kst_today(),
+                                previous=previous_params)
     from app.services.payment_nlq import match_payment, parse_payment
     table = detail_table or match_payment(text)
     if table:
@@ -760,6 +843,7 @@ def resolve_registered_erp_table_nlq(
         from app.services.order_calculation_service import apply_application_defaults
         resolved["params"] = apply_application_defaults(params)
         return finalize(resolved)
+
     matched = match_action_in_text(text)
     if matched is None:
         return None

@@ -49,6 +49,7 @@ class ErpTableFeatureSpec:
     source_limit_env: str = "SIMS_IO_QUERY_MAX_ROWS"
     nlq_enabled: bool = True
     scope_bound: bool = False
+    result_analysis_enabled: bool = True
 
 
 RDDBC070 = ErpTableFeatureSpec(
@@ -326,7 +327,7 @@ def _payment_features():
             export_function=f"app.services.rddbc{table}_service.get_rddbc{table}_export_df",
             view_function=f"app.sims.views.rddbc_payment_views.view_rddbc{table}",
             payload_key=f"__io{table}_last_payload", nlq_period_policy="calendar_month",
-        ),), menu_business_group="입출금 관리", menu_target="입출금", scope_bound=True,
+        ),), menu_business_group="장부관리", menu_target={"310":"입출금","320":"어음","330":"담보"}[table], scope_bound=True,
     ) for table in TITLES) + tuple(ErpTableFeatureSpec(
         table_key=key, source_table="dbo.Rddbc"+key[-3:], category="거래관리", required_permission="IO_READ",
         primary_key=PRIMARY_KEYS[key[-3:]], filters=filters(key[-3:]) + tuple(
@@ -338,11 +339,25 @@ def _payment_features():
             export_function=f"app.services.transaction_reports.get_{key}_export_df",
             view_function=f"app.sims.views.rddbc_payment_views.view_{key}",
             payload_key=f"__{key}_last_payload", nlq_period_policy="as_of" if key.startswith("due") else "calendar_month"),),
-        menu_business_group="거래관리", menu_target="거래관리", scope_bound=True,
+        menu_business_group="장부관리", menu_target={"320":"어음","330":"담보"}[key[-3:]], scope_bound=True,
     ) for key,title in REPORT_TITLES.items())
 
 
-ERP_TABLE_FEATURES: tuple[ErpTableFeatureSpec, ...] = (RDDBC070, RDDBC230, RDDBC170_RDDBC180, ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION) + _payment_features()
+def _ledger_features():
+    for side, target, title, table in (("sales", "매출처", "매출원장", "120"), ("purchase", "매입처", "매입원장", "110")):
+        yield ErpTableFeatureSpec(
+            table_key=side+"_ledger", source_table="dbo.Rddbc"+table, category=target,
+            required_permission="IO_READ", primary_key=("거래처코드", "원본키"), filters=(),
+            actions=(ErpTableActionSpec(title, (), "detail",
+                f"app.services.transaction_ledger.get_{side}_result",
+                f"app.services.transaction_ledger.get_{side}_export_df",
+                f"app.sims.views.transaction_ledger_views.view_{side}", f"__{side}_ledger_last_payload"),),
+            menu_business_group="장부관리", menu_target=target, scope_bound=True, nlq_enabled=True,
+            result_analysis_enabled=True,
+        )
+
+
+ERP_TABLE_FEATURES: tuple[ErpTableFeatureSpec, ...] = (RDDBC070, RDDBC230, RDDBC170_RDDBC180, ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION) + _payment_features() + tuple(_ledger_features())
 
 
 def iter_action_specs(*, nlq_only=False) -> tuple[tuple[ErpTableFeatureSpec, ErpTableActionSpec], ...]:
@@ -453,7 +468,8 @@ def registry_completeness_errors() -> list[str]:
             errors.append(f"missing primary key: {feature.table_key}")
         if not feature.menu_business_group or not feature.menu_target:
             errors.append(f"missing menu placement: {feature.table_key}")
-        if feature.menu_target and feature.category != feature.menu_target:
+        # Ledger targets regroup stable execution categories, without rewriting chat history.
+        if feature.menu_business_group != "장부관리" and feature.menu_target and feature.category != feature.menu_target:
             errors.append(f"menu/category mismatch: {feature.table_key}")
         if feature.limit_policy != "common_display_export_safety":
             errors.append(f"unsupported limit policy: {feature.table_key}")

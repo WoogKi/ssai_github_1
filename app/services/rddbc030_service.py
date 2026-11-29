@@ -294,24 +294,54 @@ def _vendor_identity_filters(scope, ven_cd, ven_nm_kw, only_active):
     return where, params
 
 
-def search_vendor_candidates(company_id: int, *, scope="", ven_cd="", ven_nm_kw=""):
+def search_vendor_candidates(company_id: int, *, scope="", ven_cd="", ven_nm_kw="", allow_combined=False,
+                             staff_cd="", staff_nm_kw="", unassigned=False, include_details=False):
     """Company-bound, uncached projection of the existing vendor search contract."""
     import pandas as pd
     from app.services.ssai_auth_service import connect_company_db
 
     ven_cd, ven_nm_kw, scope = _clean_text(ven_cd), _clean_text(ven_nm_kw), _clean_text(scope).lower()
+    staff_cd, staff_nm_kw = _clean_text(staff_cd), _clean_text(staff_nm_kw)
     if (type(company_id) is not int or company_id <= 0
-            or bool(ven_cd) == bool(ven_nm_kw) or len(ven_cd) > 5 or len(ven_nm_kw) > 100
+            or not (ven_cd or ven_nm_kw or staff_cd or staff_nm_kw or unassigned)
+            or (ven_cd and ven_nm_kw and not allow_combined)
+            or len(ven_cd) > 5 or len(ven_nm_kw) > 100
+            or len(staff_cd) > 20 or len(staff_nm_kw) > 100
+            or (unassigned and (staff_cd or staff_nm_kw))
             or any(ord(c) < 32 for c in ven_cd + ven_nm_kw)
             or (ven_nm_kw and not any(c.isalnum() for c in ven_nm_kw))
             or (scope and not _scope_clause(scope))):
         raise ValueError("invalid_vendor_search")
     where, params = _vendor_identity_filters(scope, ven_cd, ven_nm_kw, True)
+    if staff_cd:
+        where.append(f"{_trim(f'V.{COL_SALES_MAN}')} = ?")
+        params.append(staff_cd)
+    if staff_nm_kw:
+        where.append(f"{_trim(f'U.{COL060_USERNM}')} LIKE ?")
+        params.append(_like(staff_nm_kw))
+    if unassigned:
+        where.append(f"NULLIF({_trim(f'V.{COL_SALES_MAN}')}, '') IS NULL")
     columns = ["ERP 거래처코드", "ERP 거래처명", "사업자번호"]
     fields = [COL_VEN_CD, COL_VEN_NM, COL_BIZ_NO]
     projection = ", ".join(f"{_trim('V.' + c)} AS [{label}]" for c, label in zip(fields, columns))
+    if include_details:
+        columns += ["거래처종류", "거래처그룹", "담당자명"]
+        projection += (
+            f", {_trim(f'VenKind.{COL010_HNM}')} AS [거래처종류]"
+            f", {_trim(f'VenGroup.{COL010_HNM}')} AS [거래처그룹]"
+            f", {_trim(f'U.{COL060_USERNM}')} AS [담당자명]"
+        )
+    staff_join = (f"LEFT JOIN dbo.Rddbc060 AS U ON {vendor_staff_key_match('V', 'U')}"
+                  if staff_nm_kw or include_details else "")
+    detail_joins = (
+        _code_join("VenKind", f"V.{COL_VEN_KIND_G}", f"V.{COL_VEN_KIND}")
+        + _code_join("VenGroup", f"V.{COL_VEN_GROUP_G}", f"V.{COL_VEN_GROUP}")
+        if include_details else ""
+    )
     sql = f"""SELECT TOP (201) {projection}
 FROM {T} AS V
+{staff_join}
+{detail_joins}
 WHERE {' AND '.join(where)}
 ORDER BY V.{COL_VEN_CD}, V.{COL_VEN_NM}, V.{COL_BIZ_NO}"""
     conn, cursor = None, None

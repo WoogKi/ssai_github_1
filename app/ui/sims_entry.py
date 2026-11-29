@@ -68,8 +68,7 @@ def _panel_sidebar() -> Dict[str, str]:
         "마스터관리",
         "재고관리",
         "입출고/명세서/재고",
-        "입출금 관리",
-        "거래관리",
+        "장부관리",
         "분석/KPI",
         "KPIS",
     ]
@@ -106,7 +105,7 @@ def _panel_sidebar() -> Dict[str, str]:
     }
 
     # 신규 ERP table feature는 기존 마스터 메뉴를 유지한 채 명시된 위치에만 병합한다.
-    from app.sims.meta.erp_table_feature_registry import menu_actions, menu_targets
+    from app.sims.meta.erp_table_feature_registry import get_action_spec, menu_actions, menu_targets
 
     for target in master_target_options:
         registered_actions = menu_actions(
@@ -223,6 +222,9 @@ def _panel_sidebar() -> Dict[str, str]:
     def _business_group_from_selected(selected: dict) -> str:
         cat = _clean(selected.get("category"))
         action = _clean(selected.get("action"))
+        resolved = get_action_spec(action)
+        if resolved and resolved[0].menu_business_group == "장부관리":
+            return "장부관리"
 
         if cat in master_target_options:
             return "마스터관리"
@@ -237,10 +239,8 @@ def _panel_sidebar() -> Dict[str, str]:
             return "분석/KPI"
         if cat == "KPIS":
             return "KPIS"
-        if cat == "거래관리":
-            return "거래관리"
-        if cat == "입출금":
-            return "입출금 관리"
+        if cat in ("거래관리", "입출금"):
+            return "장부관리"
 
         # action만 남아 있는 경우 보정
         for actions in io_action_group_map.values():
@@ -375,14 +375,17 @@ def _panel_sidebar() -> Dict[str, str]:
                 key=action_key,
             )
 
-        elif business_group == "입출금 관리":
-            category = "입출금"
-            action = st.selectbox("작업선택", list(menu_actions(
-                business_group="입출금 관리", target="입출금")), key="__sims_action_payment")
-        elif business_group == "거래관리":
-            category = "거래관리"
-            action = st.selectbox("기준 원본 및 작업", list(menu_actions(
-                business_group="거래관리", target="거래관리")), key="__sims_action_transaction")
+        elif business_group == "장부관리":
+            targets = list(menu_targets(business_group=business_group))
+            prior = get_action_spec(current_action)
+            default = prior[0].menu_target if prior and prior[0].menu_target in targets else targets[0]
+            _ensure_select_value("__sims_ledger_target", targets, default)
+            target = st.selectbox("관리대상", targets, key="__sims_ledger_target")
+            options = list(menu_actions(business_group=business_group, target=target))
+            key = "__sims_ledger_action_" + target
+            _ensure_select_value(key, options, current_action if current_action in options else options[0])
+            action = st.selectbox("작업선택", options, key=key)
+            category = get_action_spec(action)[0].category
 
         elif business_group == "KPIS":
             category = "KPIS"

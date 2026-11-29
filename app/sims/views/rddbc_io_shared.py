@@ -781,6 +781,7 @@ def _clear_vendor_candidate_state(prefix: str) -> None:
         f"{prefix}_vendor_pick",
         f"{prefix}_vendor_msg",
         f"{prefix}_vendor_lookup_name",
+        f"{prefix}_vendor_lookup_inputs",
         f"{prefix}_vendor_reset_pending",
     ]:
         st.session_state.pop(k, None)
@@ -1864,6 +1865,8 @@ def _render_vendor_candidate_row(
     name_label: str = "거래처명",
     search_label: str = "후보검색",
     pick_label: str = "거래처 후보선택",
+    fill_selection: bool = False,
+    pick_inside: bool = True,
 ) -> tuple[str, str, bool]:
     c1, c2, c3, c4 = st.columns([2, 4, 1.4, 4])
     with c1:
@@ -1877,19 +1880,30 @@ def _render_vendor_candidate_row(
             on_click=_trigger_panel_inner_submit,
         )
     with c4:
+        inputs = st.session_state.get(f"{prefix}_vendor_lookup_inputs")
+        if inputs is not None and inputs != (ven_cd.strip(), ven_nm.strip()):
+            _clear_vendor_candidate_state(prefix)
         vendor_rows = st.session_state.get(f"{prefix}_vendor_candidates", []) or []
         vendor_options = [""] + [f"{cd} | {nm}" for cd, nm in vendor_rows]
-        st.selectbox(
-            pick_label,
-            options=vendor_options,
-            key=f"{prefix}_vendor_pick",
-        )
+        if pick_inside:
+            st.selectbox(pick_label, options=vendor_options, key=f"{prefix}_vendor_pick")
 
     vendor_msg = st.session_state.get(f"{prefix}_vendor_msg", "")
     if vendor_msg:
         st.caption(vendor_msg)
 
     return ven_cd, ven_nm, vendor_search
+
+
+def _fill_vendor_choice(prefix: str) -> None:
+    selected = st.session_state.get(f"{prefix}_vendor_pick", "")
+    rows = st.session_state.get(f"{prefix}_vendor_candidates") or []
+    if selected not in {f"{cd} | {nm}" for cd, nm in rows}:
+        return
+    code, name = selected.split(" | ", 1)
+    st.session_state[f"{prefix}_ven_cd"] = code
+    st.session_state[f"{prefix}_ven_nm"] = name
+    st.session_state[f"{prefix}_vendor_lookup_inputs"] = (code, name)
 
 
 def _render_product_candidate_row(

@@ -2152,7 +2152,7 @@ def _apply_panel_display_limit_to_payload(payload: Dict[str, Any], title: str = 
             log_state = _panel_stale_payload_log_state(payload_stamp, current_stamp)
             log.info(
                 "[panel] skip stale table stash after company change action=%s payload_company_id=%s current_company_id=%s db_mismatch=%s",
-                action,
+                payload.get("action") or title,
                 log_state["payload_company_id"],
                 log_state["current_company_id"],
                 log_state["db_mismatch"],
@@ -2172,7 +2172,7 @@ def _apply_panel_display_limit_to_payload(payload: Dict[str, Any], title: str = 
                 payload["df_display"] = df_disp
             else:
                 return
-        df_disp = normalize_display_df_for_streamlit(df_disp)
+        df_disp = normalize_display_df_for_streamlit(df_disp, meta=payload.get("meta"))
         payload["df_display"] = df_disp
 
         if not isinstance(df_full, pd.DataFrame) or df_full.empty:
@@ -2200,8 +2200,6 @@ def _apply_panel_display_limit_to_payload(payload: Dict[str, Any], title: str = 
             payload=payload,
             title=title,
         )
-        limited = normalize_display_df_for_streamlit(limited)
-
         payload["df_display"] = limited
         payload["columns"] = list(limited.columns)
         payload["records"] = limited.to_dict(orient="records")

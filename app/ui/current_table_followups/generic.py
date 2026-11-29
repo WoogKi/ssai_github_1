@@ -1622,6 +1622,8 @@ def _exact_role_result(df, query, top_n, roles, *, statistics=None, separate_dir
 
     body = re.sub(r"^(현재\s*표|현재\s*조회\s*결과|현재\s*결과)", "", _normalize_common_filter_query(query)).strip()
     body = re.sub(r"^에서\s*", "", body)
+    for alias in roles.get("metric_aliases", ()):
+        body = re.sub(re.escape(alias), metric, body)
     for target, count_col in roles.get("related_counts", {}).items():
         if re.fullmatch(r"(?:전체\s*|고유\s*)?(?:연결|관련)\s*"+re.escape(target)+r"\s*건수(?:\s*(?:집계|합계))?[?]?", body):
             keys = list(roles["relation_keys"])
@@ -1637,6 +1639,12 @@ def _exact_role_result(df, query, top_n, roles, *, statistics=None, separate_dir
     if re.search(r"현재\s*표", body):
         raise ValueError("두 현재표 질문은 각각 입력해 주세요. 두 기준을 함께 보려면 '현재표 월별 거래처별 집계'처럼 입력하세요.")
     work = df
+    row_filter = roles.get("row_filter")
+    if row_filter:
+        column, values = row_filter
+        if column not in df or not values:
+            raise ValueError("원본 상세행 범위를 확인할 수 없습니다.")
+        work = df.loc[df[column].isin(values)]
     aliases = {alias: col for col in dims for alias in _group_aliases(col)}
     aliases.update({_compact(alias): col for alias, col in roles.get("aliases", {}).items() if col in dims})
     aliases.update({_compact(c): c for c in dims})
@@ -1699,6 +1707,7 @@ def _exact_role_result(df, query, top_n, roles, *, statistics=None, separate_dir
         compact = re.sub(r"(?:조회|검색|조히)$", "", compact)
     detail = any(w in compact for w in ("목록","상세","내역","보여","필터"))
     remaining = re.sub(r"보여주세요|보여줘|해주세요|해줘|합계|집계|건수|행수|총액|요약|목록|상세|내역|전체|필터|금액|순위|그리고|[?,·]", "", compact)
+    remaining = remaining.replace(_compact(metric), "")
     for term, column in roles.get("distinct_terms", {}).items():
         if term in remaining:
             raise ValueError(f"이 표의 집계 기준은 {term}이 아닙니다. '현재표 {column}별 집계'로 확인해 주세요.")

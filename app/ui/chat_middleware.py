@@ -3690,6 +3690,31 @@ def _build_sims_analysis_context_from_df(
         meta=meta,
         columns=list(base_df.columns),
     )
+    if action in {"매출원장", "매입원장"} and isinstance(meta.get("ledger_summary"), dict):
+        if len(base_df) != meta.get("row_count_total"):
+            return {}
+        summary = dict(meta["ledger_summary"])
+        if {"행구분", "기간변동"}.issubset(base_df.columns):
+            period_row = base_df.loc[base_df["행구분"] == "기간계"]
+            if len(period_row) == 1:
+                summary["기간변동"] = period_row.iloc[0]["기간변동"]
+        facts = {
+            "ledger_summary": {key: "" if value is None else str(value) for key, value in summary.items()},
+            "source_rows": len(base_df),
+            "interpretation_limits": (
+                "이월·잔액은 시점 값입니다. 상세·소계·월계·기간계를 재합산하지 말고 "
+                "검증된 ledger_summary 수치만 사용하세요. 실잔고는 미확정입니다."
+            ),
+        }
+        return {"kind": "SIMS_ANALYSIS_CONTEXT_V1", "action": action,
+                "analysis_key": str(uuid.uuid4()), "query_scope": meta.get("query_scope"),
+                "source_room_id": meta.get("source_room_id"),
+                "analysis_profile_id": profile["profile_id"], "row_count": len(base_df),
+                "display_row_count": meta.get("row_count_display"),
+                "analysis_scope": "full_source", "whole_table_facts": facts,
+                "query_scope_summary": str(meta.get("query_summary") or ""),
+                "sample_records": [], "analysis_text": str(facts),
+                "llm_rules": facts["interpretation_limits"]}
     if meta.get("analysis_roles"):
         if len(base_df) != meta.get("row_count_total"):
             return {}
@@ -4106,7 +4131,7 @@ def _build_full_source_analysis_ctx(
         key: meta[key] for key in (
             "analysis_type", "query_summary", "condition", "amount_label",
             "amount_priority", "flow", "business_terms", "table_key",
-            "source_table_key", "current_table_followup",
+            "source_table_key", "current_table_followup", "ledger_summary",
         ) if key in meta
     }
     clean_meta.update(
@@ -4220,6 +4245,8 @@ def _select_sims_analysis_ctx_for_table(
     table_key = str(table_key or "").strip()
     action = str(action or "").strip()
     meta = dict(meta or {})
+    if not _result_analysis_enabled(action):
+        return None, "unavailable"
 
     if table_key:
         cached = _sims_analysis_ctx_cache().get(table_key)
@@ -4249,6 +4276,12 @@ def _select_sims_analysis_ctx_for_table(
     return None, "missing"
 
 
+def _result_analysis_enabled(action):
+    from app.sims.meta.erp_table_feature_registry import get_action_spec
+    registered = get_action_spec(action)
+    return not registered or registered[0].result_analysis_enabled
+
+
 def _run_clicked_sims_llm_analysis(
     *,
     prompt: str,
@@ -4260,6 +4293,9 @@ def _run_clicked_sims_llm_analysis(
     context_source: str = "",
 ) -> None:
     """Run LLM analysis for the table that owns the clicked button."""
+    if not _result_analysis_enabled(action):
+        st.info("이 업무의 결과 분석은 아직 제공하지 않습니다.")
+        return
     from app.services.erp_table_query_service import allow_result
     if not allow_result(action, analysis_ctx):
         st.warning("조회 당시 회사·권한이 변경되었습니다.")
@@ -5015,6 +5051,7 @@ def _export_candidate_covers_display(
     display_df: Any,
     *,
     expected_column_count: int = 0,
+    display_column_sources: Optional[Dict[str, str]] = None,
 ) -> bool:
     """Require an export source to preserve both rows and the visible projection."""
     if not isinstance(candidate, pd.DataFrame) or candidate.empty:
@@ -5024,7 +5061,13 @@ def _export_candidate_covers_display(
             return False
         display_columns = {str(column) for column in display_df.columns}
         candidate_columns = {str(column) for column in candidate.columns}
-        if not display_columns.issubset(candidate_columns):
+        sources = display_column_sources or {}
+        if not isinstance(sources, dict) or any(
+            str(display) not in display_columns or not isinstance(source, str) or not source
+            for display, source in sources.items()
+        ):
+            return False
+        if not {str(sources.get(column, column)) for column in display_columns}.issubset(candidate_columns):
             return False
     return expected_column_count <= 0 or len(candidate.columns) >= expected_column_count
 
@@ -5122,6 +5165,7 @@ def _resolve_payload_full_download_source(
                 candidate,
                 display_df,
                 expected_column_count=expected_column_count,
+                display_column_sources=meta.get("display_column_sources"),
             ):
                 partial_seen = True
                 if rows >= partial_source_rows:
@@ -5933,6 +5977,7 @@ def _render_sims_result_actions_fragment(
         run_llm = st.button(
             "LLM 분석",
             key=f"sims_llm_analysis_fragment_btn_{key_suffix}",
+            disabled=not _result_analysis_enabled(clicked_action),
             width="stretch",
         )
 
@@ -6222,7 +6267,7 @@ def _render_sims_result_actions_lazy(
             return
         if not allow_result(clicked_action, clicked_meta, export=True):
             st.caption("다운로드에는 EXPORT_EXCEL 권한이 필요합니다.")
-            if st.button("LLM 분석", key="sims_analysis_only_"+key_suffix):
+            if _result_analysis_enabled(clicked_action) and st.button("LLM 분석", key="sims_analysis_only_"+key_suffix):
                 ctx, source = _select_sims_analysis_ctx_for_table(table_key=table_key, action=clicked_action,
                                                                    meta=clicked_meta, download_df=download_df)
                 _run_clicked_sims_llm_analysis(prompt=prompt, key_suffix=key_suffix, table_key=table_key,
@@ -6254,6 +6299,7 @@ def _render_sims_result_actions_lazy(
             run_llm = st.button(
                 "LLM 분석",
                 key=f"sims_llm_analysis_btn_lazy_empty_{key_suffix}",
+                disabled=not _result_analysis_enabled(clicked_action),
                 width="stretch",
             )
 
@@ -6346,6 +6392,7 @@ def _render_sims_result_actions_lazy(
             run_llm = st.button(
                 "LLM 분석",
                 key=f"sims_llm_analysis_btn_lazy_{key_suffix}",
+                disabled=not _result_analysis_enabled(clicked_action),
                 width="stretch",
             )
 
@@ -6536,6 +6583,7 @@ def _render_sims_result_actions_plain(
         run_llm = st.button(
             "LLM 분석",
             key=f"sims_llm_analysis_btn_{key_suffix}",
+            disabled=not _result_analysis_enabled(clicked_action),
             width="stretch",
         )
 
@@ -7795,12 +7843,13 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None) -> Di
                 pd.DataFrame(df_display, copy=False) if action_name == "병원발주계산" else df_display
             )
 
-            _build_sims_context_from_result(
-                payload,      # 정규화된 payload 기준
-                action_name,
-                params,
-                df_llm,
-            )
+            if not (meta.get("candidate_table") and action_name in {"매출원장", "매입원장"}):
+                _build_sims_context_from_result(
+                    payload,      # 정규화된 payload 기준
+                    action_name,
+                    params,
+                    df_llm,
+                )
         elif str(payload.get("type") or "").strip().lower() != "dashboard_lite":
             log.info(
                 "[chat] SIMS result has no DataFrame; skip context build (keys=%s)",
@@ -7913,7 +7962,12 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None) -> Di
                 else:
                     df_display_for_ui = None
 
-            if isinstance(df_display_for_ui, pd.DataFrame) and not df_display_for_ui.empty:
+            if (isinstance(df_display_for_ui, pd.DataFrame) and not df_display_for_ui.empty
+                    and (payload.get("meta") or {}).get("candidate_table")
+                    and action_name in {"매출원장", "매입원장"}):
+                meta = dict(payload.get("meta") or {})
+                ss.setdefault("sims_tables", {})[meta["table_key"]] = df_display_for_ui
+            elif isinstance(df_display_for_ui, pd.DataFrame) and not df_display_for_ui.empty:
                 ss.setdefault("sims_tables", {})
                 ss.setdefault("sims_export_tables", {})
                 ss.setdefault("__sims_export_tables_by_key", {})
@@ -8013,7 +8067,12 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None) -> Di
                         display_rows_for_followup,
                     )
 
-                    if expected_rows_for_followup > display_rows_for_followup:
+                    full_source_ready = (
+                        isinstance(df_full_for_export, pd.DataFrame)
+                        and len(df_full_for_export) == expected_rows_for_followup
+                        and meta.get("full_source_verified") is True
+                    )
+                    if expected_rows_for_followup > display_rows_for_followup and not full_source_ready:
                         item_for_export = {
                             "action": action_for_export,
                             "title": payload.get("title"),
@@ -8088,6 +8147,14 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None) -> Di
                                 len(full_df_for_followup),
                                 expected_rows_for_followup,
                             )
+                    elif expected_rows_for_followup > display_rows_for_followup:
+                        log.info(
+                            "[chat.full_source.reuse] action=%s full_rows=%s display_rows=%s source_call_count=%s",
+                            action_for_export,
+                            expected_rows_for_followup,
+                            display_rows_for_followup,
+                            int(meta.get("source_call_count") or 0),
+                        )
 
                 except Exception as exc:
                     log.warning("[chat.stash.export] followup full dataframe failed error_type=%s", type(exc).__name__)
@@ -9734,7 +9801,7 @@ def _lookup_sims_table_payload_for_render(
         recs = item.get("records")
         cols = item.get("columns")
         if recs is not None and cols is not None:
-            return pd.DataFrame.from_records(recs, columns=cols), "item.records"
+            return pd.DataFrame(recs, columns=cols, dtype=object if (meta or {}).get("exact_columns") else None), "item.records"
     except Exception:
         pass
 
@@ -9742,7 +9809,7 @@ def _lookup_sims_table_payload_for_render(
         recs = (meta or {}).get("records") or (meta or {}).get("df")
         cols = (meta or {}).get("columns")
         if recs is not None and cols is not None:
-            return pd.DataFrame.from_records(recs, columns=cols), "meta.records"
+            return pd.DataFrame(recs, columns=cols, dtype=object if (meta or {}).get("exact_columns") else None), "meta.records"
     except Exception:
         pass
 
@@ -10490,7 +10557,7 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
         )
 
         if bool(meta.get("candidate_table")):
-            # 제품수불현황 후보표 안내
+            # 후보표 안내
             guide_text = ""
             for guide_value in (meta.get("summary_md"), item.get("message"), item.get("data")):
                 guide_text = _safe_user_facing_payload_text(guide_value)
@@ -10500,7 +10567,7 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
                 guide_text = _user_facing_internal_object_message(item.get("data")) or ""
 
             if not guide_text:
-                guide_text = "제품 후보 목록입니다. 원하는 번호를 채팅창에 입력해 주세요. 예: 1번 / 첫번째 제품"
+                guide_text = "후보 목록입니다. 원하는 번호를 채팅창에 입력해 주세요."
 
             # st.info는 여백이 커서 표와 따로 노는 느낌이 있으므로 compact 안내문으로 표시
             st.markdown(
@@ -10592,6 +10659,19 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
             ):
                 with st.expander("meta", expanded=False):
                     st.json(meta)
+
+        ledger_summary = meta.get("ledger_summary") if isinstance(meta, dict) else None
+        if t == "table" and isinstance(ledger_summary, dict) and ledger_summary:
+            st.caption(" · ".join(
+                f"{label} {ledger_summary.get(label) or '미등록'}"
+                for label in ("거래처코드", "거래처명", "담당자명", "조회기간")
+            ))
+            labels = [key for key in ledger_summary
+                      if key not in {"거래처코드", "거래처명", "담당자코드", "담당자명", "조회기간"}]
+            for start in (0, 3):
+                for column, label in zip(st.columns(3), labels[start:start + 3]):
+                    value = ledger_summary[label]
+                    column.metric(label, "" if value is None else f"{int(value):,}")
 
         _render_structured_presentation_poc(item)
 
@@ -10780,6 +10860,11 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
                     # 후보표 컬럼 순서 고정
                     preferred_cols = [
                         "번호",
+                        "거래처코드",
+                        "거래처명",
+                        "거래처종류",
+                        "거래처그룹",
+                        "담당자명",
                         "제품코드",
                         "제품명",
                         "제조사명",
@@ -10792,7 +10877,7 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
                     candidate_df = candidate_df[use_cols + extra_cols]
 
                     # 코드 컬럼은 앞자리 0 보존
-                    for code_col in ["제품코드", "보험코드", "표준코드", "제조사코드"]:
+                    for code_col in ["거래처코드", "제품코드", "보험코드", "표준코드", "제조사코드"]:
                         if code_col in candidate_df.columns:
                             candidate_df[code_col] = candidate_df[code_col].astype(str).str.strip()
 
@@ -10811,6 +10896,12 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
                             "제품코드",
                             width=90,
                         )
+
+                    for name, width in (("거래처코드", 100), ("거래처명", 300),
+                                        ("거래처종류", 110), ("거래처그룹", 130),
+                                        ("담당자명", 120)):
+                        if name in candidate_df.columns:
+                            column_config[name] = st.column_config.TextColumn(name, width=width)
 
                     if "제품명" in candidate_df.columns:
                         column_config["제품명"] = st.column_config.TextColumn(

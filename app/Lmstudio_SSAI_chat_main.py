@@ -6111,32 +6111,21 @@ def is_sims_related_question(text: str) -> bool:
 
 
 def _is_pending_product_pick_text(user_input: str) -> bool:
-    pending = st.session_state.get("__io_pending_product_pick") or {}
-    if not isinstance(pending, dict) or not pending.get("candidates"):
+    product = st.session_state.get("__io_pending_product_pick") or {}
+    registered = st.session_state.get("__sims_registered_pick") or {}
+    has_product = isinstance(product, dict) and bool(product.get("candidates"))
+    has_registered = isinstance(registered, dict) and bool(registered.get("codes"))
+    if not (has_product or has_registered):
         return False
 
     t = (user_input or "").strip()
     if not t:
         return False
-
-    # 예: 1번 / 2번으로 조회 / 3번 선택
-    temp = t.replace("조회", "").replace("선택", "").replace("으로", "").strip()
-    if temp.endswith("번"):
-        num = temp[:-1].strip()
-        if num.isdigit():
-            return True
-
-    # 예: 첫번째 제품 / 첫 번째 / 두번째
-    if any(k in t for k in (
-        "첫번째", "첫 번째",
-        "두번째", "두 번째",
-        "세번째", "세 번째",
-        "네번째", "네 번째",
-        "다섯번째", "다섯 번째",
-    )):
-        return True
-
-    return False
+    from app.sims.nlq.nlq_router import (
+        _extract_pending_product_choice_index, _is_pending_pick_cancel_text,
+    )
+    return (_extract_pending_product_choice_index(t) is not None
+            or _is_pending_pick_cancel_text(t))
 
 
 MAX_MSG_CHARS_TO_MODEL = 20_000

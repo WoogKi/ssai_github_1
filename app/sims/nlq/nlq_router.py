@@ -471,6 +471,9 @@ def _extract_pending_product_choice_index(txt: str) -> int | None:
     if not t:
         return None
 
+    if re.fullmatch(r"[1-9]\d*", t):
+        return int(t)
+
     m = re.search(r"([1-9]\d*)\s*번(?:으로)?(?:\s*조회|\s*선택)?", t)
     if m:
         try:
@@ -1382,21 +1385,34 @@ def _is_explicit_codes_master_intent(txt: str) -> bool:
 
 def _registered_detail_request(text, state, room):
     from app.services.payment_nlq import is_detail_edit, match_payment, revision
+    from app.services.erp_table_nlq import ledger_mode_edit, match_ledger_nlq
     from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
+    TITLES = {**TITLES, "sales_ledger": "매출원장", "purchase_ledger": "매입원장"}
 
     pending = (state or {}).get("__sims_registered_pick")
     if pending and (
-        re.fullmatch(r"[1-9]\d{0,3}\s*번(?:\s*(?:선택|조회))?", text)
+        re.fullmatch(r"[1-9]\d{0,3}(?:\s*번(?:\s*(?:선택|조회))?)?", text)
         or _is_pending_pick_cancel_text(text)
     ):
         return pending["table"], text, {"pick": pending}
     update = revision(text)
+    if update is None:
+        update = ledger_mode_edit(text)
+    if pending and update is not None and not pending.get("resolved_once"):
+        return None
     if update is not None and state is not None:
         key = state.get("__sims_current_table_source_key")
         previous = (state.get("__sims_export_table_provenance_by_key") or {}).get(
             key, {}
         )
-        explicit = match_payment(text)
+        latest_nlq = next((msg for msg in reversed((room or {}).get("messages") or [])
+                           if isinstance(msg, dict) and msg.get("role") == "assistant"
+                           and (msg.get("meta") or {}).get("nlq")), {})
+        latest_meta = latest_nlq.get("meta") or {}
+        if (latest_nlq.get("action") != previous.get("action")
+                and latest_meta.get("result_status") in {"candidate_required", "input_required", "selection_required"}):
+            return None
+        explicit = match_ledger_nlq(text) or match_payment(text)
         if (
             key
             and previous.get("revision_params") is not None
@@ -1407,7 +1423,8 @@ def _registered_detail_request(text, state, room):
             == previous.get("room_id")
             and previous.get("action")
             == state.get("__sims_current_table_source_action")
-            and previous.get("action") == state.get("__sims_last_table_action")
+            and previous.get("full_source_verified") is True
+            and previous.get("query_scope")
             and key in (state.get("__sims_export_tables_by_key") or {})
         ):
             for table, title in TITLES.items():
@@ -1416,12 +1433,12 @@ def _registered_detail_request(text, state, room):
                 ):
                     return (
                         (table, update, previous)
-                        if explicit or is_detail_edit(table, update)
+                        if explicit or table.endswith("_ledger") or is_detail_edit(table, update)
                         else None
                     )
         # A condition edit must not silently become an unfiltered new query.
         return (explicit, "", {}) if explicit else None
-    table = match_payment(text)
+    table = match_ledger_nlq(text) or match_payment(text)
     return (table, text, {}) if table else None
 
 
@@ -1490,6 +1507,7 @@ def _run_registered_detail(request, room, state):
 
     table, phrase, previous = request
     from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
+    TITLES = {**TITLES, "sales_ledger": "매출원장", "purchase_ledger": "매입원장"}
     calls, params, phase = 0, {}, "ownership"
     condition_hint = ""
     trace_id = uuid.uuid4().hex
@@ -1508,26 +1526,16 @@ def _run_registered_detail(request, room, state):
 
     trace("start")
     room_id = str(room.get("id") or "")
-    picked = state.pop("__sims_registered_pick", None)
+    picked = state.get("__sims_registered_pick") if table.endswith("_ledger") and previous.get("pick") else state.pop("__sims_registered_pick", None)
     try:
         if not room_id or room_id != str(state.get("current_room") or ""):
             raise PermissionError
         feature, action = get_action_spec(TITLES[table])
         if previous.get("pick"):
-            last_assistant = next(
-                (
-                    msg
-                    for msg in reversed(room.get("messages") or [])
-                    if msg.get("role") == "assistant"
-                ),
-                {},
-            )
             if (
                 not picked
                 or picked is not previous["pick"]
                 or picked["room_id"] != room_id
-                or state.get("__sims_last_msg_id") != picked["message_id"]
-                or last_assistant.get("id") != picked["message_id"]
                 or picked["source_key"] != state.get("__sims_current_table_source_key")
             ):
                 raise PermissionError
@@ -1535,6 +1543,7 @@ def _run_registered_detail(request, room, state):
                 feature.required_permission, expected=picked["query_scope"]
             )
             if _is_pending_pick_cancel_text(phrase):
+                state.pop("__sims_registered_pick", None)
                 trace("finish", result_status="cancelled")
                 push_sims_result_to_chat(
                     dict(
@@ -1555,7 +1564,7 @@ def _run_registered_detail(request, room, state):
                 raise ValueError("후보 번호를 확인해 주세요.")
             plan = picked["plan"]
             filters = dict(plan["params"]["filters"])
-            filters.pop("vendor_name")
+            filters.pop("vendor_name", None)
             filters["vendor_cd"] = picked["codes"][index - 1]
             plan = dict(plan, params=dict(plan["params"], filters=filters))
         else:
@@ -1573,6 +1582,11 @@ def _run_registered_detail(request, room, state):
                 condition_hint = (plan or {}).get("condition_hint", "")
                 raise ValueError("조건을 확인해 주세요.")
             params = plan["params"]
+            if table.endswith("_ledger") and (
+                plan.get("candidate_filters") or
+                (params["filters"].get("vendor_name") and not params["filters"].get("vendor_cd"))
+            ):
+                want_pick = True
             trace("parsed")
             phase = "authorization"
             scope = query_scope(
@@ -1582,24 +1596,43 @@ def _run_registered_detail(request, room, state):
             if want_pick:
                 phase = "candidate"
                 filters = plan["params"]["filters"]
-                if not filters.get("vendor_name") or filters.get("vendor_cd"):
-                    raise ValueError("거래처명을 지정해 주세요.")
-                options = scoped_vendor_options(filters["vendor_name"], scope)
-                msg = (
-                    "거래처 후보 번호를 선택해 주세요.\n"
-                    + "\n".join(
-                        f"{i}번: {c} {n}" for i, (c, n) in enumerate(options, 1)
+                if table.endswith("_ledger"):
+                    options = scoped_vendor_options(
+                        filters.get("vendor_name", ""), scope,
+                        code=filters.get("vendor_cd", ""),
+                        vendor_scope="sales" if table == "sales_ledger" else "purchase",
+                        include_details=True,
+                        **plan.get("candidate_filters", {}),
                     )
-                    if options
-                    else "일치하는 거래처 후보가 없습니다."
+                else:
+                    if not filters.get("vendor_name") or filters.get("vendor_cd"):
+                        raise ValueError("거래처명을 지정해 주세요.")
+                    options = scoped_vendor_options(filters["vendor_name"], scope)
+                if table.endswith("_ledger") and len(options) == 1:
+                    filters["vendor_cd"] = options[0]["거래처코드"]
+                    filters.pop("vendor_name", None)
+                    want_pick = False
+                else:
+                    want_pick = True
+            if want_pick:
+                if table.endswith("_ledger") and options:
+                    candidate_df = pd.DataFrame(options)
+                    candidate_df.insert(0, "번호", range(1, len(candidate_df) + 1))
+                else:
+                    candidate_df = pd.DataFrame()
+                msg = (
+                    f"거래처 후보 {len(options):,}건입니다. 번호를 선택하거나 취소해 주세요."
+                    if options else "일치하는 거래처 후보가 없습니다."
                 )
                 receipt = push_sims_result_to_chat(
                     dict(
                         action=action.action,
                         title=action.action,
-                        type="text",
+                        type="table" if not candidate_df.empty else "text",
                         final=True,
-                        data=msg,
+                        data=candidate_df if not candidate_df.empty else msg,
+                        df=candidate_df if not candidate_df.empty else None,
+                        df_display=candidate_df if not candidate_df.empty else None,
                         message=msg,
                         meta={
                             "query_scope": scope,
@@ -1610,6 +1643,10 @@ def _run_registered_detail(request, room, state):
                             "nlq": True,
                             "source_call_count": 0,
                             "candidate_call_count": 1,
+                            "candidate_table": not candidate_df.empty,
+                            "candidate_count": len(options),
+                            "row_count": len(candidate_df),
+                            "row_count_total": len(candidate_df),
                             "_force_push": True,
                         },
                     ),
@@ -1622,7 +1659,7 @@ def _run_registered_detail(request, room, state):
                         query_scope=scope,
                         room_id=room_id,
                         message_id=state["__sims_last_msg_id"],
-                        codes=[c for c, _ in options],
+                        codes=[row["거래처코드"] for row in options] if table.endswith("_ledger") else [c for c, _ in options],
                         source_key=state.get("__sims_current_table_source_key"),
                     )
                 trace("finish", result_status="candidate_required" if options else "not_found")
@@ -1716,8 +1753,13 @@ def _run_registered_detail(request, room, state):
             is None
         ):
             raise PermissionError
+        if picked and table.endswith("_ledger"):
+            picked["source_key"] = state.get("__sims_current_table_source_key")
+            picked["resolved_once"] = True
         trace("finish", rows=len(result["df"]), result_status="success" if len(full) else "no_data")
     except (ValueError, PermissionError) as exc:
+        if isinstance(exc, PermissionError):
+            state.pop("__sims_registered_pick", None)
         status = ("permission_denied" if isinstance(exc, PermissionError) else
                   "input_required" if phase in {"ownership", "parse", "candidate"} else "query_error")
         trace("error", error=exc, result_status=status)
@@ -1790,7 +1832,8 @@ def resolve_new_sims_nlq_candidate(txt: str, *, session_state=None, room=None) -
     registered = _registered_detail_request(normalized, session_state, room)
     if registered:
         from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
-        return {"route": "io", "action": TITLES[registered[0]]}
+        ledger_titles = {"sales_ledger": "매출원장", "purchase_ledger": "매입원장"}
+        return {"route": "io", "action": {**TITLES, **ledger_titles}[registered[0]]}
 
     # Mirror the deterministic codes-first boundary used at execution time.
     # The final code action is chosen only by the handler; this candidate is

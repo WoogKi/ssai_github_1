@@ -232,16 +232,30 @@ def query_scope(permission, *, expected=None, export=False, fresh=True):
     return scope
 
 
-def scoped_vendor_options(text, scope):
-    if not text.strip():
+def scoped_vendor_options(text, scope, *, code="", vendor_scope="", staff_cd="", staff_name="", unassigned=False,
+                          include_details=False):
+    name, code = text.strip(), code.strip()
+    if not (name or code or staff_cd or staff_name or unassigned):
         return []
     from app.services.rddbc030_service import search_vendor_candidates
     query_scope("IO_READ", expected=scope)
     try:
-        frame = search_vendor_candidates(scope["company_id"], ven_nm_kw=text.strip())
+        options = {"ven_nm_kw": name, "include_details": include_details}
+        if code:
+            options.update(ven_cd=code, allow_combined=bool(name))
+        if vendor_scope:
+            options["scope"] = vendor_scope
+            options.update(staff_cd=staff_cd, staff_nm_kw=staff_name, unassigned=unassigned)
+        frame = search_vendor_candidates(scope["company_id"], **options)
     except Exception:
         raise RuntimeError("거래처 후보를 조회할 수 없습니다. 입력과 연결 상태를 확인해 주세요.") from None
     query_scope("IO_READ", expected=scope)
+    if include_details:
+        columns = ["ERP 거래처코드", "ERP 거래처명", "거래처종류", "거래처그룹", "담당자명"]
+        frame = frame.drop_duplicates(subset=["ERP 거래처코드"], keep="first")
+        return [dict(zip(("거래처코드", "거래처명", "거래처종류", "거래처그룹", "담당자명"),
+                         ("" if pd.isna(value) else str(value).strip() for value in row)))
+                for row in frame[columns].itertuples(index=False, name=None)]
     return [(str(c).strip(), str(n).strip()) for c, n in
             frame[["ERP 거래처코드", "ERP 거래처명"]].itertuples(index=False, name=None)]
 
