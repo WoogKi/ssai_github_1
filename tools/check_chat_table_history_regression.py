@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib
+import ast
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -66,9 +67,25 @@ def main() -> int:
         if not chat._should_full_render_sims_table(first, first["meta"]):
             failures.append("download_prepare did not reuse the canonical history table")
 
-    main_source = (PROJECT_ROOT / "app" / "Lmstudio_SSAI_chat_main.py").read_text(encoding="utf-8")
-    if 'in {"chat_room_change", "download_prepare"}' not in main_source:
-        failures.append("download_prepare still renders the SIMS panel and can re-push a result")
+    main_source = (PROJECT_ROOT / "app" / "Lmstudio_SSAI_chat_main.py").read_text(encoding="utf-8-sig")
+    tree = ast.parse(main_source)
+    # Execute the actual panel gate, not one historical spelling of its condition.
+    block = next(node.body for node in ast.walk(tree) if isinstance(node, ast.If)
+                 and ast.unparse(node.test) == "str(mode).startswith('Panel')")
+    start = next(i for i, node in enumerate(block) if isinstance(node, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "should_render" for t in node.targets))
+    gate = compile(ast.Module(body=block[start:start + 3], type_ignores=[]), "panel-gate", "exec")
+    for action in ("매출처 잔고내역서", "매입처 잔고내역서", "현재고 조회", "입출금 조회"):
+        for reason in ("chat_room_change", "download_prepare", "current_table_followup", ""):
+            panel_state = {"__ui_rerun_reason_current": reason}
+            scope = dict(st=type("UI", (), {"session_state": panel_state})(),
+                         selected_now={"action": action}, has_selection=True, panel_active=True,
+                         run_flag=False, inner_submit=False, already_rendered_this_run=True)
+            exec(gate, scope)
+            expected = reason != "chat_room_change" and (
+                reason != "download_prepare" or action in {"매출처 잔고내역서", "매입처 잔고내역서"})
+            if scope["should_render"] != expected:
+                failures.append(f"panel gate mismatch: {action}/{reason}")
 
     if failures:
         print("RESULT: FAIL")

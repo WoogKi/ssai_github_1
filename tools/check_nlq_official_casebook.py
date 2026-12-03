@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-BOOK = ROOT / "docs/NLQ 정리 20261130.xlsx"
+BOOK = ROOT / "docs/NLQ 정리 20261203.xlsx"
+LEDGER_BOOK = BOOK.with_name("NLQ 정리 20261130.xlsx")
 PRIOR_BOOK = BOOK.with_name("NLQ 정리 20261129.xlsx")
 PREVIOUS_BOOK = BOOK.with_name("NLQ 정리 20261128.xlsx")
 MONTH = ("20261028", "20261128")
@@ -156,7 +157,7 @@ def verify_business(seq, q, title):
     return "마스터 핸들러·합성 서비스·결과/안내"
 
 
-def coverage(legacy, additions, *, ledger_registered=False):
+def coverage(legacy, additions, *, ledger_registered=False, balance_registered=False):
     from app.sims.nlq.action_inventory import implemented_actions
     from app.services.kpis_nlq import ALIASES
     alias = {"제품코드목록": "제품코드 목록", "사용자조회": "사용자목록 + 부서명", "업무코드 조회": "그룹코드조회"}
@@ -168,6 +169,9 @@ def coverage(legacy, additions, *, ledger_registered=False):
     # than count a list delivery as a successful independent detail action.
     missing = required - (old.keys() | new.keys())
     expected_missing = {"거래처 상세"} if ledger_registered else {"거래처 상세", "매출원장", "매입원장"}
+    # Frozen historical workbooks predate L4. The current official book must cover it.
+    if not balance_registered:
+        expected_missing.update({"매출처 잔고내역서", "매입처 잔고내역서"})
     if missing != expected_missing or set(ALIASES) != set(KPIS_TITLES) or set(KPIS_TITLES.values()) - new.keys():
         raise ValueError(f"업무별 범위 재검토 필요: {sorted(missing)}")
     if "입출금 연계 조회" in required | new.keys():
@@ -377,13 +381,17 @@ def main():
     rows = _read_rows(args.casebook)
     historical = args.casebook.resolve() == PREVIOUS_BOOK.resolve()
     prior = args.casebook.resolve() == PRIOR_BOOK.resolve()
-    last_id = 314 if historical else 334 if prior else 350
+    from tools.check_vendor_balance_l4_f import CASES as balance_cases, verify_official_case
+    balance_registered = len(rows) > 350
+    last_id = 314 if historical else 334 if prior else 350 + (len(balance_cases) if balance_registered else 0)
     if [int(r["순번"]) for r in rows] != list(range(1, last_id + 1)):
         raise ValueError(f"Expected consecutive official case IDs 0001..{last_id:04d}")
     if not historical and rows[:314] != _read_rows(PREVIOUS_BOOK):
         raise ValueError("기존 314건의 질문 또는 기대값이 변경되었습니다.")
     if not historical and not prior and rows[:334] != _read_rows(PRIOR_BOOK):
         raise ValueError("기존 334건의 질문 또는 기대값이 변경되었습니다.")
+    if balance_registered and rows[:350] != _read_rows(LEDGER_BOOK):
+        raise ValueError("기존 350건의 내용 또는 순서가 변경되었습니다.")
     import pyodbc
 
     with (patch.object(pyodbc, "connect", side_effect=AssertionError("offline")),
@@ -391,12 +399,14 @@ def main():
           patch.object(socket, "create_connection", side_effect=AssertionError("offline"))):
         legacy = run(args.casebook, last_id=249)["cases"]
         if not historical:
-            coverage(legacy, rows[249:], ledger_registered=not prior)
+            coverage(legacy, rows[249:], ledger_registered=not prior, balance_registered=balance_registered)
         result = [(r["case_id"], r["result"], "; ".join(r["reasons"]) or "기존 공식 감사") for r in legacy]
         for row in rows[249:]:
             try:
                 seq = int(row["순번"])
-                if seq > 334:
+                if seq > 350:
+                    detail = verify_official_case(row)
+                elif seq > 334:
                     detail = verify_ledger_case(row)
                 elif seq > 314:
                     from tools.check_transaction_reports import verify_official_history_case

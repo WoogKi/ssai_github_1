@@ -1335,7 +1335,7 @@ def _chat_header_num(value: Any, unit: str = "", *, decimals: int | None = None)
 # 분석 결과 헤더를 렌더링하는 함수
 # - meta에서 분석 유형(analysis_type)과 관련 통계를 읽어서, 적절한 제목과 주요 지표들을 화면 상단에 렌더링한다.
 # - 이 함수는 채팅 답변의 본문을 렌더링하기 전에 호출하는 것을 권장한다.
-def _chat_metric_card(label: str, value: Any, unit: str = "", bg: str = "#f8fafc", border: str = "#dbe4ee", decimals: int | None = None, text_only: bool = False) -> None:
+def _chat_metric_card(label: str, value: Any, unit: str = "", bg: str = "#f8fafc", border: str = "#dbe4ee", decimals: int | None = None, text_only: bool = False, value_color: str = "#1f2937", stacked: bool = False) -> None:
     """
     채팅창 SIMS 분석/KPI 요약 카드.
 
@@ -1349,12 +1349,13 @@ def _chat_metric_card(label: str, value: Any, unit: str = "", bg: str = "#f8fafc
 
     html = (
         f'<div style="background:{bg}; border:1px solid {border}; border-radius:10px; '
-        f'padding:9px 12px; min-height:42px; display:flex; align-items:center; '
+        f'padding:9px 12px; min-height:42px; display:flex; align-items:{"flex-start" if stacked else "center"}; '
+        f'{"flex-direction:column;" if stacked else ""}'
         f'justify-content:space-between; gap:10px; margin-bottom:6px;">'
-        f'<span style="font-size:13px; color:#64748b; font-weight:600; white-space:nowrap;">{label}</span>'
-        f'<span style="font-size:16px; font-weight:750; color:#1f2937; line-height:1.2; '
-        f'text-align:right; white-space:nowrap;'
-        f'{"overflow:hidden;text-overflow:ellipsis;min-width:0;" if text_only else ""}">{value_text}</span>'
+        f'<span style="font-size:13px; color:#64748b; font-weight:600; white-space:{"normal" if stacked else "nowrap"};">{label}</span>'
+        f'<span style="font-size:{20 if stacked else 16}px; font-weight:750; color:{value_color}; line-height:1.2; '
+        f'text-align:right; white-space:{"normal" if stacked else "nowrap"};'
+        f'{"overflow-wrap:anywhere;max-width:100%;" if stacked else "overflow:hidden;text-overflow:ellipsis;min-width:0;" if text_only else ""}">{value_text}</span>'
         f'</div>'
     )
     st.markdown(html, unsafe_allow_html=True)
@@ -3690,6 +3691,26 @@ def _build_sims_analysis_context_from_df(
         meta=meta,
         columns=list(base_df.columns),
     )
+    if action in {"매출처 잔고내역서", "매입처 잔고내역서"}:
+        if (not meta.get("balance_facts") or len(base_df) != meta.get("row_count_total")
+                or meta.get("analysis_scope") == "partial_source"):
+            return {}
+        limits = "잔고는 같은 기준일 거래처의 합계입니다. 미검증은 0원이 아닙니다. 실잔고는 ERP 직접 대사와 구분하며 차이 원인·회수 가능성을 추정하지 마세요."
+        evidence = dict(meta["balance_facts"])
+        is_sales = action.startswith("매출")
+        evidence["기간 매출금액" if is_sales else "기간 매입금액"] = evidence.pop("합계금액")
+        evidence["기간 입금합계" if is_sales else "기간 출금합계"] = evidence.pop("입출금합계")
+        metrics = {label: {"aggregation": "sum", "sum": evidence[label]} for label in (
+            "기말장부잔고", "기말실잔고", "기말에누리잔고", "이월장부잔고", "기간장부변동",
+            "기간 매출금액" if is_sales else "기간 매입금액", "기간 입금합계" if is_sales else "기간 출금합계")}
+        facts = {"balance_facts": evidence, "interpretation_limits": limits, "row_count": len(base_df),
+                 "numeric_metrics": metrics}
+        return {"kind": "SIMS_ANALYSIS_CONTEXT_V1", "action": action, "analysis_key": str(uuid.uuid4()),
+                "query_scope": meta.get("query_scope"), "source_room_id": meta.get("source_room_id"),
+                "analysis_profile_id": profile["profile_id"], "row_count": len(base_df),
+                "display_row_count": meta.get("row_count_display"), "analysis_scope": "full_source",
+                "whole_table_facts": facts, "sample_records": [], "analysis_text": str(facts),
+                "query_scope_summary": str(meta.get("query_summary") or ""), "llm_rules": limits}
     if action in {"매출원장", "매입원장"} and isinstance(meta.get("ledger_summary"), dict):
         if len(base_df) != meta.get("row_count_total"):
             return {}
@@ -4131,7 +4152,8 @@ def _build_full_source_analysis_ctx(
         key: meta[key] for key in (
             "analysis_type", "query_summary", "condition", "amount_label",
             "amount_priority", "flow", "business_terms", "table_key",
-            "source_table_key", "current_table_followup", "ledger_summary",
+            "source_table_key", "current_table_followup", "ledger_summary", "balance_facts",
+            "query_scope", "source_room_id",
         ) if key in meta
     }
     clean_meta.update(
@@ -4962,6 +4984,15 @@ def _download_source_context(
         if meta.get("source_room_id"):
             context["source_room_id"] = meta["source_room_id"]
         context["row_count_total"] = meta.get("row_count_total")
+        if meta.get("balance_summary"):
+            for key in ("balance_dimension", "balance_staff_catalog", "balance_reference_key", "balance_result_key"):
+                if key in meta:
+                    context[key] = meta[key]
+            if meta.get("balance_query_id"):
+                context["balance_query_id"] = meta["balance_query_id"]
+                context["balance_condition"] = meta.get("balance_condition", "전체")
+            context["balance_period"] = {k: (meta.get("balance_period") or item.get("params") or {}).get(k)
+                                         for k in ("date_from", "date_to", "period_mode", "balance_basis", "filters")}
         context["analysis_roles"] = dict(meta.get("analysis_roles") or {})
         for key in ("date_columns", "integer_columns", "pinned_columns", "exact_columns"):
             context[key] = list(meta.get(key) or ())
@@ -6733,13 +6764,14 @@ def _sims_response_timing_text(meta: Dict[str, Any]) -> str:
 
 
 def _attach_sims_response_timing(payload: Dict[str, Any], session_state: Dict[str, Any]) -> None:
-    """Finalize NLQ timing once and keep restored/history payloads immutable."""
+    """Finalize request timing once and keep restored/history payloads immutable."""
     if not isinstance(payload, dict):
         return
 
     meta = dict(payload.get("meta") or {})
     order_timing = bool(meta.get("order_calculation_editable"))
-    if not bool(meta.get("nlq")) and not order_timing:
+    panel_timing = bool(meta.get("panel_request_timing"))
+    if not bool(meta.get("nlq")) and not order_timing and not panel_timing:
         return
 
     # History restoration must never remeasure a completed response.
@@ -6751,7 +6783,7 @@ def _attach_sims_response_timing(payload: Dict[str, Any], session_state: Dict[st
         return
 
     context = session_state.get("__sims_nlq_response_timing") or {}
-    if order_timing and (not bool(meta.get("nlq")) or not context):
+    if (order_timing or panel_timing) and (not bool(meta.get("nlq")) or not context):
         context = meta
     started_at = _coerce_sims_result_datetime(context.get("request_started_at"))
     if not started_at:
@@ -6768,7 +6800,7 @@ def _attach_sims_response_timing(payload: Dict[str, Any], session_state: Dict[st
     meta["request_started_at"] = started_at
     meta["response_completed_at"] = dt.datetime.now().isoformat(timespec="seconds")
     meta["elapsed_ms"] = elapsed_ms
-    if order_timing:
+    if order_timing or panel_timing:
         meta["elapsed_authority"] = "sims_response_timing_request_to_chat_ready"
         meta.pop("request_started_monotonic", None)
     payload["meta"] = meta
@@ -6886,7 +6918,18 @@ def _set_old_sims_table_force_rendered(
     if enabled:
         st.session_state[force_key] = True
     else:
-        st.session_state.pop(force_key, None)
+        st.session_state[force_key] = False
+
+
+def _is_current_balance_reference(item, meta, uid=""):
+    """Keep just the live comparison source open, respecting explicit user collapse."""
+    ss = st.session_state
+    current = (ss.get("__sims_export_table_provenance_by_key") or {}).get(
+        ss.get("__sims_current_table_source_key"), {})
+    return bool(meta.get("table_key") and meta.get("table_key") == current.get("balance_reference_key")
+                and meta.get("query_scope") and meta["query_scope"] == current.get("query_scope")
+                and meta.get("source_room_id") == current.get("source_room_id") == str(ss.get("current_room") or "")
+                and ss.get(_old_sims_table_force_key(item, meta, uid)) is not False)
 
 
 def _is_current_sims_table_item(item: Dict[str, Any], meta: Dict[str, Any]) -> bool:
@@ -7003,6 +7046,9 @@ def _should_full_render_sims_table(item: Dict[str, Any], meta: Dict[str, Any], u
             )
         except Exception:
             pass
+        return True
+
+    if _is_current_balance_reference(item, meta, uid):
         return True
 
     try:
@@ -7751,6 +7797,12 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None) -> Di
     if isinstance(payload, dict) and payload.get("type") == "table":
         meta = dict(payload.get("meta") or {})
         meta.setdefault("table_key", f"sims_{uuid.uuid4().hex[:8]}")
+        if meta.get("balance_summary") and meta.get("query_scope"):
+            meta.setdefault("balance_reference_key", meta["table_key"])
+            meta["balance_result_key"] = meta["table_key"]
+            if detail_source is not None:
+                detail_source["meta"]["balance_reference_key"] = meta["balance_reference_key"]
+                detail_source["meta"]["balance_result_key"] = meta["table_key"]
         payload["meta"] = meta
 
     # ✅ NLQ 등에서 동일 조건 반복 호출 시에도 표 버블을 다시 띄우기 위한 플래그
@@ -9982,7 +10034,10 @@ def _build_sims_result_header_view(
             line2_parts.append("현재표 후속질문 가능")
     response_timing = _sims_response_timing_text(safe_meta)
     if response_timing:
-        line2_parts.append(response_timing)
+        if safe_meta.get("panel_request_timing"):
+            line2_parts.append(f"소요시간 {_format_sims_elapsed_ms(safe_meta.get('elapsed_ms'))}")
+        else:
+            line2_parts.append(response_timing)
     line2 = " · ".join(line2_parts)
     compact_lines = []
     order_cards = []
@@ -10673,6 +10728,24 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
                     value = ledger_summary[label]
                     column.metric(label, "" if value is None else f"{int(value):,}")
 
+        balance_summary = meta.get("balance_summary") if isinstance(meta, dict) else None
+        if t == "table" and isinstance(balance_summary, dict) and balance_summary:
+            labels = ["조회 거래처 수", "잔고 보유 거래처 수",
+                      *[k for k in balance_summary if k.startswith("기간 ")],
+                      "이월 장부잔고", "기말 장부잔고", "기말 실잔고", "기말 에누리잔고"]
+            for start in (0, 4):
+                for column, label in zip(st.columns(4), labels[start:start + 4]):
+                    value = balance_summary[label]
+                    count = label.endswith(" 수")
+                    bg, border = {"기말 장부잔고": ("#eff6ff", "#93c5fd"),
+                                  "기말 실잔고": ("#ecfdf5", "#86efac"),
+                                  "기말 에누리잔고": ("#fff7ed", "#fed7aa")}.get(label, ("#f8fafc", "#dbe4ee"))
+                    shown_label = "장부잔고 보유 거래처 수" if label == "잔고 보유 거래처 수" else label
+                    text = "미검증" if value is None else f"{int(value):,} {'개' if count else '원'}"
+                    with column:
+                        _chat_metric_card(shown_label, text, text_only=True, bg=bg, border=border,
+                                          value_color="#dc2626" if value is not None and value < 0 else "#1f2937", stacked=True)
+
         _render_structured_presentation_poc(item)
 
         if t == "table" and not isinstance(data, pd.DataFrame):
@@ -10702,7 +10775,7 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
             force_key_for_old_table = _old_sims_table_force_key(item, meta, uid2)
             old_history_table_forced = (
                 str(st.session_state.get("__sims_table_render_path") or "").strip() == "history"
-                and _is_old_sims_table_force_rendered(item, meta, uid2)
+                and (_is_old_sims_table_force_rendered(item, meta, uid2) or _is_current_balance_reference(item, meta, uid2))
                 and not (
                     _ui_rerun_reason() == "current_table_followup"
                     and _is_latest_sims_table_key(item, meta)
@@ -10970,7 +11043,28 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
                 pass
             elif meta.get("exact_columns"):
                 from app.ui.sims_table_display import render_sims_table
-                render_sims_table(data, action_name=action_name, meta=meta)
+                table_mode = log_sims_table_mode(data, action=action_name, render_path="chat", meta=meta)
+                if table_mode["mode"] == "small":
+                    view_df, column_config, _, table_height = build_sims_table_display_config(
+                        data, action_name=action_name, meta=meta)
+                    from app.ui.sims_table_display import resolve_sims_table_height
+                    table_height = resolve_sims_table_height(len(view_df), fit_content=True)
+                    styled_view = _build_io_display_styler(
+                        view_df, add_row_no=False, band_size=5,
+                        prepared_exact_columns=set(meta.get("exact_columns", ()))
+                        | set(meta.get("integer_columns", ())),
+                    )
+                    log_sims_table_render(
+                        view_df, action=action_name, render_path="chat", mode="small",
+                        renderer="_build_io_display_styler", height=table_height,
+                        column_config_count=len(column_config or {}),
+                        full_rows=meta.get("row_count_total", len(data)), display_rows=len(data),
+                    )
+                    st.dataframe(styled_view, width="stretch", hide_index=True,
+                                 height=table_height,
+                                 column_config=column_config if column_config else None)
+                else:
+                    render_sims_table(data, action_name=action_name, meta=meta)
             elif is_io_table:
                 try:
                     if (is_nlq_table or is_stock_io_table) and _chat_is_large_table_for_fast_render(data, meta):
@@ -11560,6 +11654,82 @@ def render_sims_context_controls() -> None:
 # 실제 푸시 함수(wssz)로 확정 매핑
 # ---------------------------------------------------------------------
 push_sims_result_to_chat = wssz
+
+
+def replace_sims_table_display(result: Dict[str, Any], action: str, *, query_id: str,
+                               room_id: str) -> None:
+    """Replace only the card produced by one panel query, without another DB read."""
+    from app.services import erp_table_query_service as common
+
+    ss = st.session_state
+    meta = dict(result.get("meta") or {})
+    scope = meta.get("query_scope")
+    common.query_scope("IO_READ", expected=scope)
+    room = _get_current_room_from_session()
+    if (not isinstance(room, dict) or not room_id
+            or str(ss.get("current_room") or "") != room_id
+            or str(room.get("id") or "") != room_id
+            or not query_id or not common.allow_result(action, meta)):
+        raise PermissionError("조회 당시 회사·사용자·대화방과 다릅니다. 다시 조회해 주세요.")
+    matches = [item for item in room.get("messages", ())
+               if isinstance(item, dict) and item.get("action") == action
+               and (item.get("meta") or {}).get("balance_query_id") == query_id]
+    if len(matches) != 1 or not _chat_payload_matches_current_company(matches[0]):
+        raise ValueError("표시할 원본 결과가 만료되었습니다. 다시 조회해 주세요.")
+    target = matches[0]
+    message_id = target.get("id")
+    old_meta = target.get("meta") or {}
+    table_key = str(old_meta.get("table_key") or "")
+    if not message_id or not table_key or old_meta.get("query_scope") != scope:
+        raise ValueError("표시할 원본 결과가 만료되었습니다. 다시 조회해 주세요.")
+    full = result.get("df")
+    shown = result.get("df_display")
+    if not isinstance(full, pd.DataFrame) or not isinstance(shown, pd.DataFrame):
+        raise ValueError("표시할 결과 원본이 없습니다. 다시 조회해 주세요.")
+    full, shown = _drop_sensitive_columns(full), _drop_sensitive_columns(shown)
+    new_meta = {**old_meta, **meta, "table_key": table_key,
+                "download_table_key": table_key, "download_row_count": len(full),
+                "download_column_count": len(full.columns),
+                "download_columns": [str(column) for column in full.columns],
+                "display_row_count": len(shown), "display_source_call_count": 0}
+    if "display_column_sources" not in meta:
+        new_meta.pop("display_column_sources", None)
+    new_meta.pop("download_source_status", None)
+    updated = dict(result, meta=new_meta)
+    ss["__sims_silent_push"] = True
+    try:
+        if wssz(updated, action) is None:
+            raise PermissionError("결과 표시 권한을 확인할 수 없습니다. 다시 조회해 주세요.")
+    finally:
+        ss.pop("__sims_silent_push", None)
+    cache_suffix = f"_{message_id}_{target.get('seq', '')}"
+    for key in tuple(ss):
+        if (str(key).startswith(("__sims_download_bytes::", "__sims_download_ready::"))
+                and str(key).endswith(cache_suffix)):
+            ss.pop(key, None)
+    for name in ("sims_tables",):
+        ss.setdefault(name, {})[table_key] = shown
+    for name in ("sims_export_tables", "__sims_export_tables_by_key"):
+        ss.setdefault(name, {})[table_key] = full
+    if not full.empty:
+        _stash_sims_export_provenance(table_key, full, result, new_meta)
+    for collection in (room.get("messages", ()), room.get("history", ()),
+                       ss.get("__chat_history", ()), ss.get("__chat_pending_items", ())):
+        for item in collection:
+            if isinstance(item, dict) and item.get("id") == message_id:
+                item.update(meta=dict(new_meta), params=dict(result.get("params") or {}),
+                            message=result.get("message"), title=result.get("title"),
+                            type="table" if len(full) else "text")
+                if not len(full):
+                    item["content"] = "해당 표시조건의 자료가 없습니다."
+    ss["__sims_current_table_source_key"] = table_key
+    ss["__sims_current_table_source_action"] = action
+    ss["__sims_last_table_key"] = table_key
+    ss["__sims_last_table_action"] = action
+    ss["__sims_panel_last_final_payload"] = updated
+    ss["__sims_panel_inplace_display_update"] = True
+    log.info("[chat.sims.display_replace] action=%s rows=%s display_rows=%s source_calls=0",
+             action, len(full), len(shown))
 
 def render_sims_chat_item(item: Dict[str, Any]) -> None:
     """

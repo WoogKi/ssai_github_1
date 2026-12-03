@@ -357,7 +357,25 @@ def _ledger_features():
         )
 
 
-ERP_TABLE_FEATURES: tuple[ErpTableFeatureSpec, ...] = (RDDBC070, RDDBC230, RDDBC170_RDDBC180, ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION) + _payment_features() + tuple(_ledger_features())
+def _balance_features():
+    for side, target, title, table in (("sales", "매출처", "매출처 잔고내역서", "260"),
+                                        ("purchase", "매입처", "매입처 잔고내역서", "270")):
+        yield ErpTableFeatureSpec(
+            table_key=side + "_balance", source_table="dbo.Rddbc" + table,
+            category=target, required_permission="IO_READ",
+            primary_key=("거래처코드", "조회종료일"), filters=(),
+            actions=(ErpTableActionSpec(
+                title, (), "balance",
+                f"app.services.vendor_balance.get_{side}_result",
+                f"app.services.vendor_balance.get_{side}_export_df",
+                f"app.sims.views.vendor_balance_views.view_{side}",
+                f"__{side}_balance_last_payload", nlq_period_policy="month_to_date",
+            ),), menu_business_group="장부관리", menu_target=target,
+            scope_bound=True, nlq_enabled=True, result_analysis_enabled=True,
+        )
+
+
+ERP_TABLE_FEATURES: tuple[ErpTableFeatureSpec, ...] = (RDDBC070, RDDBC230, RDDBC170_RDDBC180, ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION) + _payment_features() + tuple(_ledger_features()) + tuple(_balance_features())
 
 
 def iter_action_specs(*, nlq_only=False) -> tuple[tuple[ErpTableFeatureSpec, ErpTableActionSpec], ...]:
@@ -483,7 +501,7 @@ def registry_completeness_errors() -> list[str]:
         if not action.payload_key:
             errors.append(f"missing payload key: {action.action}")
         if action.nlq_period_policy not in {"list_detail", "explicit_only"} and not (
-            feature.scope_bound and action.nlq_period_policy in {"calendar_month","as_of"}
+            feature.scope_bound and action.nlq_period_policy in {"calendar_month", "as_of", "month_to_date"}
         ):
             errors.append(f"unsupported NLQ period policy: {action.action}")
     return errors

@@ -83,7 +83,7 @@ class Contracts(unittest.TestCase):
         self.assertEqual({a.action for f,a in registry.iter_action_specs(nlq_only=True)
                           if f.scope_bound and f.menu_business_group == "장부관리"},
                      {*actions, "어음이력조회","담보이력조회","어음 만기현황","담보 만기현황",
-                      "매출원장", "매입원장"})
+                      "매출원장", "매입원장", "매출처 잔고내역서", "매입처 잔고내역서"})
         self.assertFalse(registry.registry_completeness_errors())
         for title in actions:
             feature, action = registry.get_action_spec(title)

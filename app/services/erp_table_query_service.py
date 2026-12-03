@@ -18,6 +18,17 @@ from app.services.rddbc_io_common import build_result_payload, like_value, norma
 
 
 _detail_stage = ContextVar("detail_query_stage", default=None)
+_ascii_text_binding = ContextVar("ascii_text_binding", default=False)
+
+
+@contextmanager
+def ascii_text_bindings():
+    """Keep ASCII ERP keys seekable against char/varchar; Unicode names stay Unicode."""
+    token = _ascii_text_binding.set(True)
+    try:
+        yield
+    finally:
+        _ascii_text_binding.reset(token)
 
 
 @contextmanager
@@ -61,8 +72,16 @@ def execute_bound_select(sql: str, params: Iterable[Any], *, company_id=None, pr
                     if prepare is not None:
                         _stage("source_schema")
                         sql, missing = prepare(cursor)
+                    params = tuple(params)
+                    if _ascii_text_binding.get():
+                        import pyodbc
+                        cursor.setinputsizes([
+                            (pyodbc.SQL_VARCHAR, max(1, len(value)), 0)
+                            if isinstance(value, str) and value.isascii() else None
+                            for value in params
+                        ])
                     _stage("execute")
-                    cursor.execute(sql, *tuple(params))
+                    cursor.execute(sql, *params)
                     _stage("fetch")
                     frame = pd.DataFrame([tuple(row) for row in cursor.fetchall()],
                                          columns=[c[0] for c in cursor.description], dtype=object)

@@ -1383,11 +1383,18 @@ def _is_explicit_codes_master_intent(txt: str) -> bool:
     return bool(normalized) and any(word in normalized for word in _CODES_MASTER_INTENT_WORDS)
 
 
+def _registered_detail_titles():
+    from app.services.erp_table_nlq import _LEDGER_ACTIONS
+    from app.services.vendor_balance_nlq import TITLES
+    from app.sims.meta.rddbc_payment_meta import ACTION_TITLES
+    return {**ACTION_TITLES, **_LEDGER_ACTIONS, **TITLES, "balance_unspecified": "잔고내역서 조회 안내"}
+
+
 def _registered_detail_request(text, state, room):
     from app.services.payment_nlq import is_detail_edit, match_payment, revision
     from app.services.erp_table_nlq import ledger_mode_edit, match_ledger_nlq
-    from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
-    TITLES = {**TITLES, "sales_ledger": "매출원장", "purchase_ledger": "매입원장"}
+    from app.services.vendor_balance_nlq import condition_edit, match_balance
+    TITLES = _registered_detail_titles()
 
     pending = (state or {}).get("__sims_registered_pick")
     if pending and (
@@ -1398,6 +1405,20 @@ def _registered_detail_request(text, state, room):
     update = revision(text)
     if update is None:
         update = ledger_mode_edit(text)
+    active = (state or {}).get("__sims_current_table_source_action")
+    if condition_edit(text) and (active in ("매출처 잔고내역서", "매입처 잔고내역서")
+                                or pending and pending["table"].endswith("_balance")):
+        update = text
+    if pending and pending["table"].endswith("_balance") and update is not None and not pending.get("resolved_once"):
+        return pending["table"], text, {"pending_edit": pending}
+    if (active in ("매출처 잔고내역서", "매입처 잔고내역서")
+            and not re.search("매출|매입", text) and match_balance(text) == "balance_unspecified"):
+        update = text
+    if (update is None and active in ("매출처 잔고내역서", "매입처 잔고내역서")
+            and not re.search(r"현재\s*표|원장|입출금\s*조회|재고|분석|어음|담보", text)
+            and not match_balance(text) and re.fullmatch(
+                r"(?:(?:지난달|이번\s*달|담당자|모든\s*담당자|거래처종류|전체\s*거래처종류).*(?:해줘|바꿔줘|없애줘)|\S+도\s*포함해줘|\S+만\s*보여줘)", text)):
+        update = text
     if pending and update is not None and not pending.get("resolved_once"):
         return None
     if update is not None and state is not None:
@@ -1412,7 +1433,7 @@ def _registered_detail_request(text, state, room):
         if (latest_nlq.get("action") != previous.get("action")
                 and latest_meta.get("result_status") in {"candidate_required", "input_required", "selection_required"}):
             return None
-        explicit = match_ledger_nlq(text) or match_payment(text)
+        explicit = match_balance(text) or match_ledger_nlq(text) or match_payment(text)
         if (
             key
             and previous.get("revision_params") is not None
@@ -1429,16 +1450,16 @@ def _registered_detail_request(text, state, room):
         ):
             for table, title in TITLES.items():
                 if previous.get("action") == title and (
-                    not explicit or explicit == table
+                    not explicit or explicit == table or explicit == "balance_unspecified" and table.endswith("_balance")
                 ):
                     return (
                         (table, update, previous)
-                        if explicit or table.endswith("_ledger") or is_detail_edit(table, update)
+                        if explicit or table.endswith(("_ledger", "_balance")) or is_detail_edit(table, update)
                         else None
                     )
         # A condition edit must not silently become an unfiltered new query.
         return (explicit, "", {}) if explicit else None
-    table = match_ledger_nlq(text) or match_payment(text)
+    table = match_balance(text) or match_ledger_nlq(text) or match_payment(text)
     return (table, text, {}) if table else None
 
 
@@ -1506,8 +1527,12 @@ def _run_registered_detail(request, room, state):
     from app.ui.current_table_followups.generic import _exact_role_result
 
     table, phrase, previous = request
-    from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
-    TITLES = {**TITLES, "sales_ledger": "매출원장", "purchase_ledger": "매입원장"}
+    TITLES = _registered_detail_titles()
+    if table == "balance_unspecified":
+        push_sims_result_to_chat(dict(action="조회 안내", final=True, type="text",
+            data="매출처 잔고와 매입처 잔고 중 어느 쪽인지 지정해 주세요.",
+            meta={"nlq": True, "result_status": "input_required", "source_call_count": 0}), "조회 안내")
+        return True
     calls, params, phase = 0, {}, "ownership"
     condition_hint = ""
     trace_id = uuid.uuid4().hex
@@ -1526,11 +1551,27 @@ def _run_registered_detail(request, room, state):
 
     trace("start")
     room_id = str(room.get("id") or "")
-    picked = state.get("__sims_registered_pick") if table.endswith("_ledger") and previous.get("pick") else state.pop("__sims_registered_pick", None)
+    picked = state.get("__sims_registered_pick") if table.endswith(("_ledger", "_balance")) and previous.get("pick") else state.pop("__sims_registered_pick", None)
     try:
         if not room_id or room_id != str(state.get("current_room") or ""):
             raise PermissionError
         feature, action = get_action_spec(TITLES[table])
+        if previous.get("pending_edit"):
+            from app.services.vendor_balance_nlq import parse_balance
+            pending = previous["pending_edit"]
+            if pending["room_id"] != room_id:
+                raise PermissionError
+            query_scope(feature.required_permission, expected=pending["query_scope"])
+            revised = parse_balance(phrase, table, today=operating_now().date(),
+                                    previous=pending["plan"]["params"])
+            if revised["lookups"] or revised["params"]["filters"] != pending["plan"]["params"]["filters"]:
+                raise ValueError("후보 선택 전에는 기간만 변경할 수 있습니다.")
+            pending["plan"] = dict(pending["plan"], params=revised["params"])
+            state["__sims_registered_pick"] = pending
+            push_sims_result_to_chat(dict(action="조회 안내", type="text", final=True,
+                data="조회기간을 변경했습니다. 기존 거래처 후보 번호를 선택해 주세요.",
+                meta={"nlq": True, "result_status": "candidate_required", "source_call_count": 0}), "조회 안내")
+            return True
         if previous.get("pick"):
             if (
                 not picked
@@ -1593,14 +1634,19 @@ def _run_registered_detail(request, room, state):
                 feature.required_permission, expected=previous.get("query_scope")
             )
             _clear_pending_product_pick(state)
+            if table.endswith("_balance"):
+                from app.services.vendor_balance_nlq import resolve_entities
+                phase = "candidate"
+                resolve_entities(plan, table.split("_")[0], scope)
+                want_pick = bool(plan.get("vendor_candidate"))
             if want_pick:
                 phase = "candidate"
                 filters = plan["params"]["filters"]
-                if table.endswith("_ledger"):
+                if table.endswith(("_ledger", "_balance")):
                     options = scoped_vendor_options(
                         filters.get("vendor_name", ""), scope,
                         code=filters.get("vendor_cd", ""),
-                        vendor_scope="sales" if table == "sales_ledger" else "purchase",
+                        vendor_scope=table.split("_")[0],
                         include_details=True,
                         **plan.get("candidate_filters", {}),
                     )
@@ -1608,14 +1654,14 @@ def _run_registered_detail(request, room, state):
                     if not filters.get("vendor_name") or filters.get("vendor_cd"):
                         raise ValueError("거래처명을 지정해 주세요.")
                     options = scoped_vendor_options(filters["vendor_name"], scope)
-                if table.endswith("_ledger") and len(options) == 1:
+                if table.endswith(("_ledger", "_balance")) and len(options) == 1:
                     filters["vendor_cd"] = options[0]["거래처코드"]
                     filters.pop("vendor_name", None)
                     want_pick = False
                 else:
                     want_pick = True
             if want_pick:
-                if table.endswith("_ledger") and options:
+                if table.endswith(("_ledger", "_balance")) and options:
                     candidate_df = pd.DataFrame(options)
                     candidate_df.insert(0, "번호", range(1, len(candidate_df) + 1))
                 else:
@@ -1659,17 +1705,29 @@ def _run_registered_detail(request, room, state):
                         query_scope=scope,
                         room_id=room_id,
                         message_id=state["__sims_last_msg_id"],
-                        codes=[row["거래처코드"] for row in options] if table.endswith("_ledger") else [c for c, _ in options],
+                        codes=[row["거래처코드"] for row in options] if table.endswith(("_ledger", "_balance")) else [c for c, _ in options],
                         source_key=state.get("__sims_current_table_source_key"),
                     )
                 trace("finish", result_status="candidate_required" if options else "not_found")
                 return True
         params = plan["params"]
         phase = "service"
-        with observe_detail_query(observe):
-            source = resolve_dotted_callable(action.service_function)(
-                params, expected_scope=scope
-            )
+        reused = None
+        if table.endswith("_balance") and previous.get("revision_params"):
+            from app.services.vendor_balance_nlq import narrow_snapshot
+            prior = (state.get("__sims_export_tables_by_key") or {}).get(state.get("__sims_current_table_source_key"))
+            reused = narrow_snapshot(prior, previous["revision_params"], params)
+        if reused is not None:
+            from app.services import vendor_balance
+            source = vendor_balance.build_view_result(table.split("_")[0],
+                reused.rename(columns={"매출금액": "합계금액", "매입금액": "합계금액",
+                                       "입금합계": "입출금합계", "출금합계": "입출금합계"}),
+                params, expected_scope=scope, room_id=room_id, effective_source=True)
+        else:
+            with observe_detail_query(observe):
+                source = resolve_dotted_callable(action.service_function)(
+                    params, expected_scope=scope
+                )
         phase = "verify_source"
         meta = source["meta"]
         if (
@@ -1694,6 +1752,21 @@ def _run_registered_detail(request, room, state):
             table_key="sims_" + uuid.uuid4().hex,
         )
         result = source
+        initial_balance_source = source if table.endswith("_balance") else None
+        if table.endswith("_balance"):
+            meta["source_call_count"] = 0 if reused is not None else 1
+            meta["erp_physical_reads"] = (meta.get("balance_audit") or {}).get("physical_reads")
+            source["params"] = dict(params, display=plan.get("display", {}))
+            if plan.get("display"):
+                from app.services.vendor_balance_nlq import project
+                result = project(table.split("_")[0], full, {**params, "balance_basis": "장부"},
+                                 plan["display"], scope, room_id)
+                result["meta"] = {**meta, **result["meta"], "balance_audit": meta.get("balance_audit", {}),
+                                  "source_aggregate": True,
+                                  "source_table_key": meta["table_key"], "table_key": "sims_" + uuid.uuid4().hex}
+                from app.services.vendor_balance_nlq import effective_detail
+                source = effective_detail(result, source, table.split("_")[0], scope, room_id)
+                result["meta"]["source_table_key"] = source["meta"]["table_key"]
         op = plan["operation"]
         if op and len(full):
             phase = "aggregate"
@@ -1753,7 +1826,14 @@ def _run_registered_detail(request, room, state):
             is None
         ):
             raise PermissionError
-        if picked and table.endswith("_ledger"):
+        if initial_balance_source is not None and initial_balance_source is not source:
+            from app.ui.chat_middleware import _stash_sims_export_provenance
+            initial_key = initial_balance_source["meta"]["table_key"]
+            for store in ("sims_export_tables", "__sims_export_tables_by_key"):
+                state.setdefault(store, {})[initial_key] = initial_balance_source["df"]
+            _stash_sims_export_provenance(initial_key, initial_balance_source["df"],
+                                         initial_balance_source, initial_balance_source["meta"])
+        if previous.get("pick") and picked and table.endswith(("_ledger", "_balance")):
             picked["source_key"] = state.get("__sims_current_table_source_key")
             picked["resolved_once"] = True
         trace("finish", rows=len(result["df"]), result_status="success" if len(full) else "no_data")
@@ -1831,9 +1911,7 @@ def resolve_new_sims_nlq_candidate(txt: str, *, session_state=None, room=None) -
         return None
     registered = _registered_detail_request(normalized, session_state, room)
     if registered:
-        from app.sims.meta.rddbc_payment_meta import ACTION_TITLES as TITLES
-        ledger_titles = {"sales_ledger": "매출원장", "purchase_ledger": "매입원장"}
-        return {"route": "io", "action": {**TITLES, **ledger_titles}[registered[0]]}
+        return {"route": "io", "action": _registered_detail_titles()[registered[0]]}
 
     # Mirror the deterministic codes-first boundary used at execution time.
     # The final code action is chosen only by the handler; this candidate is

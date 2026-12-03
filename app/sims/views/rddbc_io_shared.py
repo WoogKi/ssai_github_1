@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 import os
 import pandas as pd
 from pandas.api.types import is_datetime64_any_dtype, is_numeric_dtype
@@ -1313,15 +1314,18 @@ def _build_io_format_map(df: pd.DataFrame) -> Dict[str, Any]:
     return fmt
 
 #   @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
-def _build_io_alignment_df(df: pd.DataFrame) -> pd.DataFrame:
+def _build_io_alignment_df(
+    df: pd.DataFrame, *, exact_columns: set[str] | None = None,
+) -> pd.DataFrame:
     style_df = pd.DataFrame("", index=df.index, columns=df.columns)
+    exact_columns = exact_columns or set()
 
     for col in df.columns:
         col_name = str(col)
 
         if _looks_code_col(col_name) or _looks_date_col(col_name):
             align = "center"
-        elif is_numeric_dtype(df[col]):
+        elif col_name in exact_columns or is_numeric_dtype(df[col]):
             align = "right"
         else:
             align = "left"
@@ -1331,12 +1335,25 @@ def _build_io_alignment_df(df: pd.DataFrame) -> pd.DataFrame:
     return style_df
 
 
-def _build_io_negative_df(df: pd.DataFrame) -> pd.DataFrame:
+def _build_io_negative_df(
+    df: pd.DataFrame, *, exact_columns: set[str] | None = None,
+) -> pd.DataFrame:
     style_df = pd.DataFrame("", index=df.index, columns=df.columns)
+    exact_columns = exact_columns or set()
+
+    def exact_negative(value: Any) -> str:
+        try:
+            negative = Decimal(str(value).replace(",", "")) < 0
+        except (InvalidOperation, ValueError, TypeError):
+            negative = False
+        return "color: #d92d20; font-weight: 600;" if negative else ""
 
     for col in df.columns:
         col_name = str(col)
         if _looks_code_col(col_name):
+            continue
+        if col_name in exact_columns:
+            style_df[col] = df[col].map(exact_negative)
             continue
         if not is_numeric_dtype(df[col]):
             continue
@@ -1368,14 +1385,17 @@ def _build_io_display_styler(
     *,
     add_row_no: bool = True,
     band_size: int = 5,
+    prepared_exact_columns: set[str] | None = None,
 ):
-    work = _prepare_io_display_df(df, add_row_no=add_row_no)
+    work = df.copy() if prepared_exact_columns is not None else _prepare_io_display_df(
+        df, add_row_no=add_row_no,
+    )
 
     return compose_sims_semantic_styler(
         work,
-        formatters=_build_io_format_map(work),
-        alignment_styles=_build_io_alignment_df(work),
-        negative_styles=_build_io_negative_df(work),
+        formatters={} if prepared_exact_columns is not None else _build_io_format_map(work),
+        alignment_styles=_build_io_alignment_df(work, exact_columns=prepared_exact_columns),
+        negative_styles=_build_io_negative_df(work, exact_columns=prepared_exact_columns),
         band_size=band_size,
     )
 

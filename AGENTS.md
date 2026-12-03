@@ -69,6 +69,14 @@ Company isolation is mandatory:
 - Company change must clear previous current-table, context, export cache, and stale payload.
 - Never reuse a previous company's table after company switch.
 
+## ERP DB access policy (2026-12-03)
+
+- DB3 is an independent test DB copied from DB4 on 2026-11-03. Use it for development, verification, and performance tests with read-only SELECTs, finite timeouts, and no automatic retries. Do not change data, schema, or indexes without separate approval.
+- DB4 is the live operating DB. Every connection, including read-only SELECTs, requires separate explicit user approval for the current task. A previous task's approval is not continuing authorization.
+- Without that approval, verify DB4 results only from user-provided Excel files, screenshots, and logs. Do not connect merely to check connectivity or metadata.
+- Past transactions may have been added, changed, or deleted in DB4 after the DB3 copy. A difference between the two DBs is not by itself proof of a calculation defect; match company, period, filters, and data version first.
+- L4-E1 performs no additional DB3 or DB4 connections. Preserve prior reconciliation evidence and distinguish SIMS AI output checks from independent ERP-output reconciliation.
+
 ## SIMS UX policy
 
 - SIMS panel is for query condition input and execution only.

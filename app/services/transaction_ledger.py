@@ -15,6 +15,8 @@ from app.services.rddbc030_service import (
 
 
 TITLES = {"sales": "매출원장", "purchase": "매입원장"}
+ADDITIONAL_BALANCE_CODES = {"sales": frozenset({"06", "40"}),
+                            "purchase": frozenset({"83", "84", "85", "89"})}
 MODES = ("거래명세서별", "품목별", "거래처별", "담당자별")
 FILTERS = {"vendor_cd", "vendor_name", "staff_cd", "staff_name", "unassigned"}
 MONEY = ("공급가액", "세액", "발생액", "현금", "어음", "기타", "기간변동")
@@ -161,7 +163,7 @@ def _values(side, r):
         ) * 7  # Excluded from both monthly and daily branches of the ERP sales report.
     cash = {"01", "02", "03"} if side == "sales" else {"51", "52", "53"}
     note = {"11", "12"} if side == "sales" else {"61", "62", "63"}
-    other = {"21", "22", "31"} if side == "sales" else {"71", "72", "81"}
+    other = ({"21", "22", "31"} if side == "sales" else {"71", "72", "81"}) | ADDITIONAL_BALANCE_CODES[side]
     if code in cash or ("카드" in (r["descr"] or "") and code not in {"32", "82"}):
         idx = 3
     elif code in note:

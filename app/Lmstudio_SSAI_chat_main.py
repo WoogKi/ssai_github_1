@@ -4589,6 +4589,20 @@ def _prepare_current_table_analysis_override(source_query: str) -> bool:
             ss.pop("__current_table_analysis_query", None)
             return False
 
+        if current_action in {"매출처 잔고내역서", "매입처 잔고내역서"}:
+            from app.services.erp_table_query_service import allow_result
+            if (not allow_result(current_action, ctx) or not (ctx.get("whole_table_facts") or {}).get("balance_facts")
+                    or ctx.get("analysis_scope") != "full_source" or len(current_df) != ctx.get("row_count")):
+                ss.pop("__current_table_analysis_ctx_override", None)
+                ss.pop("__current_table_analysis_query", None)
+                _current_table_push_notice(title="현재표 분석 불가", action="현재표",
+                    message="검증된 잔고 분석 원본을 확인할 수 없습니다.", query_summary="현재표 원본 확인",
+                    source_query=source_query)
+                return False
+            ss["__current_table_analysis_ctx_override"] = analysis_ctx
+            ss["__current_table_analysis_query"] = str(source_query).strip()
+            return True
+
         facts = build_current_table_interpretive_facts(
             df=current_df,
             query=source_query,
@@ -4955,6 +4969,8 @@ def _current_table_push_table(
         
     from app.ui.chat_middleware import push_sims_result_to_chat
 
+    extra_meta = dict(extra_meta or {})
+    balance_detail_source = extra_meta.pop("_balance_detail_source", None)
     source_table_key = str(source_table_key or "").strip()
     source_action = str(st.session_state.get("__sims_current_table_source_action") or "").strip()
     case_query = str(
@@ -5070,6 +5086,8 @@ def _current_table_push_table(
             display_limit_int = min(3000, total_rows)
 
     df_display = df_full.head(display_limit_int).copy()
+    if (extra_meta or {}).get("balance_visible_columns"):
+        df_display = df_display.loc[:, extra_meta["balance_visible_columns"]]
 
     payload = {
         "final": True,
@@ -5117,7 +5135,8 @@ def _current_table_push_table(
     if supplier_meta:
         payload["meta"] = _merge_current_table_push_meta(payload["meta"], supplier_meta)
 
-    push_sims_result_to_chat(payload, action)
+    push_sims_result_to_chat(payload, action, **({"detail_source": balance_detail_source}
+                                               if balance_detail_source is not None else {}))
     return True
 
 # 현재표 후속 질문에 대한 답변이 텍스트일 때, SIMS_JSON 컨텍스트를 붙여서 푸시한다.
@@ -5515,8 +5534,17 @@ def _try_handle_current_table_dataframe_followup(
         or st.session_state.get("__sims_last_table_action")
         or ""
     ).strip()
+    pending = st.session_state.get("__sims_registered_pick") or {}
+    if (str(pending.get("table", "")).endswith("_balance") and not pending.get("resolved_once")
+            and pending.get("room_id") == str(st.session_state.get("current_room") or "")):
+        return _current_table_push_notice(title="거래처 선택 필요", action="조회 안내",
+            message="잔고 본조회 전입니다. 거래처 후보 번호를 선택하거나 취소해 주세요.",
+            query_summary="후보표는 잔고 원본이 아닙니다.", source_query=t)
     from app.services.erp_table_query_service import scoped_action
     intent = classify_current_table_followup_intent(t)
+    if (source_action_current in {"매출처 잔고내역서", "매입처 잔고내역서"} and intent == "llm_analysis"
+            and re.search(r"분석|비교해|주의할|비중|구성", t)):
+        return False
     if intent != "dataframe_table" and not scoped_action(source_action_current):
         log.info(
             "[current_table.route] intent=%s stage=pandas_handler_skip capability_check=true query=%r",
@@ -13217,6 +13245,16 @@ if user_input and user_input.strip():
     has_explicit_current_table_reference = is_explicit_current_table_followup_reference(
         current_table_followup_input
     )
+    if not has_explicit_current_table_reference and st.session_state.get("__sims_current_table_source_action") in {
+        "매출처 잔고내역서", "매입처 잔고내역서",
+    }:
+        from app.services.vendor_balance_nlq import analysis_request, display_request
+        if display_request(current_table_followup_input):
+            current_table_followup_input = "현재표 " + current_table_followup_input
+            has_explicit_current_table_reference = True
+        elif analysis_request(current_table_followup_input):
+            current_table_followup_input = "현재표 분석: " + current_table_followup_input
+            has_explicit_current_table_reference = True
     new_sims_candidate = None
     if not has_explicit_current_table_reference:
         try:
@@ -13227,6 +13265,10 @@ if user_input and user_input.strip():
     new_sims_route = str((new_sims_candidate or {}).get("route") or "").strip()
     is_new_sims_nlq = bool(new_sims_action)
     source_action = str(st.session_state.get("__sims_current_table_source_action") or "").strip()
+    balance_side_mismatch = (
+        has_explicit_current_table_reference and source_action in {"매출처 잔고내역서", "매입처 잔고내역서"}
+        and ("매입처" if source_action.startswith("매출") else "매출처") in current_table_followup_input
+    )
     source_key = str(st.session_state.get("__sims_current_table_source_key") or "").strip()
     latest_assistant = next((item for item in reversed(current_room.get("messages") or [])
                              if isinstance(item, dict) and item.get("role") == "assistant"), None)
@@ -13352,7 +13394,8 @@ if user_input and user_input.strip():
         # - 현재표 제품별 매출 TOP 20 표로 만들어줘
         # - 현재표 거래처별 매출 TOP 20 표로 만들어줘
         if is_current_table_forced_followup or is_implicit_analytics_current_followup:
-            if (named_result_analysis and source_action != new_sims_action) or not _has_current_table_source_df():
+            if (balance_side_mismatch or (named_result_analysis and source_action != new_sims_action)
+                    or not _has_current_table_source_df()):
                 st.session_state.pop("__deferred_current_table_followup", None)
                 st.session_state["__sims_panel_active"] = False
                 st.session_state["__sims_force_open"] = False
@@ -14326,7 +14369,10 @@ with chat_history_container:
                     or ((run_flag or inner_submit) and not already_rendered_this_run)
                 )
                 reason = st.session_state.get("__ui_rerun_reason_current")
-                if reason in {"chat_room_change", "download_prepare"}:
+                if reason == "chat_room_change" or (
+                    reason == "download_prepare"
+                    and selected_now.get("action") not in {"매출처 잔고내역서", "매입처 잔고내역서"}
+                ):
                     should_render = False
 
                 if should_render:
@@ -14356,6 +14402,11 @@ with chat_history_container:
                     _render_sims_with_chat_persistence(
                         selected=selected_for_render, room=current_room
                     )
+
+                    if st.session_state.pop("__sims_panel_inplace_display_update", False):
+                        save_chat_rooms()
+                        st.session_state["__ui_rerun_reason"] = "panel_display_update"
+                        st.rerun()
 
                     if _flush_pending_dashboard_chat_persistence():
                         st.stop()

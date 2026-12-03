@@ -76,7 +76,10 @@ def resolve_sims_table_mode(
             semantic_max_rows = max(0, int(meta.get("semantic_styled_max_rows") or 0))
         except Exception:
             semantic_max_rows = 0
-    if semantic_max_rows and rows <= semantic_max_rows:
+    if (meta or {}).get("exact_columns") and threshold > 0 and cells >= threshold:
+        mode = "fast"
+        reason = "cells>=threshold"
+    elif semantic_max_rows and rows <= semantic_max_rows:
         mode = "small"
         reason = (
             "registered_erp_semantic_rows"
@@ -1560,6 +1563,14 @@ def prepare_exact_table_cells(df: pd.DataFrame, meta: dict) -> pd.DataFrame:
     return out
 
 
+def resolve_sims_table_height(rows, *, min_height=170, max_height=520, row_height=32, fit_content=False):
+    """Viewport policy is independent of cell-threshold renderer selection."""
+    natural = row_height * (rows + 1) + 42
+    if fit_content and natural < max_height:
+        return "content"
+    return int(min(max(min_height, natural), max_height))
+
+
 def build_sims_table_display_config(
     df: pd.DataFrame,
     *,
@@ -1668,7 +1679,8 @@ def build_sims_table_display_config(
             pass
 
     table_width = int(min(max(total_width, min_width), max_width))
-    table_height = int(min(max(min_height, row_height * (len(final_view_df) + 1) + 42), max_height))
+    table_height = resolve_sims_table_height(len(final_view_df), min_height=min_height,
+                                            max_height=max_height, row_height=row_height)
     return final_view_df, column_config, table_width, table_height
 
 # SIMS 공용 표 렌더러.

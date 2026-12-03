@@ -779,6 +779,16 @@ def resolve_registered_erp_table_nlq(
     detail_table: str | None = None,
     previous_params: dict[str, Any] | None = None,
 ) -> Optional[dict[str, Any]]:
+    from app.services.vendor_balance_nlq import TITLES, match_balance, parse_balance
+    balance_table = detail_table or match_balance(text)
+    if balance_table == "balance_unspecified":
+        return {"action": "잔고내역서 조회 안내", "scope_bound": True, "result_status": "input_required"}
+    if balance_table in TITLES:
+        try:
+            return parse_balance(text, balance_table, today=today or kst_today(), previous=previous_params)
+        except ValueError as exc:
+            return {"action": TITLES[balance_table], "result_status": "input_required",
+                    "scope_bound": True, "condition_hint": str(exc)}
     if detail_table in {"sales_ledger", "purchase_ledger"}:
         return parse_ledger_nlq(text, detail_table, today=today or kst_today(),
                                 previous=previous_params)

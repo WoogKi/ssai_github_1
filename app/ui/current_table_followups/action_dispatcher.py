@@ -2085,8 +2085,80 @@ def handle_current_table_followup_by_action(
         status = "unsupported"
         if not authorized:
             message, status = "전체 조회자료 또는 조회 당시 권한을 확인할 수 없습니다.", "source_unavailable"
-        elif re.fullmatch(r"(?:현재\s*표\s*)?(?:전체\s*)?(?:건수|행수|몇\s*건)[?\s]*", query.strip()):
+        elif re.fullmatch(r"(?:현재\s*표\s*)?(?:전체\s*)?(?:건수|행수|몇\s*건)(?:\s*알려줘)?[?\s]*", query.strip()):
             message, status = f"현재표의 전체 행수는 {len(df):,}건입니다.", "success"
+        elif source_action in ("매출처 잔고내역서", "매입처 잔고내역서") and meta.get("full_source_verified") is True:
+            from app.services.vendor_balance_nlq import effective_detail, normalize_result_request, project, snapshot_request
+            try:
+                raw = normalize_result_request(query)
+                raw = re.sub(r"잔고\s+(있는|없는)", r"잔고가 \1", raw)
+                scalar = re.fullmatch(r"(매출금액|매입금액|(?:기말)?장부잔고|(?:기말)?실잔고|(?:기말)?에누리잔고)\s*합계(?:는)?", raw)
+                difference = re.fullmatch(r"(?:장부잔고\s*(?:와)?\s*실잔고|장부와?\s*실(?:의)?)\s*차이(?:는)?", raw)
+                field = "기말에누리잔고" if difference else scalar[1] if scalar else None
+                if field and field in {"장부잔고", "실잔고", "에누리잔고"}:
+                    field = "기말" + field
+                if re.fullmatch(r"(?:excel|엑셀)(?:로)?\s*(?:저장|다운로드)(?:해줘)?", raw, re.I):
+                    if not allow_result(source_action, meta, export=True):
+                        raise PermissionError
+                    message, status = "현재 결과 카드의 Excel 다운로드를 누르면 화면 표시분이 아닌 해당 결과 전체를 받습니다.", "success"
+                elif re.fullmatch(r"장부재고\s*와?\s*실재고\s*차이(?:는)?", raw):
+                    message = "현재표는 재고가 아닌 잔고내역서입니다. '현재표 장부잔고와 실잔고 차이'로 확인해 주세요."
+                    status = "input_required"
+                elif re.fullmatch(r"전체\s*합계", raw):
+                    from app.services.vendor_balance import aggregate
+                    total = {}
+                    label = "매출" if source_action.startswith("매출") else "매입"
+                    fields = [("이월장부잔고", "이월 장부잔고"), ("합계금액", label + "금액"),
+                              ("입출금합계", "입금합계" if label == "매출" else "출금합계"),
+                              ("기말장부잔고", "기말 장부잔고"), ("기말실잔고", "기말 실잔고"),
+                              ("기말에누리잔고", "기말 에누리잔고")]
+                    # Export labels differ from calculation labels, so normalize before aggregating.
+                    if not df.empty:
+                        summary_source = df
+                        if "거래처코드" not in df and meta.get("balance_query_id"):
+                            from app.sims.views.vendor_balance_views import selected_panel_vendors
+                            summary_source = selected_panel_vendors("sales" if label == "매출" else "purchase",
+                                meta["query_scope"], meta["source_room_id"], meta["balance_query_id"], meta["balance_condition"])
+                        normalized = summary_source.astype(object).where(summary_source.notna(), None).rename(columns={label+"금액": "합계금액",
+                            ("입금합계" if label=="매출" else "출금합계"): "입출금합계"})
+                        total = aggregate(normalized, "전체").iloc[0]
+                    message = "\n".join(f"- {name}: " + ("미검증 포함" if total.get(key) is None
+                                           else f"{int(total[key]):,}원") for key, name in fields)
+                    status = "success"
+                elif field and field in df:
+                    series = df[field]
+                    value = "미검증 포함" if series.isna().any() else f"{sum(series):,}원"
+                    message, status = f"{field} 합계: {value}", "success"
+                else:
+                    params = meta.get("balance_period") or {}
+                    if not meta.get("source_room_id") or not all(params.get(k) for k in ("date_from","date_to","balance_basis","period_mode")):
+                        raise ValueError("조회기간을 확인할 수 없는 원본입니다.")
+                    side = "sales" if source_action.startswith("매출") else "purchase"
+                    source = df
+                    if "거래처코드" not in df and meta.get("balance_query_id"):
+                        from app.sims.views.vendor_balance_views import selected_panel_vendors
+                        source = selected_panel_vendors(side, meta["query_scope"], meta["source_room_id"],
+                            meta["balance_query_id"], meta["balance_condition"])
+                    view = snapshot_request(raw, source, params, dimension=meta.get("balance_dimension", "거래처별"),
+                                            staff_catalog=meta.get("balance_staff_catalog"))
+                    result = project(side, source, params, view, meta["query_scope"], meta["source_room_id"])
+                    detail = effective_detail(result, {"params": params, "meta": meta}, side,
+                                              meta["query_scope"], meta["source_room_id"])
+                    return bool(helpers["push_table"](title=query, action=source_action, df=result["df"],
+                        query_summary=result["meta"]["query_summary"], source_query=query, source_rows=len(df),
+                        source_table_key=table_key, display_limit=300, extra_meta={
+                            **{k: result["meta"][k] for k in ("balance_facts","balance_summary","exact_columns",
+                                                               "source_room_id","query_scope")},
+                            "_balance_detail_source": detail,
+                            "balance_dimension": result["meta"]["balance_dimension"],
+                            "balance_staff_catalog": detail["meta"]["balance_staff_catalog"],
+                            "balance_reference_key": meta.get("balance_result_key", table_key),
+                            "balance_period": params,
+                            "balance_visible_columns": list(result["df_display"]), "source_call_count": 0}))
+            except PermissionError:
+                message, status = "원본 조회 권한 또는 대화방을 확인해 주세요.", "source_unavailable"
+            except ValueError as exc:
+                message = str(exc)
         elif meta.get("full_source_verified") is True and (meta.get("analysis_roles") or {}).get("dimensions"):
             try:
                 handle_common_column_group_followup(
