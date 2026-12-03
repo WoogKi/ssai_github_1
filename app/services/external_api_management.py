@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
+from time import perf_counter
 
 from cryptography.fernet import Fernet
 
@@ -228,7 +230,19 @@ def configured_store():
     return ApiStore(Path(raw), path.read_bytes().strip())
 
 
-def load_current_api_session():
+class SessionVerificationError(RuntimeError):
+    """Authority could not be checked; this is not a negative permission decision."""
+
+    def __init__(self, exc, stage):
+        super().__init__("권한 확인 연결 또는 응답을 확인해 주세요.")
+        self.error_class = type(exc).__name__
+        args = getattr(exc, "args", ())
+        self.sqlstate = str(args[0]) if args and re.fullmatch(r"[A-Z0-9]{5}", str(args[0])) else ""
+        self.authorization_stage = stage
+        self.authorization_reason = "verification_error"
+
+
+def load_current_api_session(*, diagnostics=None, raise_on_verification_error=False):
     """Server-owned current company and fresh central permissions; no admin bypass."""
     from datetime import timedelta
     from app.ui import ssai_login as login
@@ -240,11 +254,26 @@ def load_current_api_session():
     state = login.st.session_state
     generation = marker(state)
     stage = "session_identity"
+    started = perf_counter()
+    details = diagnostics if diagnostics is not None else {}
+    details.clear()
+    details["stages_ms"] = {}
+
+    @contextmanager
+    def step(name):
+        nonlocal stage
+        stage = name
+        before = perf_counter()
+        try:
+            yield
+        finally:
+            details["stages_ms"][name] = round((perf_counter() - before) * 1000, 1)
 
     def deny(reason, error_type="none"):
         # Never log identities, DB exception messages, company rows or credentials.
         log.warning("[external_api.session] denied stage=%s reason=%s error_type=%s",
                     stage, reason, error_type)
+        details.update(stage=stage, reason=reason, error_class=error_type)
         if marker(state) == generation:
             invalidate(state)
         return None
@@ -260,10 +289,12 @@ def load_current_api_session():
         if initial is None:
             return deny("login_or_company_missing")
         uid, login_id, cid = initial
-        stage = "central_connection"
-        with closing(connect_ssai_db()) as db:
-            stage = "central_user"
-            current = get_user_by_login_id(db, login_id)
+        with step("central_connection"):
+            db = connect_ssai_db()
+        with closing(db):
+            db.timeout = 10
+            with step("central_user"):
+                current = get_user_by_login_id(db, login_id)
             if current is None:
                 return deny("user_missing")
             if int(current["user_id"]) != uid:
@@ -272,13 +303,13 @@ def load_current_api_session():
                 return deny("user_inactive")
             if current["approval_status"] != "APPROVED":
                 return deny("user_unapproved")
-            stage = "company_access"
             # Use the selector's policy with fresh central role data, not cached login grants.
-            companies = get_active_companies_for_user(make_auth_user(current), conn=db)
+            with step("company_access"):
+                companies = get_active_companies_for_user(make_auth_user(current), conn=db)
             if cid not in {int(company["company_id"]) for company in companies}:
                 return deny("company_inaccessible")
-            stage = "selected_company_permissions"
-            permissions = frozenset(get_user_permissions(db, user_id=uid, company_id=cid))
+            with step("selected_company_permissions"):
+                permissions = frozenset(get_user_permissions(db, user_id=uid, company_id=cid))
         # Never attach an old DB response to a newly selected user/company.
         stage = "session_binding"
         if marker(state) != generation or identity() != initial:
@@ -286,10 +317,16 @@ def load_current_api_session():
         epoch = bind_verified(state, generation, initial, permissions)
         if epoch is None:
             return deny("generation_changed")
+        details.update(stage=stage, reason="verified")
         return Session(cid, str(uid), epoch, permissions, frozenset(),
                        "EXTERNAL_API_TEST" in permissions, datetime.now(timezone.utc) + timedelta(seconds=30))
     except Exception as exc:
-        return deny("verification_error", type(exc).__name__)
+        deny("verification_error", type(exc).__name__)
+        if raise_on_verification_error:
+            raise SessionVerificationError(exc, stage) from None
+        return None
+    finally:
+        details["elapsed_ms"] = round((perf_counter() - started) * 1000, 1)
 
 
 def load_erp_api_key(company, service):

@@ -29,6 +29,7 @@ _FINAL_STATUSES = frozenset(
         "unsupported",
         "routing_error",
         "query_error",
+        "permission_denied",
         "timeout",
         "not_found",
         "resolution_unavailable",

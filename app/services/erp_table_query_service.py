@@ -9,6 +9,8 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import re
 import os
+import logging
+from time import perf_counter
 from dataclasses import dataclass
 from typing import Any, Iterable
 
@@ -19,6 +21,7 @@ from app.services.rddbc_io_common import build_result_payload, like_value, norma
 
 _detail_stage = ContextVar("detail_query_stage", default=None)
 _ascii_text_binding = ContextVar("ascii_text_binding", default=False)
+_query_request_id = ContextVar("erp_query_request_id", default="")
 
 
 @contextmanager
@@ -32,12 +35,15 @@ def ascii_text_bindings():
 
 
 @contextmanager
-def observe_detail_query(observer):
+def observe_detail_query(observer, *, request_id=None):
     token = _detail_stage.set(observer)
+    request_token = _query_request_id.set(request_id) if request_id is not None else None
     try:
         yield
     finally:
         _detail_stage.reset(token)
+        if request_token is not None:
+            _query_request_id.reset(request_token)
 
 
 def _stage(name):
@@ -65,6 +71,7 @@ def execute_bound_select(sql: str, params: Iterable[Any], *, company_id=None, pr
     if company_id is not None:
         from app.services.ssai_auth_service import connect_company_db
         try:
+            _stage("source_connect")
             with closing(connect_company_db(company_id)) as db:
                 db.timeout = 10
                 with closing(db.cursor()) as cursor:
@@ -235,20 +242,48 @@ def query_scope(permission, *, expected=None, export=False, fresh=True):
     user, company = login.get_current_user(), login.get_selected_company()
     needed = {permission, "EXPORT_EXCEL"} if export else {permission}
     denied = "조회 권한 또는 회사·사용자 세션이 변경되었습니다."
-    if (not user or not company or login.st.session_state.get(login.SESSION_COMPANY_PICK_MODE)
-            or not needed.issubset(login.get_current_permissions())):
-        raise PermissionError(denied)
-    scope = {"company_id": int(company["company_id"]), "user_id": str(user.user_id),
-             "epoch": marker(login.st.session_state)}
-    if expected is not None and expected != scope:
-        raise PermissionError(denied)
-    if fresh:
-        from app.services.external_api_management import load_current_api_session
-        session = load_current_api_session()
-        if (not session or not needed.issubset(session.permissions) or
-            (session.company_id, str(session.user_id), session.epoch) != tuple(scope.values())):
-            raise PermissionError(denied)
-    return scope
+    started = perf_counter()
+    details, stage, reason, outcome = {}, "local_session", "", "error"
+
+    def reject(code):
+        nonlocal reason
+        reason = code
+        exc = PermissionError(denied)
+        exc.authorization_stage = stage
+        exc.authorization_reason = code
+        raise exc
+
+    try:
+        if not user or not company or login.st.session_state.get(login.SESSION_COMPANY_PICK_MODE):
+            reject("login_or_company_missing")
+        if not needed.issubset(login.get_current_permissions()):
+            reject("local_permission_missing")
+        scope = {"company_id": int(company["company_id"]), "user_id": str(user.user_id),
+                 "epoch": marker(login.st.session_state)}
+        stage = "expected_scope"
+        if expected is not None and expected != scope:
+            reject("scope_changed")
+        if fresh:
+            from app.services.external_api_management import load_current_api_session
+            stage = "central_verification"
+            session = load_current_api_session(diagnostics=details, raise_on_verification_error=True)
+            if not session:
+                reject(details.get("reason") or "session_unavailable")
+            if not needed.issubset(session.permissions):
+                reject("fresh_permission_missing")
+            if (session.company_id, str(session.user_id), session.epoch) != tuple(scope.values()):
+                reject("binding_changed")
+        outcome, reason = "allowed", "verified"
+        return scope
+    except PermissionError:
+        outcome = "denied"
+        raise
+    finally:
+        logging.getLogger("ssai").info(
+            "[erp.authorization] request_id=%s stage=%s reason=%s outcome=%s fresh=%s export=%s "
+            "elapsed_ms=%.1f central_stage=%s central_stages_ms=%s",
+            _query_request_id.get(), stage, reason or details.get("reason") or "verification_error", outcome, fresh, export,
+            (perf_counter() - started) * 1000, details.get("stage", ""), details.get("stages_ms", {}))
 
 
 def scoped_vendor_options(text, scope, *, code="", vendor_scope="", staff_cd="", staff_name="", unassigned=False,
@@ -285,7 +320,7 @@ def scoped_action(action):
     return spec[0].required_permission if spec and spec[0].scope_bound else None
 
 
-def allow_result(action, meta, *, export=False):
+def allow_result(action, meta, *, export=False, raise_on_verification_error=False):
     permission = scoped_action(action)
     if not permission:
         return not (meta or {}).get("query_scope")
@@ -298,6 +333,11 @@ def allow_result(action, meta, *, export=False):
             return False
     try:
         query_scope(permission, expected=scope, export=export)
+    except RuntimeError as exc:
+        from app.services.external_api_management import SessionVerificationError
+        if raise_on_verification_error and isinstance(exc, SessionVerificationError):
+            raise
+        return False
     except Exception:
         # A failed authority lookup never grants access to a cached result.
         return False

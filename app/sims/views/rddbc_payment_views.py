@@ -57,7 +57,7 @@ def _view(spec, run):
     if st.session_state.get(prefix + "_vendor_candidates"):
         try:
             query_scope("IO_READ", expected=scope)
-        except PermissionError as exc:
+        except (PermissionError, RuntimeError) as exc:
             st.warning(str(exc))
             return pending
     labels = LABELS[spec["table"]]

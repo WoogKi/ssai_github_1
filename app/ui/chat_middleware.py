@@ -7697,7 +7697,8 @@ def render_pending_chat_items(area, room: Optional[Dict[str, Any]] = None) -> No
                 else:
                     ss["__sims_table_render_path"] = previous_render_path
 
-def wssz(result: Any, action: Optional[str] = None, *, detail_source=None) -> Dict[str, Any] | None:
+def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
+         raise_on_verification_error=False) -> Dict[str, Any] | None:
     """
     SIMS 최종 결과를 채팅 히스토리로 1회 푸시하고,
     LLM용 SIMS 컨텍스트(JSON)도 동시에 갱신한다.
@@ -7738,7 +7739,7 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None) -> Di
     payload["action"] = action_name
     meta["action"] = action_name
     from app.services.erp_table_query_service import allow_result
-    if not allow_result(action_name, meta):
+    if not allow_result(action_name, meta, raise_on_verification_error=raise_on_verification_error):
         return None
     if detail_source is not None:
         origin = detail_source["meta"]

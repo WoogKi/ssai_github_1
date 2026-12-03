@@ -1489,6 +1489,7 @@ def _make_nlq_trace(logger, txt, trace_request_id, *, private=False):
         error: BaseException | None = None,
         source_stage: str = "",
         source_call_count: int | None = None,
+        source_connection_attempts: int | None = None,
     ) -> None:
         current_params = trace_params if isinstance(trace_params, dict) else {}
         extracted_name = str(current_params.get("nlq_unlabeled_name") or "").strip()
@@ -1500,7 +1501,7 @@ def _make_nlq_trace(logger, txt, trace_request_id, *, private=False):
             "[nlq.trace.%s] request_id=%s question=%r action=%r extracted_name=%r "
             "search_mode=%s search_fields=%s date_from=%s date_to=%s safe_params=%s "
             "stage=%s rows=%s result_status=%s error_class=%s sql_error_number=%s "
-            "source_call_count=%s elapsed_ms=%s total_elapsed_ms=%s sqlstate=%s",
+            "source_call_count=%s elapsed_ms=%s total_elapsed_ms=%s sqlstate=%s authorization_stage=%s authorization_reason=%s source_connection_attempts=%s",
             stage, trace_request_id, txt, trace_action, extracted_name,
             "unlabeled_or" if extracted_name else "labeled_or_none", search_fields,
             current_params.get("date_from") or "", current_params.get("date_to") or "",
@@ -1511,6 +1512,9 @@ def _make_nlq_trace(logger, txt, trace_request_id, *, private=False):
             int((time.perf_counter() - trace_started) * 1000),
             int((time.perf_counter() - trace_started) * 1000),
             getattr(error, "sqlstate", ""),
+            getattr(error, "authorization_stage", ""),
+            getattr(error, "authorization_reason", ""),
+            source_connection_attempts,
         )
     return _trace
 
@@ -1533,18 +1537,20 @@ def _run_registered_detail(request, room, state):
             data="매출처 잔고와 매입처 잔고 중 어느 쪽인지 지정해 주세요.",
             meta={"nlq": True, "result_status": "input_required", "source_call_count": 0}), "조회 안내")
         return True
-    calls, params, phase = 0, {}, "ownership"
+    calls, connections, params, phase = 0, 0, {}, "ownership"
     condition_hint = ""
     trace_id = uuid.uuid4().hex
     emit = _make_nlq_trace(logging.getLogger("ssai"), "", trace_id, private=True)
 
     def trace(event, **kw):
         emit(event, trace_action=TITLES[table], trace_params=params,
-             source_stage=phase, source_call_count=calls, **kw)
+             source_stage=phase, source_call_count=calls, source_connection_attempts=connections, **kw)
 
     def observe(stage):
-        nonlocal calls, phase
+        nonlocal calls, connections, phase
         phase = stage
+        if stage == "source_connect":
+            connections += 1
         if stage == "execute":
             calls += 1
             trace("query")
@@ -1630,9 +1636,10 @@ def _run_registered_detail(request, room, state):
                 want_pick = True
             trace("parsed")
             phase = "authorization"
-            scope = query_scope(
-                feature.required_permission, expected=previous.get("query_scope")
-            )
+            with observe_detail_query(observe, request_id=trace_id):
+                scope = query_scope(
+                    feature.required_permission, expected=previous.get("query_scope")
+                )
             _clear_pending_product_pick(state)
             if table.endswith("_balance"):
                 from app.services.vendor_balance_nlq import resolve_entities
@@ -1724,7 +1731,7 @@ def _run_registered_detail(request, room, state):
                                        "입금합계": "입출금합계", "출금합계": "입출금합계"}),
                 params, expected_scope=scope, room_id=room_id, effective_source=True)
         else:
-            with observe_detail_query(observe):
+            with observe_detail_query(observe, request_id=trace_id):
                 source = resolve_dotted_callable(action.service_function)(
                     params, expected_scope=scope
                 )
@@ -1744,6 +1751,7 @@ def _run_registered_detail(request, room, state):
             canonical_action=action.action,
             parsed_action=action.action,
             source_call_count=calls,
+            source_connection_attempts=connections,
             nlq_trace_request_id=trace_id,
             period_policy=plan["period_policy"],
             room_id=room_id,
@@ -1822,7 +1830,8 @@ def _run_registered_detail(request, room, state):
         if room_id != str(state.get("current_room") or ""):
             raise PermissionError
         if (
-            push_sims_result_to_chat(result, action.action, detail_source=source)
+            push_sims_result_to_chat(result, action.action, detail_source=source,
+                                     raise_on_verification_error=True)
             is None
         ):
             raise PermissionError
@@ -1861,26 +1870,42 @@ def _run_registered_detail(request, room, state):
                     "result_status": status,
                     "nlq_trace_request_id": trace_id,
                     "source_call_count": calls,
+                    "source_connection_attempts": connections,
+                    "authorization_stage": getattr(exc, "authorization_stage", ""),
+                    "authorization_reason": getattr(exc, "authorization_reason", ""),
                 },
             ),
             "조회 안내",
         )
     except Exception as exc:
-        trace("error", error=exc, result_status="error")
+        from app.services.external_api_management import SessionVerificationError
+        from app.services.erp_table_query_service import BoundSelectError
+        status = "timeout" if getattr(exc, "sqlstate", "") in {"HYT00", "HYT01"} else "error"
+        trace("error", error=exc, result_status=status)
+        message = "조회 처리 중 오류가 발생했습니다."
+        if isinstance(exc, (SessionVerificationError, BoundSelectError)):
+            message = str(exc)
+            if status == "timeout":
+                target = "권한 확인" if isinstance(exc, SessionVerificationError) else "ERP 조회"
+                message = f"{target} 응답 시간이 초과되었습니다. 연결 상태를 확인해 주세요."
         push_sims_result_to_chat(
             dict(
                 action="조회 안내",
                 type="text",
                 final=True,
-                data="조회 처리 중 오류가 발생했습니다.",
+                data=message,
                 meta={
                     "nlq": True,
                     "_force_push": True,
-                    "result_status": "error",
+                    "result_status": status,
                     "nlq_trace_request_id": trace_id,
                     "error_class": getattr(exc, "error_class", type(exc).__name__),
                     "sql_error_number": getattr(exc, "sql_error_number", None),
                     "source_call_count": calls,
+                    "source_connection_attempts": connections,
+                    "sqlstate": getattr(exc, "sqlstate", ""),
+                    "authorization_stage": getattr(exc, "authorization_stage", ""),
+                    "authorization_reason": getattr(exc, "authorization_reason", ""),
                 },
             ),
             "조회 안내",
