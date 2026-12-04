@@ -1535,9 +1535,10 @@ def _apply_role_predicates(df, body, roles, aliases):
     # consume one value, not the following predicate or group.
     # Consume a complete grouped label first: a shorter alias (거래처) must
     # not take the rest of 거래처 담당자명별 as a literal search value.
-    body = re.sub(rf"(?<!\S)(?:(?:{labels})\s*(?:별|기준)(?=\s|$)|"
-                  rf"({labels})(\s*[:=]\s*|\s+)('[^']+'|\"[^\"]+\"|[^\s,]+))",
-                  lambda m: text_value(m) if m[1] else m[0], body)
+    if fields:
+        body = re.sub(rf"(?<!\S)(?:(?:{labels})\s*(?:별|기준)(?=\s|$)|"
+                      rf"({labels})(\s*[:=]\s*|\s+)('[^']+'|\"[^\"]+\"|[^\s,]+))",
+                      lambda m: text_value(m) if m[1] else m[0], body)
     for term, predicates in roles.get("literal_codes", {}).items():
         body, count = re.subn(r"(?<!\S)" + re.escape(term) + r"(?:만)?(?=\s|$)", " ", body)
         if count:
@@ -1551,6 +1552,8 @@ def _apply_role_predicates(df, body, roles, aliases):
     metric, day = roles["amount"], roles["date"]
     unit_scale = {"": 1, "원": 1, "천원": 1000, "만": 10000, "만원": 10000,
                   "십만원": 100000, "백만원": 1000000, "천만원": 10000000, "억": 100000000, "억원": 100000000}
+    if "numeric_units" in roles:
+        unit_scale = dict.fromkeys(("", *roles["numeric_units"]), 1)
     number = r"-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
     unit = "|".join(sorted(unit_scale, key=len, reverse=True))
     money = rf"{number}\s*(?:{unit})"
@@ -1583,8 +1586,10 @@ def _apply_role_predicates(df, body, roles, aliases):
         filtered = True
         return " "
 
-    for label, token, is_date in ((re.escape(metric), money, False),
-                                  ("(?:"+"|".join(map(re.escape, (day, "일자", "날짜", "기준일")))+")", day_token, True)):
+    bounds = [(re.escape(metric), money, False)]
+    if day:
+        bounds.append(("(?:"+"|".join(map(re.escape, (day, "일자", "날짜", "기준일")))+")", day_token, True))
+    for label, token, is_date in bounds:
         # A money value requires an operator or range; dates also support equality.
         end = "?" if is_date else ""
         pattern = (rf"{label}\s*(?P<low>{token})\s*(?:\s*(?:~|부터)\s*(?P<high>{token})(?:까지)?"

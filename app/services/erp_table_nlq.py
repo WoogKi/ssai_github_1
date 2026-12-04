@@ -779,6 +779,17 @@ def resolve_registered_erp_table_nlq(
     detail_table: str | None = None,
     previous_params: dict[str, Any] | None = None,
 ) -> Optional[dict[str, Any]]:
+    from app.services.vendor_turnover_nlq import match_turnover, parse_turnover
+    from app.services.vendor_turnover_report import TITLES as TURNOVER_TITLES
+    turnover_table = detail_table or match_turnover(text)
+    if turnover_table == "turnover_unspecified":
+        return {"action": "회전일보고서 조회 안내", "scope_bound": True, "result_status": "input_required"}
+    if turnover_table in TURNOVER_TITLES:
+        try:
+            return parse_turnover(text, turnover_table, today=today or kst_today(), previous=previous_params)
+        except ValueError as exc:
+            return {"action": TURNOVER_TITLES[turnover_table], "scope_bound": True,
+                    "result_status": "input_required", "condition_hint": str(exc)}
     from app.services.vendor_balance_nlq import TITLES, match_balance, parse_balance
     balance_table = detail_table or match_balance(text)
     if balance_table == "balance_unspecified":

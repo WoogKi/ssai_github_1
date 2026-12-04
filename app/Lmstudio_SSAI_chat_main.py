@@ -4589,9 +4589,10 @@ def _prepare_current_table_analysis_override(source_query: str) -> bool:
             ss.pop("__current_table_analysis_query", None)
             return False
 
-        if current_action in {"매출처 잔고내역서", "매입처 잔고내역서"}:
+        if current_action in {"매출처 잔고내역서", "매입처 잔고내역서", "매출처 회전일보고서", "매입처 회전일보고서"}:
             from app.services.erp_table_query_service import allow_result
-            if (not allow_result(current_action, ctx) or not (ctx.get("whole_table_facts") or {}).get("balance_facts")
+            required_facts = "turnover_facts" if current_action.endswith("회전일보고서") else "balance_facts"
+            if (not allow_result(current_action, ctx) or not (ctx.get("whole_table_facts") or {}).get(required_facts)
                     or ctx.get("analysis_scope") != "full_source" or len(current_df) != ctx.get("row_count")):
                 ss.pop("__current_table_analysis_ctx_override", None)
                 ss.pop("__current_table_analysis_query", None)
@@ -5542,7 +5543,7 @@ def _try_handle_current_table_dataframe_followup(
             query_summary="후보표는 잔고 원본이 아닙니다.", source_query=t)
     from app.services.erp_table_query_service import scoped_action
     intent = classify_current_table_followup_intent(t)
-    if (source_action_current in {"매출처 잔고내역서", "매입처 잔고내역서"} and intent == "llm_analysis"
+    if (source_action_current in {"매출처 잔고내역서", "매입처 잔고내역서", "매출처 회전일보고서", "매입처 회전일보고서"} and intent == "llm_analysis"
             and re.search(r"분석|비교해|주의할|비중|구성", t)):
         return False
     if intent != "dataframe_table" and not scoped_action(source_action_current):
@@ -13255,6 +13256,13 @@ if user_input and user_input.strip():
         elif analysis_request(current_table_followup_input):
             current_table_followup_input = "현재표 분석: " + current_table_followup_input
             has_explicit_current_table_reference = True
+    if not has_explicit_current_table_reference and st.session_state.get("__sims_current_table_source_action") in {
+        "매출처 회전일보고서", "매입처 회전일보고서",
+    }:
+        from app.services.vendor_turnover_nlq import display_request as turnover_display_request
+        if turnover_display_request(current_table_followup_input):
+            current_table_followup_input = "현재표 " + current_table_followup_input
+            has_explicit_current_table_reference = True
     new_sims_candidate = None
     if not has_explicit_current_table_reference:
         try:
@@ -13266,7 +13274,8 @@ if user_input and user_input.strip():
     is_new_sims_nlq = bool(new_sims_action)
     source_action = str(st.session_state.get("__sims_current_table_source_action") or "").strip()
     balance_side_mismatch = (
-        has_explicit_current_table_reference and source_action in {"매출처 잔고내역서", "매입처 잔고내역서"}
+        has_explicit_current_table_reference and source_action in {
+            "매출처 잔고내역서", "매입처 잔고내역서", "매출처 회전일보고서", "매입처 회전일보고서"}
         and ("매입처" if source_action.startswith("매출") else "매출처") in current_table_followup_input
     )
     source_key = str(st.session_state.get("__sims_current_table_source_key") or "").strip()
@@ -14371,7 +14380,8 @@ with chat_history_container:
                 reason = st.session_state.get("__ui_rerun_reason_current")
                 if reason == "chat_room_change" or (
                     reason == "download_prepare"
-                    and selected_now.get("action") not in {"매출처 잔고내역서", "매입처 잔고내역서"}
+                    and selected_now.get("action") not in {"매출처 잔고내역서", "매입처 잔고내역서",
+                                                          "매출처 회전일보고서", "매입처 회전일보고서"}
                 ):
                     should_render = False
 

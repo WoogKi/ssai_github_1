@@ -375,7 +375,23 @@ def _balance_features():
         )
 
 
-ERP_TABLE_FEATURES: tuple[ErpTableFeatureSpec, ...] = (RDDBC070, RDDBC230, RDDBC170_RDDBC180, ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION) + _payment_features() + tuple(_ledger_features()) + tuple(_balance_features())
+def _turnover_features():
+    for side, target in (("sales", "매출처"), ("purchase", "매입처")):
+        yield ErpTableFeatureSpec(
+            table_key=side+"_turnover", source_table="dbo.Rddbc260", category=target,
+            required_permission="IO_READ", primary_key=("거래처코드", "기준일"), filters=(),
+            actions=(ErpTableActionSpec(
+                target+" 회전일보고서", (target+" 회전일",), "turnover",
+                f"app.services.vendor_turnover_report.get_{side}_result",
+                "app.services.vendor_turnover_report.get_export_df",
+                f"app.sims.views.vendor_turnover_views.view_{side}",
+                f"__{side}_turnover_last_payload", nlq_period_policy="as_of"),),
+            menu_business_group="장부관리", menu_target=target, scope_bound=True,
+            nlq_enabled=True, result_analysis_enabled=True,
+        )
+
+
+ERP_TABLE_FEATURES: tuple[ErpTableFeatureSpec, ...] = (RDDBC070, RDDBC230, RDDBC170_RDDBC180, ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION) + _payment_features() + tuple(_ledger_features()) + tuple(_balance_features()) + tuple(_turnover_features())
 
 
 def iter_action_specs(*, nlq_only=False) -> tuple[tuple[ErpTableFeatureSpec, ErpTableActionSpec], ...]:

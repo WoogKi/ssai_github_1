@@ -820,6 +820,9 @@ def _numeric_display_kind(col: Any) -> str:
     if _is_row_no_col(s):
         return "int"
 
+    if s == "실회전일":
+        return "fixed2"
+
     if s in {"추정단위손익", "계산 발주수량"}:
         return "decimal2"
     if s == "추정손익률":
@@ -960,6 +963,8 @@ def resolve_sims_numeric_display_kind(col: Any) -> str:
 def resolve_sims_excel_number_format(col: Any) -> str:
     """Return the shared Excel number format for a SIMS numeric display column."""
     kind = resolve_sims_numeric_display_kind(col)
+    if kind == "fixed2":
+        return "#,##0.00"
     if _clean_text(col) == "추정손익률":
         return "0.00%"
     if _clean_text(col) == "추정단위손익":
@@ -1063,6 +1068,13 @@ def _format_numeric_display_value(value: Any, kind: str) -> str:
     """Format one display-only numeric value while leaving missing values blank."""
     if _is_display_missing_token(value):
         return ""
+
+    if kind == "fixed2":
+        try:
+            number = value if isinstance(value, Decimal) else Decimal(str(value))
+            return f"{number:,.2f}" if number.is_finite() else ""
+        except (ArithmeticError, ValueError):
+            return ""
 
     if isinstance(value, Decimal):
         if not value.is_finite():
@@ -1626,6 +1638,10 @@ def build_sims_table_display_config(
         formatted_numeric_columns = set(meta["exact_columns"]) | set(meta.get("integer_columns", ()))
         for col in formatted_numeric_columns.intersection(final_view_df.columns):
             final_view_df[col] = ["" if pd.isna(v) else format(int(v), ",d") for v in final_view_df[col]]
+        for col in final_view_df:
+            if resolve_sims_numeric_display_kind(col) == "fixed2":
+                final_view_df[col] = final_view_df[col].map(lambda v: _format_numeric_display_value(v, "fixed2"))
+                formatted_numeric_columns.add(col)
         final_view_df, nullable_text_columns = _format_numeric_null_columns_for_display(
             final_view_df, exclude_columns=formatted_numeric_columns,
         )

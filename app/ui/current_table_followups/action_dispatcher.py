@@ -2086,7 +2086,17 @@ def handle_current_table_followup_by_action(
         if not authorized:
             message, status = "전체 조회자료 또는 조회 당시 권한을 확인할 수 없습니다.", "source_unavailable"
         elif re.fullmatch(r"(?:현재\s*표\s*)?(?:전체\s*)?(?:건수|행수|몇\s*건)(?:\s*알려줘)?[?\s]*", query.strip()):
-            message, status = f"현재표의 전체 행수는 {len(df):,}건입니다.", "success"
+            count = meta.get("turnover_result_rows", len(df)) if meta.get("turnover_detail") else len(df)
+            message, status = f"현재표의 전체 행수는 {count:,}건입니다.", "success"
+        elif source_action in ("매출처 회전일보고서", "매입처 회전일보고서") and meta.get("full_source_verified") is True:
+            from app.services.vendor_turnover_nlq import followup
+            from app.ui.chat_middleware import push_sims_result_to_chat
+            try:
+                result = followup(query, df, meta)
+                return push_sims_result_to_chat(result, source_action) is not None
+            except (ValueError, PermissionError) as exc:
+                message = str(exc)
+                status = "source_unavailable" if isinstance(exc, PermissionError) else "unsupported"
         elif source_action in ("매출처 잔고내역서", "매입처 잔고내역서") and meta.get("full_source_verified") is True:
             from app.services.vendor_balance_nlq import effective_detail, normalize_result_request, project, snapshot_request
             try:

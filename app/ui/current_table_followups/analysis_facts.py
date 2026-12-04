@@ -770,6 +770,13 @@ def build_structured_analysis_options(facts: dict | None) -> list[dict]:
         options.append({"evidence_id": evidence_id, "topic": topic,
                         "statement": statement, "check_id": check_id, "check": check})
 
+    turnover = facts.get("turnover_facts")
+    if isinstance(turnover, list):
+        for item in turnover:
+            if isinstance(item, dict) and item.get("topic") and item.get("statement"):
+                add(f"turnover_{len(options)}", item["topic"], item["statement"],
+                    f"check_turnover_{len(options)}", facts["interpretation_limits"])
+        return options
     balance = facts.get("balance_facts")
     if isinstance(balance, dict):
         for label, value in balance.items():
@@ -942,7 +949,7 @@ def compose_structured_analysis_output(table: str, model_text: str,
                     or stats.get("group_sum_matches_total") is False):
                 continue
             shown = f"{value:,d}" if isinstance(value, int) else f"{float(value):,.0f}" if float(value).is_integer() else f"{float(value):,.2f}"
-            suffix = "원" if re.search(r"금액|매출액|세액|원가|공급가액", name) or (
+            suffix = "원" if facts.get("turnover_facts") or re.search(r"금액|매출액|세액|원가|공급가액", name) or (
                 facts.get("balance_facts") and re.search(r"잔고|변동|합계", name)) else "개"
             totals.append(f"{name} {shown}{suffix}")
             if len(totals) == 4:
@@ -952,7 +959,8 @@ def compose_structured_analysis_output(table: str, model_text: str,
     if ordered:
         lines = ["**확인된 특징과 확인사항**"]
         for item in ordered:
-            shared_check = (facts or {}).get("interpretation_limits") if (facts or {}).get("balance_facts") else None
+            shared_check = ((facts or {}).get("interpretation_limits")
+                            if (facts or {}).get("balance_facts") or (facts or {}).get("turnover_facts") else None)
             lines.append(f"- {item['statement']}" + ("" if shared_check else f" {item['check']}"))
         if shared_check:
             lines.append("\n" + shared_check)

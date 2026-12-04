@@ -1387,14 +1387,21 @@ def _registered_detail_titles():
     from app.services.erp_table_nlq import _LEDGER_ACTIONS
     from app.services.vendor_balance_nlq import TITLES
     from app.sims.meta.rddbc_payment_meta import ACTION_TITLES
-    return {**ACTION_TITLES, **_LEDGER_ACTIONS, **TITLES, "balance_unspecified": "잔고내역서 조회 안내"}
+    from app.services.vendor_turnover_report import TITLES as TURNOVER_TITLES
+    return {**ACTION_TITLES, **_LEDGER_ACTIONS, **TITLES, **TURNOVER_TITLES,
+            "balance_unspecified": "잔고내역서 조회 안내", "turnover_unspecified": "회전일보고서 조회 안내"}
 
 
 def _registered_detail_request(text, state, room):
     from app.services.payment_nlq import is_detail_edit, match_payment, revision
     from app.services.erp_table_nlq import ledger_mode_edit, match_ledger_nlq
     from app.services.vendor_balance_nlq import condition_edit, match_balance
+    from app.services.vendor_turnover_nlq import match_turnover
     TITLES = _registered_detail_titles()
+
+    turnover = match_turnover(text)
+    if turnover:
+        return turnover, text, {}
 
     pending = (state or {}).get("__sims_registered_pick")
     if pending and (
@@ -1454,7 +1461,7 @@ def _registered_detail_request(text, state, room):
                 ):
                     return (
                         (table, update, previous)
-                        if explicit or table.endswith(("_ledger", "_balance")) or is_detail_edit(table, update)
+                        if explicit or table.endswith(("_ledger", "_balance", "_turnover")) or is_detail_edit(table, update)
                         else None
                     )
         # A condition edit must not silently become an unfiltered new query.
@@ -1469,7 +1476,7 @@ def _make_nlq_trace(logger, txt, trace_request_id, *, private=False):
     def _trace_safe_params(trace_params: Dict[str, Any]) -> Dict[str, Any]:
         """Keep trace diagnostics useful without serializing raw entity values."""
         safe: Dict[str, Any] = {}
-        for key in ("date_from", "date_to", "month_from", "month_to", "top_n", "stock_mode", "source_mode", "io_gu_list"):
+        for key in ("as_of", "date_from", "date_to", "month_from", "month_to", "top_n", "stock_mode", "source_mode", "io_gu_list"):
             value = trace_params.get(key)
             if isinstance(value, (list, tuple, set)):
                 safe[f"{key}_count"] = len(value)
@@ -1532,9 +1539,10 @@ def _run_registered_detail(request, room, state):
 
     table, phrase, previous = request
     TITLES = _registered_detail_titles()
-    if table == "balance_unspecified":
+    if table in {"balance_unspecified", "turnover_unspecified"}:
         push_sims_result_to_chat(dict(action="조회 안내", final=True, type="text",
-            data="매출처 잔고와 매입처 잔고 중 어느 쪽인지 지정해 주세요.",
+            data=("매출처 회전일과 매입처 회전일 중 어느 쪽인지 지정해 주세요." if table == "turnover_unspecified"
+                  else "매출처 잔고와 매입처 잔고 중 어느 쪽인지 지정해 주세요."),
             meta={"nlq": True, "result_status": "input_required", "source_call_count": 0}), "조회 안내")
         return True
     calls, connections, params, phase = 0, 0, {}, "ownership"
@@ -1641,7 +1649,7 @@ def _run_registered_detail(request, room, state):
                     feature.required_permission, expected=previous.get("query_scope")
                 )
             _clear_pending_product_pick(state)
-            if table.endswith("_balance"):
+            if table.endswith(("_balance", "_turnover")):
                 from app.services.vendor_balance_nlq import resolve_entities
                 phase = "candidate"
                 resolve_entities(plan, table.split("_")[0], scope)
@@ -1760,6 +1768,9 @@ def _run_registered_detail(request, room, state):
             table_key="sims_" + uuid.uuid4().hex,
         )
         result = source
+        detail_source = source.pop("_turnover_detail_source", source)
+        if table.endswith("_turnover"):
+            detail_source["meta"].update(nlq=True, source_call_count=calls)
         initial_balance_source = source if table.endswith("_balance") else None
         if table.endswith("_balance"):
             meta["source_call_count"] = 0 if reused is not None else 1
@@ -1830,7 +1841,7 @@ def _run_registered_detail(request, room, state):
         if room_id != str(state.get("current_room") or ""):
             raise PermissionError
         if (
-            push_sims_result_to_chat(result, action.action, detail_source=source,
+            push_sims_result_to_chat(result, action.action, detail_source=detail_source if table.endswith("_turnover") else source,
                                      raise_on_verification_error=True)
             is None
         ):

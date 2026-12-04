@@ -490,7 +490,7 @@ def _apply_sims_excel_number_formats(writer: Any, df: pd.DataFrame, sheet_name: 
                     worksheet.set_column(idx, idx, width, dec_fmt)
                 elif name in percent_cols:
                     worksheet.set_column(idx, idx, width, pct_fmt)
-                elif is_sims_numeric_display_col(df, col):
+                elif is_sims_numeric_display_col(df, col) or resolve_sims_numeric_display_kind(col) == "fixed2":
                     shared_fmt = workbook.add_format({"num_format": resolve_sims_excel_number_format(col)})
                     worksheet.set_column(idx, idx, width, shared_fmt)
                 elif width:
@@ -523,7 +523,7 @@ def _apply_sims_excel_number_formats(writer: Any, df: pd.DataFrame, sheet_name: 
                 fmt = "#,##0.00"
             elif name in percent_cols:
                 fmt = "0.00\\%"
-            elif is_sims_numeric_display_col(df, col):
+            elif is_sims_numeric_display_col(df, col) or resolve_sims_numeric_display_kind(col) == "fixed2":
                 fmt = resolve_sims_excel_number_format(col)
             else:
                 continue
@@ -3691,6 +3691,17 @@ def _build_sims_analysis_context_from_df(
         meta=meta,
         columns=list(base_df.columns),
     )
+    if action in {"매출처 회전일보고서", "매입처 회전일보고서"}:
+        if (not meta.get("turnover_facts") or len(base_df) != meta.get("row_count_total")
+                or meta.get("analysis_scope") == "partial_source"):
+            return {}
+        facts = sanitize_llm_mapping(meta["turnover_facts"], profile=profile)
+        return {"kind": "SIMS_ANALYSIS_CONTEXT_V1", "action": action, "analysis_key": str(uuid.uuid4()),
+                "query_scope": meta.get("query_scope"), "source_room_id": meta.get("source_room_id"),
+                "analysis_profile_id": profile["profile_id"], "row_count": len(base_df),
+                "display_row_count": meta.get("row_count_display"), "analysis_scope": "full_source",
+                "whole_table_facts": facts, "sample_records": [], "analysis_text": str(facts),
+                "query_scope_summary": str(meta.get("query_summary") or ""), "llm_rules": facts["interpretation_limits"]}
     if action in {"매출처 잔고내역서", "매입처 잔고내역서"}:
         if (not meta.get("balance_facts") or len(base_df) != meta.get("row_count_total")
                 or meta.get("analysis_scope") == "partial_source"):
@@ -4152,7 +4163,7 @@ def _build_full_source_analysis_ctx(
         key: meta[key] for key in (
             "analysis_type", "query_summary", "condition", "amount_label",
             "amount_priority", "flow", "business_terms", "table_key",
-            "source_table_key", "current_table_followup", "ledger_summary", "balance_facts",
+            "source_table_key", "current_table_followup", "ledger_summary", "balance_facts", "turnover_facts",
             "query_scope", "source_room_id",
         ) if key in meta
     }
@@ -4783,13 +4794,17 @@ def _make_table_downloads(df: pd.DataFrame) -> Tuple[io.BytesIO, io.BytesIO]:
     csv_buf.write(csv_text.encode("utf-8-sig")) # BOM 포함 UTF-8로 인코딩
     csv_buf.seek(0)
 
+    excel_df = df.copy()
+    for col in excel_df:
+        if resolve_sims_numeric_display_kind(col) == "fixed2":
+            excel_df[col] = excel_df[col].map(lambda value: None if pd.isna(value) else _sanitize_excel_value(value))
     with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
         if not write_hospital_excel_if_any(
-            writer, df, sanitize=_sanitize_dataframe_for_excel,
+            writer, excel_df, sanitize=_sanitize_dataframe_for_excel,
             format_sheet=_apply_sims_excel_number_formats,
-        ) and not _write_supplier_stock_shortage_excel_if_any(writer, df):
-            df.to_excel(writer, index=False, sheet_name="SIMS")
-            _apply_sims_excel_number_formats(writer, df, "SIMS")
+        ) and not _write_supplier_stock_shortage_excel_if_any(writer, excel_df):
+            excel_df.to_excel(writer, index=False, sheet_name="SIMS")
+            _apply_sims_excel_number_formats(writer, excel_df, "SIMS")
     xlsx_buf.seek(0)
     return csv_buf, xlsx_buf
 
@@ -4984,7 +4999,7 @@ def _download_source_context(
         if meta.get("source_room_id"):
             context["source_room_id"] = meta["source_room_id"]
         context["row_count_total"] = meta.get("row_count_total")
-        if meta.get("balance_summary"):
+        if meta.get("balance_summary") or meta.get("turnover_params"):
             for key in ("balance_dimension", "balance_staff_catalog", "balance_reference_key", "balance_result_key"):
                 if key in meta:
                     context[key] = meta[key]
@@ -4997,6 +5012,9 @@ def _download_source_context(
         for key in ("date_columns", "integer_columns", "pinned_columns", "exact_columns"):
             context[key] = list(meta.get(key) or ())
         context["full_source_verified"] = meta.get("full_source_verified") is True
+        for key in ("turnover_params", "turnover_dimension", "turnover_detail", "turnover_result_rows", "turnover_vendor_count", "turnover_facts", "turnover_result_conditions"):
+            if key in meta:
+                context[key] = meta[key]
         if "unrestricted_link_counts" in meta:
             context["unrestricted_link_counts"] = meta["unrestricted_link_counts"] is True
     for key in ("result_metric", "result_grain", "filter_column", "filter_value"):
@@ -7738,6 +7756,9 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
         )
     payload["action"] = action_name
     meta["action"] = action_name
+    if isinstance(result, dict) and result.get("_turnover_detail_source") is not None:
+        detail_source = result["_turnover_detail_source"]
+        payload.pop("_turnover_detail_source", None)
     from app.services.erp_table_query_service import allow_result
     if not allow_result(action_name, meta, raise_on_verification_error=raise_on_verification_error):
         return None
@@ -7798,7 +7819,15 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
     if isinstance(payload, dict) and payload.get("type") == "table":
         meta = dict(payload.get("meta") or {})
         meta.setdefault("table_key", f"sims_{uuid.uuid4().hex[:8]}")
-        if meta.get("balance_summary") and meta.get("query_scope"):
+        if (meta.get("balance_summary") or meta.get("turnover_params")) and meta.get("query_scope"):
+            if meta.get("turnover_params") and meta.get("current_table_followup") and not meta.get("balance_reference_key"):
+                previous_key = ss.get("__sims_last_table_key")
+                previous = (ss.get("__sims_export_table_provenance_by_key") or {}).get(previous_key, {})
+                if (previous.get("action") == action_name and previous.get("query_scope") == meta["query_scope"]
+                        and previous.get("source_room_id") == meta.get("source_room_id")):
+                    meta["balance_reference_key"] = previous_key
+            if meta.get("turnover_params") and not meta.get("balance_reference_key"):
+                meta["balance_reference_key"] = meta["table_key"]
             meta.setdefault("balance_reference_key", meta["table_key"])
             meta["balance_result_key"] = meta["table_key"]
             if detail_source is not None:
@@ -8408,7 +8437,7 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
         _stash_sims_export_provenance(source_key, source_frame, detail_source, source_meta)
         provenance = ss["__sims_export_table_provenance_by_key"][source_key]
         provenance["revision_params"] = dict(detail_source["params"])
-        if payload["meta"].get("source_aggregate"):
+        if payload["meta"].get("source_aggregate") or payload["meta"].get("turnover_params"):
             ctx = _build_sims_analysis_context_from_df(source_frame, result={}, action_name=action_name,
                         params=detail_source["params"], meta=source_meta)
             if ctx:
@@ -11053,7 +11082,8 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
                     styled_view = _build_io_display_styler(
                         view_df, add_row_no=False, band_size=5,
                         prepared_exact_columns=set(meta.get("exact_columns", ()))
-                        | set(meta.get("integer_columns", ())),
+                        | set(meta.get("integer_columns", ()))
+                        | {c for c in view_df if resolve_sims_numeric_display_kind(c) == "fixed2"},
                     )
                     log_sims_table_render(
                         view_df, action=action_name, render_path="chat", mode="small",

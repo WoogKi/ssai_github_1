@@ -165,9 +165,16 @@ def coverage(legacy, additions, *, ledger_registered=False, balance_registered=F
                   alias.get(r["actual_action"], r["actual_action"]) for r in legacy)
     new = Counter("Current Table" if r["질문"].startswith("현재표") else r["기준 기능 (action)"] for r in additions)
     required = {s.canonical_action for s in implemented_actions()}
+    # A frozen historical workbook cannot contain a later feature. New L5
+    # actions are covered by real main-submit/current-table contracts, not by
+    # counting their registration or changing the original 410 expectations.
+    supplementary = set()
+    if {"매출처 회전일보고서", "매입처 회전일보고서"} & required:
+        from tools.check_vendor_turnover_l5_def import verify_registered_turnover_runtime
+        supplementary = verify_registered_turnover_runtime()
     # R030's dedicated detail card is panel-only in practice; record rather
     # than count a list delivery as a successful independent detail action.
-    missing = required - (old.keys() | new.keys())
+    missing = required - (old.keys() | new.keys() | supplementary)
     expected_missing = {"거래처 상세"} if ledger_registered else {"거래처 상세", "매출원장", "매입원장"}
     # Frozen historical workbooks predate L4. The current official book must cover it.
     if not balance_registered:
