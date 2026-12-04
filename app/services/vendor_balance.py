@@ -991,7 +991,7 @@ def load(side, raw=None, *, expected_scope=None, today=None,
     def read(name, sql, binds, *, allow_page_overflow=False):
         common.query_scope("IO_READ", expected=scope)
         started = perf_counter()
-        with common.ascii_text_bindings():
+        with common.ascii_text_bindings(), common.query_source("balance."+name):
             frame = common.execute_bound_select(sql, binds, company_id=scope["company_id"])
         timings.append((name, round((perf_counter() - started) * 1000)))
         common.query_scope("IO_READ", expected=scope, fresh=False)

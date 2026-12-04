@@ -1498,13 +1498,20 @@ def _make_nlq_trace(logger, txt, trace_request_id, *, private=False):
         source_call_count: int | None = None,
         source_connection_attempts: int | None = None,
     ) -> None:
+        level = logging.DEBUG if stage == "query" else logging.INFO
+        if result_status == "permission_denied":
+            level = logging.WARNING
+        elif result_status not in {"input_required", "candidate_required"} and (error is not None or stage == "error"):
+            level = logging.ERROR
+        if not logger.isEnabledFor(level):
+            return
         current_params = trace_params if isinstance(trace_params, dict) else {}
         extracted_name = str(current_params.get("nlq_unlabeled_name") or "").strip()
         search_fields = sorted(current_params.get("filters", {})) if private else _io_nlq_log_search_fields(trace_action, current_params)
         error_text = "" if private else str(error or "")
         error_number_match = re.search(r"\b(1205|[A-Z]{2,5}\d{3,5})\b", error_text)
         safe_error_number = getattr(error, "sql_error_number", "") or (error_number_match.group(1) if error_number_match else "")
-        logger.info(
+        logger.log(level,
             "[nlq.trace.%s] request_id=%s question=%r action=%r extracted_name=%r "
             "search_mode=%s search_fields=%s date_from=%s date_to=%s safe_params=%s "
             "stage=%s rows=%s result_status=%s error_class=%s sql_error_number=%s "

@@ -51,7 +51,7 @@ def normalize(side, raw=None, *, today=None):
 def _read(inputs, sql, args, audit, purpose, *, prepare=None):
     inputs._authorize()
     started = perf_counter()
-    with common.ascii_text_bindings():
+    with common.ascii_text_bindings(), common.query_source(purpose):
         frame = common.execute_bound_select(sql, args, company_id=inputs._scope["company_id"],
                                             **({"prepare": prepare} if prepare else {}))
     inputs._authorize()
@@ -133,17 +133,21 @@ def load_notes(inputs, vendors, params, audit):
           N.Rd32_PartitionENDS_Maturit_Flag partition_matured
           FROM dbo.Rddbc320 N WHERE {note_scope}"""
         notes = _read(inputs, sql, (*group, day), audit, "turnover_notes")
-        payments = _read(inputs, f"""SELECT R.Rd31_Ven_Cd vendor,R.Rd31_Note_No note_no,
+        movement_columns = """R.Rd31_Ven_Cd vendor,R.Rd31_Note_No note_no,
           R.Rd31_Note_No_Seq note_seq,R.Rd31_Receive_YyMmDd registration_day,
-          R.Rd31_Receive_Di code,R.Rd31_Receive_Amt amount
-          FROM dbo.Rddbc310 R WHERE
-          ((R.Rd31_Receive_YyMmDd<=? AND R.Rd31_Ven_Cd IN ({marks}) AND R.Rd31_Receive_Di IN ({','.join('?' for _ in side_codes)})
+          R.Rd31_Receive_Di code,R.Rd31_Receive_Amt amount"""
+        note_link = f"""SELECT 1 FROM dbo.Rddbc320 N WHERE N.Rd32_Note_No=R.Rd31_Note_No
+              AND N.Rd32_Note_No_Seq=R.Rd31_Note_No_Seq AND {note_scope}"""
+        # Disjoint branches preserve physical duplicate movements and foreign-owner links.
+        payments = _read(inputs, f"""SELECT {movement_columns} FROM dbo.Rddbc310 R WHERE
+          R.Rd31_Receive_YyMmDd<=? AND R.Rd31_Ven_Cd IN ({marks}) AND R.Rd31_Receive_Di IN ({','.join('?' for _ in side_codes)})
             AND NOT EXISTS (SELECT 1 FROM dbo.Rddbc320 M WHERE M.Rd32_Note_No=R.Rd31_Note_No
               AND M.Rd32_Note_No_Seq=R.Rd31_Note_No_Seq AND M.Rd32_Maturit_YyMmDd<=?
-              AND TRY_CONVERT(date,NULLIF(M.Rd32_Maturit_YyMmDd,''),112) IS NOT NULL))
-           OR EXISTS (SELECT 1 FROM dbo.Rddbc320 N WHERE N.Rd32_Note_No=R.Rd31_Note_No
-              AND N.Rd32_Note_No_Seq=R.Rd31_Note_No_Seq AND {note_scope}))""",
-          (day, *group, *side_codes, day, *group, day), audit, "turnover_note_movements")
+              AND TRY_CONVERT(date,NULLIF(M.Rd32_Maturit_YyMmDd,''),112) IS NOT NULL)
+            AND NOT EXISTS ({note_link})
+          UNION ALL
+          SELECT {movement_columns} FROM dbo.Rddbc310 R WHERE EXISTS ({note_link})""",
+          (day, *group, *side_codes, day, *group, day, *group, day), audit, "turnover_note_movements")
         collateral = _read(inputs, f"""SELECT C.Rd33_Note_No note_no,C.Rd33_Note_Seq note_seq
           FROM dbo.Rddbc330 C WHERE EXISTS (SELECT 1 FROM dbo.Rddbc320 N
           WHERE N.Rd32_Note_No=C.Rd33_Note_No AND N.Rd32_Note_No_Seq=C.Rd33_Note_Seq AND {note_scope})""",

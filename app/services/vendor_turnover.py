@@ -359,7 +359,7 @@ def load_monthly_history(inputs, *, history_from):
                 inputs.side, group, history_from, inputs.date_to).items():
             inputs._authorize()
             started = perf_counter()
-            with balance.common.ascii_text_bindings():
+            with balance.common.ascii_text_bindings(), balance.common.query_source("turnover_history."+purpose):
                 frame = balance.common.execute_bound_select(sql, args, company_id=inputs._scope["company_id"])
             sql_ms = (perf_counter() - started) * 1000
             inputs._authorize()

@@ -111,7 +111,7 @@ def log_sims_table_mode(
     meta: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     info = resolve_sims_table_mode(df, action=action, render_path=render_path, meta=meta)
-    log.info(
+    log.debug(
         "[sims.table_mode] action=%s render_path=%s rows=%s cols=%s cells=%s env_key=%s env_value=%s resolved_threshold=%s mode=%s reason=%s",
         info["action"],
         info["render_path"],
@@ -175,6 +175,8 @@ def log_sims_table_render(
     render_truncated: Any = "",
     display_limit: Any = "",
 ) -> None:
+    if not log.isEnabledFor(logging.DEBUG):
+        return
     rows = int(len(df)) if isinstance(df, pd.DataFrame) else 0
     cols = int(len(df.columns)) if isinstance(df, pd.DataFrame) else 0
     if full_rows == "":
@@ -188,7 +190,7 @@ def log_sims_table_render(
             visible_rows = min(rows, max(int((int(height) - 48) / 32), 0)) if height not in ("", None) else ""
         except Exception:
             visible_rows = ""
-    log.info(
+    log.debug(
         "[sims.table_render] action=%s render_path=%s mode=%s renderer=%s height=%s visible_rows=%s width_mode=%s column_config_count=%s rows=%s cols=%s full_rows=%s display_rows=%s render_truncated=%s display_limit=%s",
         str(action or ""),
         str(render_path or "chat"),

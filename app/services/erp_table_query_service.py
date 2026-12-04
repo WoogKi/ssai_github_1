@@ -10,9 +10,11 @@ from decimal import Decimal, InvalidOperation
 import re
 import os
 import logging
+import hashlib
 from time import perf_counter
 from dataclasses import dataclass
 from typing import Any, Iterable
+from uuid import uuid4
 
 import pandas as pd
 
@@ -22,6 +24,20 @@ from app.services.rddbc_io_common import build_result_payload, like_value, norma
 _detail_stage = ContextVar("detail_query_stage", default=None)
 _ascii_text_binding = ContextVar("ascii_text_binding", default=False)
 _query_request_id = ContextVar("erp_query_request_id", default="")
+_query_source = ContextVar("erp_query_source", default="bound_select")
+SLOW_OPERATION_SECONDS = 1.0
+
+
+@contextmanager
+def query_source(name):
+    """Attach a static source role, never a search value, to SQL diagnostics."""
+    if not re.fullmatch(r"[a-z_]+(?:\.[a-z_]+)*", name):
+        raise ValueError("SQL 원천 진단 이름을 확인해 주세요.")
+    token = _query_source.set(name)
+    try:
+        yield
+    finally:
+        _query_source.reset(token)
 
 
 @contextmanager
@@ -70,6 +86,37 @@ def execute_bound_select(sql: str, params: Iterable[Any], *, company_id=None, pr
     """
     if company_id is not None:
         from app.services.ssai_auth_service import connect_company_db
+        started = checkpoint = perf_counter()
+        phase, phases, rows = "source_connect", {}, None
+        query_id = fingerprint = None
+        template_sql = sql
+        logger = logging.getLogger("ssai")
+
+        def diagnostic(event, error=None):
+            nonlocal query_id, fingerprint
+            elapsed = perf_counter()-started
+            level = (logging.ERROR if error is not None else logging.WARNING
+                     if event == "finish" and elapsed >= SLOW_OPERATION_SECONDS else logging.DEBUG)
+            if not logger.isEnabledFor(level):
+                return
+            if fingerprint is None:
+                query_id = uuid4().hex
+                fingerprint = hashlib.sha256(re.sub(r"\s+", " ", str(template_sql)).strip().encode()).hexdigest()
+            logger.log(level, "[erp.sql] request_id=%s query_id=%s company_id=%s source=%s "
+                        "fingerprint=%s event=%s stage=%s elapsed_ms=%.3f stages_ms=%s "
+                        "rows=%s sql_timeout_s=10 error_class=%s sqlstate=%s",
+                        _query_request_id.get(), query_id, company_id, _query_source.get(), fingerprint,
+                        "slow" if level == logging.WARNING else event, phase, elapsed*1000, phases, rows,
+                        getattr(error, "error_class", ""), getattr(error, "sqlstate", ""))
+
+        def stage(name):
+            nonlocal phase, checkpoint
+            now = perf_counter()
+            phases[phase] = round((now-checkpoint)*1000, 3)
+            phase, checkpoint = name, now
+            _stage(name)
+
+        diagnostic("start")
         try:
             _stage("source_connect")
             with closing(connect_company_db(company_id)) as db:
@@ -77,7 +124,7 @@ def execute_bound_select(sql: str, params: Iterable[Any], *, company_id=None, pr
                 with closing(db.cursor()) as cursor:
                     missing = ()
                     if prepare is not None:
-                        _stage("source_schema")
+                        stage("source_schema")
                         sql, missing = prepare(cursor)
                     params = tuple(params)
                     if _ascii_text_binding.get():
@@ -87,16 +134,23 @@ def execute_bound_select(sql: str, params: Iterable[Any], *, company_id=None, pr
                             if isinstance(value, str) and value.isascii() else None
                             for value in params
                         ])
-                    _stage("execute")
+                    stage("execute")
+                    diagnostic("execute")
                     cursor.execute(sql, *params)
-                    _stage("fetch")
+                    stage("fetch")
                     frame = pd.DataFrame([tuple(row) for row in cursor.fetchall()],
                                          columns=[c[0] for c in cursor.description], dtype=object)
                     if missing:
                         frame.attrs["unavailable_columns"] = missing
+                    rows = len(frame)
+                    phases[phase] = round((perf_counter()-checkpoint)*1000, 3)
+                    diagnostic("finish")
                     return frame
         except Exception as exc:
-            raise BoundSelectError(exc) from None
+            error = BoundSelectError(exc)
+            phases[phase] = round((perf_counter()-checkpoint)*1000, 3)
+            diagnostic("error", error)
+            raise error from None
     from app.db.mssql_client import query_to_df
 
     return query_to_df(str(sql), tuple(params))
@@ -279,11 +333,16 @@ def query_scope(permission, *, expected=None, export=False, fresh=True):
         outcome = "denied"
         raise
     finally:
-        logging.getLogger("ssai").info(
-            "[erp.authorization] request_id=%s stage=%s reason=%s outcome=%s fresh=%s export=%s "
-            "elapsed_ms=%.1f central_stage=%s central_stages_ms=%s",
-            _query_request_id.get(), stage, reason or details.get("reason") or "verification_error", outcome, fresh, export,
-            (perf_counter() - started) * 1000, details.get("stage", ""), details.get("stages_ms", {}))
+        logger = logging.getLogger("ssai")
+        elapsed = perf_counter() - started
+        level = (logging.ERROR if outcome == "error" else logging.WARNING
+                 if outcome == "denied" or elapsed >= SLOW_OPERATION_SECONDS else logging.DEBUG)
+        if logger.isEnabledFor(level):
+            logger.log(level,
+                "[erp.authorization] request_id=%s stage=%s reason=%s outcome=%s fresh=%s export=%s "
+                "elapsed_ms=%.1f central_stage=%s central_stages_ms=%s",
+                _query_request_id.get(), stage, reason or details.get("reason") or "verification_error", outcome, fresh, export,
+                elapsed * 1000, details.get("stage", ""), details.get("stages_ms", {}))
 
 
 def scoped_vendor_options(text, scope, *, code="", vendor_scope="", staff_cd="", staff_name="", unassigned=False,

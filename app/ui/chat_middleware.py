@@ -4605,7 +4605,7 @@ def _build_sims_context_from_result(
         
     # (옵션) 디버그용 로그: meta 에 뭐가 들어갔는지 확인
     try:
-        log.info(
+        log.debug(
             "[SIMS_CTX_DEBUG] meta.row_count=%r, row_count_total=%r, sample_rows=%r",
             meta.get("row_count"),
             meta.get("row_count_total"),
@@ -4706,7 +4706,7 @@ def _build_sims_context_from_result(
             data_container = analysis_ctx
             ctx_text = str(analysis_ctx.get("analysis_text") or ctx_text)
             _cache_sims_analysis_ctx_by_table_key(analysis_ctx)
-            log.info(
+            log.debug(
                 "[SIMS_ANALYSIS_CTX_UPDATED] action=%s rows=%s cols=%s risk_top=%s current_followup=%s source_key=%s",
                 action_name,
                 analysis_ctx.get("row_count"),
@@ -4748,13 +4748,14 @@ def _build_sims_context_from_result(
 
     # 5) 로그
     try:
-        preview = ctx_text.replace("\n", " ⏎ ")
-        if len(preview) > 220:
-            preview = preview[:220] + "…"
-        log.info(
-            "[SIMS_CTX_UPDATED] action=%s rows=%s cols=%s preview=%s",
-            action_name, total_rows, len(cols), preview,
-        )
+        if log.isEnabledFor(logging.DEBUG):
+            preview = ctx_text.replace("\n", " ⏎ ")
+            if len(preview) > 220:
+                preview = preview[:220] + "…"
+            log.debug(
+                "[SIMS_CTX_UPDATED] action=%s rows=%s cols=%s preview=%s",
+                action_name, total_rows, len(cols), preview,
+            )
     except Exception:
         pass
 
@@ -8523,15 +8524,16 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
             True,
             False,
         )
-    log.info(
-        "[SIMS_PUSH] %s action=%s rows=%s cols=%s sig=%s count=%d",
-        _chat_runtime_log_kv(),
-        action_name,
-        rows,
-        cols,
-        sig[:8],
-        ss["__sims_push_count"],
-    )
+    if log.isEnabledFor(logging.DEBUG):
+        log.debug(
+            "[SIMS_PUSH] %s action=%s rows=%s cols=%s sig=%s count=%d",
+            _chat_runtime_log_kv(),
+            action_name,
+            rows,
+            cols,
+            sig[:8],
+            ss["__sims_push_count"],
+        )
     return dict(payload.get("meta") or {})
 
 # 조회조건 텍스트 빌더: meta.query_summary > params 기반 텍스트 
