@@ -239,12 +239,40 @@ def _scope_authority_sql(
     vendor_start = (cutoff - timedelta(days=max(1, int(vendor_lookback_days)) - 1)).strftime("%Y%m%d")
     vendor_count_start = (cutoff - timedelta(days=89)).strftime("%Y%m%d")
     aggregate_start = min(vendor_start, vendor_count_start)
+    order_selection = bool(params.get('_order_selection_contract'))
+    purchase_expression = '0'
+    if order_selection and (params.get('purchase_vendor_cd') or params.get('purchase_vendor_nm')):
+        purchase_from = str(params.get('purchase_date_from') or vendor_start)
+        purchase_to = str(params.get('purchase_date_to') or cutoff.strftime('%Y%m%d'))
+        if _parse_cutoff(purchase_from) > _parse_cutoff(purchase_to) or _parse_cutoff(purchase_to) > cutoff:
+            raise ValueError('매입 이력 기간은 계산 기준일 이내의 유효한 범위여야 합니다.')
+        aggregate_start = min(aggregate_start, purchase_from)
     binds: dict[str, Any] = {
         "vendor_start": vendor_start,
         "vendor_count_start": vendor_count_start,
         "aggregate_start": aggregate_start,
         "inbound_cutoff": cutoff.strftime("%Y%m%d"),
     }
+    if order_selection and (params.get('purchase_vendor_cd') or params.get('purchase_vendor_nm')):
+        binds.update(purchase_from=purchase_from, purchase_to=purchase_to)
+        predicates = ['I.Rd11_In_YyMmDd >= %(purchase_from)s', 'I.Rd11_In_YyMmDd <= %(purchase_to)s']
+        for key, expression in (('purchase_vendor_cd', 'I.Rd11_Ven_Cd'),
+                                ('purchase_vendor_nm', 'PurchaseVendor.Rd03_Ven_Nm')):
+            if params.get(key):
+                binds[key] = params[key] if key.endswith('_cd') else '%' + params[key] + '%'
+                predicates.append(expression + (' = ' if key.endswith('_cd') else ' LIKE ') + '%(' + key + ')s')
+        purchase_expression = 'CASE WHEN ' + ' AND '.join(predicates) + ' THEN 1 ELSE 0 END'
+    has_purchase = 'purchase_from' in binds
+    purchase_value = 'COALESCE(M.purchase_vendor_match, 0)' if has_purchase else '0'
+    order_columns = (', U.master_order_vendor_code, U.master_order_vendor_name, '
+                     'U.master_order_staff_code, U.master_order_staff_name, '
+                     + purchase_value + ' AS purchase_vendor_match') if order_selection else ''
+    purchase_aggregate = ', MAX(' + purchase_expression + ') AS purchase_vendor_match' if has_purchase else ''
+    purchase_cte = (', PurchaseMatch AS (SELECT product_code, MAX(purchase_vendor_match) AS purchase_vendor_match '
+                    'FROM VendorAggregate GROUP BY product_code)') if has_purchase else ''
+    purchase_match_join = 'LEFT JOIN PurchaseMatch AS M ON M.product_code = U.product_code' if has_purchase else ''
+    purchase_join = ('LEFT JOIN dbo.Rddbc030 AS PurchaseVendor WITH (NOLOCK) '
+                     'ON PurchaseVendor.Rd03_Ven_Cd = I.Rd11_Ven_Cd') if 'purchase_vendor_nm' in binds else ''
     product_filters: list[str] = []
     supplier_scope_sql = build_product_supplier_scope_sql(
         params, binds, product_code_sql="P.Rd04_Physic_Cd", bind_prefix="inbound_scope_supplier"
@@ -317,10 +345,12 @@ WITH ProductUniverse AS (
                  THEN LTRIM(RTRIM(I.Rd11_In_YyMmDd)) END) AS vendor_last_date,
         SUM(CASE WHEN I.Rd11_In_YyMmDd >= %(vendor_start)s THEN 1 ELSE 0 END) AS vendor_event_count,
         SUM(CASE WHEN I.Rd11_In_YyMmDd >= %(vendor_count_start)s THEN 1 ELSE 0 END) AS vendor_count_90_event_count
+        {purchase_aggregate}
     FROM ProductUniverse AS U
     INNER JOIN dbo.Rddbc110 AS I WITH (NOLOCK)
         ON I.Rd11_Physic_Cd = U.product_code
        AND {on_sql}
+    {purchase_join}
     GROUP BY U.product_code, LTRIM(RTRIM(I.Rd11_Ven_Cd))
 ), RankedVendor AS (
     SELECT
@@ -338,7 +368,7 @@ WITH ProductUniverse AS (
         SUM(CASE WHEN vendor_count_90_event_count > 0 THEN 1 ELSE 0 END) AS recent_inbound_vendor_count_90
     FROM VendorAggregate
     GROUP BY product_code
-)
+){purchase_cte}
 SELECT
     U.product_code,
     CASE WHEN R.vendor_code IS NOT NULL THEN R.vendor_code
@@ -357,11 +387,13 @@ SELECT
     CASE WHEN R.vendor_code IS NOT NULL THEN 'actual_inbound'
          WHEN NULLIF(U.master_order_vendor_code, '') IS NOT NULL THEN 'master_order_vendor'
          ELSE 'none' END AS recent_inbound_vendor_source
+    {order_columns}
 FROM ProductUniverse AS U
 LEFT JOIN RankedVendor AS R
     ON R.product_code = U.product_code AND R.vendor_rank = 1
 LEFT JOIN VendorCount90 AS C
     ON C.product_code = U.product_code
+{purchase_match_join}
 LEFT JOIN dbo.Rddbc030 AS InboundVendor WITH (NOLOCK)
     ON InboundVendor.Rd03_Ven_Cd = R.vendor_code
 LEFT JOIN dbo.Rddbc060 AS InboundStaff WITH (NOLOCK)

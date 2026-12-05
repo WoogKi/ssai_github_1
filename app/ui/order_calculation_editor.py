@@ -56,6 +56,7 @@ def _select_order_page(row_count: int, page_key: str) -> tuple[int, int]:
 
 
 def _order_table_display_config(source: pd.DataFrame, *, editing: bool) -> tuple[pd.DataFrame, dict, int]:
+    from app.ui.order_calculation_presentation import LABELS, HELP, quantity_text, explanation
     view = prepare_sims_table_display_df(source, action_name="발주 계산")
     if "발주단위" in view:
         units = view["발주단위"].replace("", pd.NA)
@@ -79,12 +80,28 @@ def _order_table_display_config(source: pd.DataFrame, *, editing: bool) -> tuple
         formatted.add(forecast_column)
     config = {}
     for column in view.columns:
+        numeric = is_sims_numeric_display_col(source, column) or column in ('월 기준 예상수량', '안전재고 기준수량', '발주단위')
+        if pd.api.types.is_bool_dtype(source[column]):
+            numeric = False
+            view[column] = source[column].map({True:'예', False:'아니오'}).astype('string')
+            formatted.add(column)
+        if numeric and column != '실제 발주수량':
+            values = source[column].map(lambda v: decimal_or_none(v) * 100 if decimal_or_none(v) is not None else None) if column == '추정손익률' else source[column]
+            view[column] = values.map(quantity_text).astype('string')
+            if column in ('추세증감률', '수요조정률', '추정손익률'):
+                view[column] = view[column].map(lambda s: s + '%' if s else '')
+            formatted.add(column)
+        if column in ('발주사유/계산근거', '조달주의', '발주단위 근거'):
+            view[column] = view[column].map(explanation)
         width = _ORDER_VIEW_WIDTHS.get(column, _infer_width_px(view, column))
         cell = _make_column_config(
             view, column, width=width, pinned=column in {"제품코드", "제품명", "규격"},
             force_text=column in formatted, align_numbers=True,
         )
-        cell["label"] = _ORDER_VIEW_LABELS.get(column, column)
+        cell["label"] = LABELS.get(column, _ORDER_VIEW_LABELS.get(column, column))
+        cell['help'] = HELP.get(column)
+        if numeric:
+            cell['alignment'] = 'right'
         if editing and column == "계산 발주수량" and cell.get("type_config", {}).get("type") == "number":
             cell["type_config"]["format"] = "%,.2f"
         if column == "월 기준 예상수량":
@@ -124,7 +141,7 @@ def _order_readonly_styles(view: pd.DataFrame, *, editing: bool) -> pd.DataFrame
             styles[column] += f"background-color:{_ORDER_STOCK_COLOR};"
     for column in readonly:
         if is_sims_numeric_display_col(view, column):
-            negative = pd.to_numeric(view[column], errors="coerce").lt(0).fillna(False)
+            negative = pd.to_numeric(view[column].astype('string').str.replace(',', '').str.rstrip('%'), errors="coerce").lt(0).fillna(False)
             styles.loc[negative, column] += "color:#dc2626;"
     if "추세판정" in view:
         trend = view["추세판정"].astype("string").str.strip()
@@ -197,6 +214,8 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
         return
     if not full["회사"].eq(get_current_company_id()).all():
         return
+    from app.ui.order_calculation_presentation import render_vendor_controls
+    render_vendor_controls(item, meta, full)
     page_key = f"order_page::{key}"
     page, page_count = _select_order_page(len(full), page_key)
     visible = full.iloc[(page - 1) * _PAGE_SIZE:page * _PAGE_SIZE].copy()

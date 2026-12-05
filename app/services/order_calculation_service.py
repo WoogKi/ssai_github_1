@@ -400,9 +400,7 @@ def _trend_display_label(adjustment: Decimal, reason: str) -> str:
 
 def _display_quantity(value: Any) -> str:
     number = decimal_or_none(value)
-    return format(number, ",f").rstrip("0").rstrip(".") if number is not None and number % 1 else (
-        format(number, ",.0f") if number is not None else "자료 없음"
-    )
+    return f'{number:,.2f}'.rstrip('0').rstrip('.') if number is not None else '자료 없음'
 
 
 def _order_reason(row: Mapping[str, Any], horizon_days: int) -> str:
@@ -433,7 +431,7 @@ def _order_reason(row: Mapping[str, Any], horizon_days: int) -> str:
     if row["안전재고 기준수량"] is not None:
         parts.append(f"안전기준 {_display_quantity(row['안전재고 기준수량'])}")
     if row["적용 필요예정수량"] is not None:
-        parts.append(f"적용 필요 {horizon_days}영업일 {_display_quantity(row['적용 필요예정수량'])}")
+        parts.append(f"적정재고 {horizon_days}영업일 {_display_quantity(row['적용 필요예정수량'])}")
     parts.extend((f"현재고 {_display_quantity(row['재고수량'])}",
                   f"입고예정 {_display_quantity(row['입고예정수량'])}"))
     if raw is not None:
@@ -470,9 +468,11 @@ def _master(params):
         append_product_master_filter_clauses,
         build_product_master_enrichment_sql,
     )
-    joins, expressions = build_product_master_enrichment_sql(product_alias="P", include_audit_price=False)
+    joins, expressions = build_product_master_enrichment_sql(product_alias="P", include_audit_price=False,
+                                                            include_vendor_managers=True)
     clauses, binds = [], []
-    append_product_master_filter_clauses(clauses, binds, params, expressions=expressions)
+    master_params = {k: v for k, v in params.items() if k not in ('order_vendor_cd', 'order_vendor_nm')}
+    append_product_master_filter_clauses(clauses, binds, master_params, expressions=expressions)
     add_named_management_only_exclusion(
         clauses,
         product_code_expression="P.Rd04_Physic_Cd",
@@ -487,7 +487,9 @@ def _master(params):
     return query_to_df(f"""SELECT RTRIM(P.Rd04_Physic_Cd) AS [제품코드],
         P.Rd04_Physic_Nm AS [제품명], PV.Rd03_Ven_Nm AS [제약사],
         P.Rd04_Standard AS [규격], P.Rd04_In_Real_Unit_Cost AS [제품등록실단가],
-        P.Rd04_In_Acc_Unit_Cost AS [제품등록장부단가]
+        P.Rd04_In_Acc_Unit_Cost AS [제품등록장부단가],
+        RTRIM(P.Rd04_Orven_Cd) AS [제품등록 발주처코드], POV.Rd03_Ven_Nm AS [제품등록 발주처],
+        RTRIM(POV.Rd03_Sales_Man) AS [제품등록 발주담당자코드], POS.Rd06_User_Nm AS [제품등록 발주담당자]
         FROM dbo.Rddbc040 P WITH (NOLOCK) {joins}
         WHERE {' AND '.join(clauses) if clauses else '1=1'}""", tuple(binds))
 
@@ -505,7 +507,7 @@ def build_demand_params(source_params: dict, scope) -> dict:
     return demand_params
 
 
-def build_pending_params(source_params: dict) -> dict:
+def build_pending_params(source_params: dict, *, all_applications: bool = False) -> dict:
     pending = {**source_params, "_today": source_params["policy_date"]}
     pending.pop("date_to", None)
     pending.pop("date_from", None)
@@ -513,6 +515,11 @@ def build_pending_params(source_params: dict) -> dict:
     # to outstanding orders already placed with potentially different vendors.
     pending.pop("order_vendor_cd", None)
     pending.pop("order_vendor_nm", None)
+    # Staff already selects products; R170's staff is the document registrar.
+    pending.pop("order_staff_nm", None)
+    if all_applications:
+        for field in ("cost_apply_cd", "cost_apply_nm", "stock_apply_cd", "stock_apply_nm"):
+            pending.pop(field, None)
     return pending
 
 
@@ -694,7 +701,7 @@ def load_application_names(codes: list[str]) -> pd.DataFrame:
         + ','.join('?' for _ in codes) + ')', tuple(codes))
 
 
-def load_sources(params: dict) -> dict:
+def load_sources(params: dict, *, pending_all_applications: bool = False) -> dict:
     from app.services.snapshot_product_information_service import get_snapshot_product_information_result
     from app.services.dashboard_inventory_frequency_snapshot_service import resolve_dashboard_profile_stock_scope
     from app.services.analytics_sales_trend_service import get_stock_shortage_df
@@ -759,6 +766,7 @@ def load_sources(params: dict) -> dict:
             )
         return value
     codes = [params.get(field + "_cd") for field in ("cost_apply", "stock_apply") if params.get(field + "_cd")]
+    names = {}
     if codes:
         applications = call('application_codes', load_application_names, codes, input_rows=len(codes))
         names = dict(zip(applications['code'], applications['name']))
@@ -768,6 +776,8 @@ def load_sources(params: dict) -> dict:
                 raise ValueError(f"회사 {params['company_id']}에 적용처 코드 {code}가 없습니다. 대체하지 않았습니다.")
             if code:
                 params[field + "_nm"] = names[code]
+    from app.services.order_excel_export import general_target
+    erp_target = general_target(names, params['company_id'])
     scope = resolve_dashboard_profile_stock_scope(company_id=params["company_id"])
     from app.services.order_stock_location_scope import prepare_order_stock_scope
 
@@ -816,9 +826,10 @@ def load_sources(params: dict) -> dict:
     defaults = normalize_company_default_conditions(profile.profile)
     vendor_lookback_days = int(defaults.get("major_purchase_vendor_days", 90))
     vendor_period = [
-        (reference - timedelta(days=max(1, vendor_lookback_days) + 1)).strftime('%Y%m%d'),
+        (reference - timedelta(days=max(1, vendor_lookback_days) - 1)).strftime('%Y%m%d'),
         reference.strftime('%Y%m%d'),
     ]
+    source_params['_order_selection_contract'] = True
     scope_started = time.perf_counter()
     scope_authority = None
     if order_scope_active(params):
@@ -1098,7 +1109,8 @@ def load_sources(params: dict) -> dict:
     if any(not frame.empty and frame.duplicated(['발주일자', '발주거래처코드', '발주순번', '상세순번']).any() for frame in history_source_frames):
         order_price_history_complete = False
     pending_params = _without_master_resolved_semantics(
-        build_pending_params(source_params), enabled=master_semantics_resolved,
+        build_pending_params(source_params, all_applications=pending_all_applications),
+        enabled=master_semantics_resolved,
     )
     pending_params['pending_product_code_list'] = selected_codes
     pending_source = call('pending_four_business_days', get_expected_inbound_product_totals,
@@ -1136,7 +1148,7 @@ def load_sources(params: dict) -> dict:
             cursor += timedelta(days=1)
     context = business_day_month_context(evaluation_date=reference)
     calendar_status = authority.status if effective_business_day.status == "ready" else "unavailable"
-    return {"snapshot": snapshot, "base": frame, "demand": demand,
+    return {"snapshot": snapshot, "base": frame, "demand": demand, "erp_order_export_target": erp_target,
             "suppliers": suppliers, "pending": pending, "contracts": contracts,
             "business_dates": business_dates, "calendar_status": calendar_status,
             "elapsed_days": context.elapsed_business_days,
@@ -1179,6 +1191,16 @@ def _index(frame: pd.DataFrame, column="제품코드") -> dict:
     return {str(row[column]).strip(): row for row in frame.to_dict("records")}
 
 
+def vendor_identity(basic, supplier, *, registered=False):
+    prefix = 'master_order_vendor_' if registered else 'recent_inbound_vendor_'
+    result = []
+    for suffix, column in (('code', '제품등록 발주처코드'), ('name', '제품등록 발주처')):
+        key = prefix + suffix
+        value = supplier[key] if key in supplier else basic.get(column) if registered else None
+        result.append('' if value is None or pd.isna(value) else str(value).strip())
+    return tuple(result)
+
+
 def filter_base_by_order_scope(
     base: pd.DataFrame,
     suppliers: pd.DataFrame,
@@ -1210,12 +1232,15 @@ def filter_base_by_order_scope(
         return str(value or "").strip()
 
     authority_columns = {
-        "recent_inbound_vendor_staff_code": "_order_staff_code",
-        "recent_inbound_vendor_staff_name": "_order_staff_name",
+        "master_order_staff_code": "_order_staff_code",
+        "master_order_staff_name": "_order_staff_name",
         "manufacturer_staff_code": "_pharma_staff_code",
         "manufacturer_staff_name": "_pharma_staff_name",
-        "recent_inbound_vendor_code": "_vendor_code",
-        "recent_inbound_vendor_name": "_vendor_name",
+        "master_order_vendor_code": "_vendor_code",
+        "master_order_vendor_name": "_vendor_name",
+        "recent_inbound_vendor_code": "_major_code",
+        "recent_inbound_vendor_name": "_major_name",
+        "purchase_vendor_match": "_purchase_match",
     }
     supplier_columns = set(suppliers.columns)
     supplier_view = suppliers.reindex(columns=["product_code", *authority_columns]).copy()
@@ -1245,6 +1270,12 @@ def filter_base_by_order_scope(
         mask &= aligned["_vendor_code"].eq(order_vendor_code)
     if order_vendor_name:
         mask &= aligned["_vendor_name"].str.contains(order_vendor_name, regex=False, na=False)
+    if params.get('major_vendor_cd'):
+        mask &= aligned['_major_code'].eq(params['major_vendor_cd'])
+    if params.get('major_vendor_nm'):
+        mask &= aligned['_major_name'].str.contains(params['major_vendor_nm'], regex=False, na=False)
+    if params.get('purchase_vendor_cd') or params.get('purchase_vendor_nm'):
+        mask &= aligned['_purchase_match'].isin(('1', '1.0', 'True'))
     # The former ``DataFrame(rows, ...)`` construction also reset the index.
     # Preserve that caller-visible frame contract while avoiding record copies.
     return base.loc[mask].reset_index(drop=True).copy()
@@ -1253,17 +1284,18 @@ def filter_base_by_order_scope(
 def order_scope_active(params: Mapping[str, Any]) -> bool:
     return any(str(params.get(key) or "").strip() for key in (
         "order_staff_nm", "pharma_staff_nm", "order_vendor_cd", "order_vendor_nm",
+        "purchase_vendor_cd", "purchase_vendor_nm", "major_vendor_cd", "major_vendor_nm",
     ))
 
 
 def order_scope_row_matches(params: Mapping[str, Any], supplier: Mapping[str, Any]) -> bool:
     """Return the authoritative post-representative-vendor scope decision."""
-    order_code = str(supplier.get("recent_inbound_vendor_staff_code") or "").strip()
-    order_name = str(supplier.get("recent_inbound_vendor_staff_name") or "").strip()
+    order_code = str(supplier.get("master_order_staff_code") or "").strip()
+    order_name = str(supplier.get("master_order_staff_name") or "").strip()
     pharma_code = str(supplier.get("manufacturer_staff_code") or "").strip()
     pharma_name = str(supplier.get("manufacturer_staff_name") or "").strip()
-    vendor_code = str(supplier.get("recent_inbound_vendor_code") or "").strip()
-    vendor_name = str(supplier.get("recent_inbound_vendor_name") or "").strip()
+    vendor_code = str(supplier.get("master_order_vendor_code") or "").strip()
+    vendor_name = str(supplier.get("master_order_vendor_name") or "").strip()
     order_filter = str(params.get("order_staff_nm") or "").strip()
     pharma_filter = str(params.get("pharma_staff_nm") or "").strip()
     if order_filter and order_filter != order_code and order_filter not in order_name:
@@ -1273,6 +1305,12 @@ def order_scope_row_matches(params: Mapping[str, Any], supplier: Mapping[str, An
     if params.get("order_vendor_cd") and params["order_vendor_cd"] != vendor_code:
         return False
     if params.get("order_vendor_nm") and params["order_vendor_nm"] not in vendor_name:
+        return False
+    if params.get('major_vendor_cd') and params['major_vendor_cd'] != str(supplier.get('recent_inbound_vendor_code') or '').strip():
+        return False
+    if params.get('major_vendor_nm') and params['major_vendor_nm'] not in str(supplier.get('recent_inbound_vendor_name') or ''):
+        return False
+    if (params.get('purchase_vendor_cd') or params.get('purchase_vendor_nm')) and str(supplier.get('purchase_vendor_match')) not in ('1', '1.0', 'True'):
         return False
     return True
 
@@ -1323,10 +1361,14 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
         code = str(basic["제품코드"]).strip()
         demand = demand_rows.get(code, {})
         supplier = vendors.get(code, {})
-        vendor_code = str(supplier.get("recent_inbound_vendor_code") or "").strip()
-        vendor_name = str(supplier.get("recent_inbound_vendor_name") or "").strip()
-        order_staff_code = str(supplier.get("recent_inbound_vendor_staff_code") or "").strip()
-        order_staff_name = str(supplier.get("recent_inbound_vendor_staff_name") or "").strip()
+        major_code, major_name = vendor_identity(basic, supplier)
+        master_code, master_name = vendor_identity(basic, supplier, registered=True)
+        use_master = params.get('actual_vendor_basis', '대표매입처') == '제품등록 발주처'
+        vendor_code, vendor_name = (master_code, master_name) if use_master else (major_code, major_name)
+        order_staff_code = supplier.get('master_order_staff_code', basic.get('제품등록 발주담당자코드'))
+        order_staff_name = supplier.get('master_order_staff_name', basic.get('제품등록 발주담당자'))
+        order_staff_code = '' if order_staff_code is None or pd.isna(order_staff_code) else str(order_staff_code).strip()
+        order_staff_name = '' if order_staff_name is None or pd.isna(order_staff_name) else str(order_staff_name).strip()
         pharma_staff_code = str(supplier.get("manufacturer_staff_code") or "").strip()
         pharma_staff_name = str(supplier.get("manufacturer_staff_name") or "").strip()
         if not order_scope_row_matches(params, supplier):
@@ -1484,6 +1526,10 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
                "영업일 보정 여부": bool(sources.get("business_date_shifted", False)),
                "영업일 보정 일수": int(sources.get("business_date_shift_days") or 0),
                "발주처코드": vendor_code, "발주처": vendor_name, "대표매입처출처": supplier.get("recent_inbound_vendor_source"),
+               "제품등록 발주처코드": master_code, "제품등록 발주처": master_name,
+               "대표매입처코드": major_code, "대표매입처": major_name,
+               "발주처 적용기준": params.get('actual_vendor_basis', '대표매입처'),
+               "발주처 차이": bool(master_code and major_code and master_code != major_code),
                "재고수량": stock, "입고예정수량": pending_qty,
                "안전재고 기준수량": sd, "안전재고일수": conditions.safety_days,
                "적정재고일수": conditions.target_days, "결제일자": conditions.closing_day,
@@ -1542,7 +1588,7 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
             row["조달주의"] += " / 입고예정 잔량은 발주단위 근거 아님"
         if current_month_spike:
             warning = (
-                f"당월 출고 급증 사용자확인 (정상출고 {current_actual}, 월 예상 {adjusted_plan}); "
+                f"당월 출고 급증 사용자확인 (정상출고 {_display_quantity(current_actual)}, 월 예상 {_display_quantity(adjusted_plan)}); "
                 "추천수량 자동 변경 없음"
             )
             row["조달주의"] += f" / {warning}" if row["조달주의"] else warning
@@ -1616,6 +1662,8 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
     request_started_at = datetime.now().isoformat(timespec="seconds")
     request_started_monotonic = time.monotonic()
     q = apply_application_defaults({"safety_days": 3, "target_days": 15, "closing_day": 25, **dict(params or {})})
+    if q.get('actual_vendor_basis', '대표매입처') not in ('대표매입처', '제품등록 발주처'):
+        raise ValueError('실제 발주처 적용기준을 확인하세요.')
     if q.pop("_ambiguous_staff_role", False):
         message = "담당자 역할을 지정해 주세요. 발주담당자 또는 제약담당자로 조회할 수 있습니다."
         return {
@@ -1710,7 +1758,8 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
         frame = assemble_result(q, sources)
         order_filter_diagnostics = dict(frame.attrs.get("order_filter_diagnostics") or {})
     timings = sources.setdefault("performance_ms", {})
-    primary = ["제품코드", "제품명", "규격", "발주처", "출고빈도등급", "추세판정", "발주단위",
+    primary = ["제품코드", "제품명", "규격", "제품등록 발주처코드", "제품등록 발주처",
+               "대표매입처코드", "대표매입처", "발주처코드", "발주처", "발주처 차이", "출고빈도등급", "추세판정", "발주단위",
                "계산 발주수량", "추천 발주수량", "실제 발주수량", "입고예정수량", "재고수량",
                "당월 정상출고수량", "최근3개월평균", "이전3개월평균", "추세증감률", "수요조정률",
                "월 기준 예상수량", "가용예정재고", "안전재고 기준수량", "적용 필요예정수량",
@@ -1735,6 +1784,7 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
     export_order = list(dict.fromkeys(primary + detail + list(frame.columns)))
     result_projection_started = time.perf_counter()
     frame = frame.loc[:, [c for c in export_order if c in frame]]
+    frame.attrs['order_calculation_presentation'] = True
     timings["result_projection"] = (time.perf_counter() - result_projection_started) * 1000
     projection_started = time.perf_counter()
     display = frame.head(300).loc[:, primary].copy()
@@ -1799,7 +1849,9 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
         if calendar_ready else "계산기준: 공식 영업일 자료 확인 필요"
     )
     summary = calculation_basis + " | 입고예정 최근 4영업일\n\n" + summary
-    meta = {**snapshot.get("meta", {}), "result_status": "success", "row_count_total": len(frame),
+    meta = {**snapshot.get("meta", {}), "company_id": int(current), "result_status": "success", "row_count_total": len(frame),
+            "erp_order_export_target": sources.get('erp_order_export_target'),
+            "actual_vendor_basis": q.get('actual_vendor_basis', '대표매입처'),
             "row_count": len(display), "full_source_row_count": len(frame), "download_row_count": len(frame),
             "source_call_count": len(measurement["queries"]), "source_queries": measurement["queries"],
             "performance_ms": dict(sources.get('performance_ms', {})),
@@ -1838,7 +1890,7 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
             "request_started_at": request_started_at,
             "request_started_monotonic": request_started_monotonic,
             "purchase_customer_3m_authority": "R110 정상입고 / 기준일 포함 최근 90일 / 제품별 DISTINCT 매입거래처코드",
-            "order_staff_authority": "최종 발주처코드 -> R030 Sales_Man -> R060 사용자명",
+            "order_staff_authority": "제품등록 R040 Orven_Cd -> R030 Sales_Man -> R060 사용자명",
             "pharma_staff_authority": "제품마스터 제약사코드(R040 Rd04_Ven_Cd) -> R030 Sales_Man -> R060 사용자명",
             "order_staff_resolution": {
                 "missing_order_vendor": int(frame.get("발주처코드", pd.Series(dtype="object")).fillna("").astype(str).str.strip().eq("").sum()),
@@ -1899,6 +1951,8 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
     projected_payload = project_product_information_payload_for_viewer(payload)
     timings["viewer_projection"] = (time.perf_counter() - viewer_projection_started) * 1000
     meta["performance_ms"] = dict(timings)
+    from app.services.order_vendor_recalculation import remember
+    remember(projected_payload, sources)
     return projected_payload
 
 

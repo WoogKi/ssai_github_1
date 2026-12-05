@@ -283,7 +283,9 @@ def allocate(parents: pd.DataFrame, *, company: int, master: pd.DataFrame,
         for code in display_order:
             detail = details[code]
             group = groups[code]
-            row = {k: parent.get(k) for k in (*base.ROW_KEY, "제품명", "규격", "발주처", "발주단위")}
+            row = {k: parent.get(k) for k in (*base.ROW_KEY, "제품명", "규격", "발주처", "발주단위",
+                '제품등록 발주처코드', '제품등록 발주처', '대표매입처코드', '대표매입처',
+                '발주처 차이', '발주처 적용기준')}
             row.update({"실제 발주수량": detail["allocated"], "배분 재고적용처코드": code,
                         "배분 재고적용처": group["name"], "단가적용처코드": group["cost_apply"],
                         "지난달매출수량": detail["last"], "이번달발주수량": detail["current"],
@@ -453,7 +455,6 @@ def build_aggregate_queries(params: dict, products: list[str], reference: date, 
 
 def load_allocation_sources(params: dict, parents: pd.DataFrame, reference: date, selected,
                             *, master: pd.DataFrame | None = None) -> dict:
-    from app.services.rddbc070_service import get_rddbc070_current_df
     company = _company(params.get("company_id"))
     started = time.perf_counter()
     master = load_master(company) if master is None else master
@@ -500,17 +501,10 @@ def load_allocation_sources(params: dict, parents: pd.DataFrame, reference: date
         contracts = {}
         contract_rows = 0
         for cost, codes in sorted(by_cost.items()):
-            _company(company)
-            query = base.build_contract_price_params({"cost_apply_cd": cost,
-                "order_date": reference.isoformat(), "order_product_code_list": sorted(codes)})
-            frame = get_rddbc070_current_df(query)
+            frame = _load_contract_products(company, cost, codes, reference, limits)
             contract_rows += len(frame)
-            if frame.attrs.get('full_source_limit_hit') or len(frame) >= limits.source_top or contract_rows > limits.export_limit_rows:
+            if contract_rows > limits.export_limit_rows:
                 raise AllocationError("계약단가 원천의 완전성/누적 안전 한도를 확인해야 합니다.")
-            if frame.empty:
-                continue
-            if frame.duplicated(["단가적용거래처", "제품코드"]).any():
-                raise AllocationError("제품별 유효 계약단가가 중복되었습니다.")
             contracts.update(base._contract_purchase_price_map(frame))
     logging.getLogger('ssai').info(
         '[hospital.perf] company_id=%s stage=source_load sql_ms=%.1f validation_ms=%.1f total_ms=%.1f '
@@ -519,6 +513,7 @@ def load_allocation_sources(params: dict, parents: pd.DataFrame, reference: date
         len(products), len(orderable_products), len(by_cost), contract_rows)
     _company(company)
     return {"master": master, "sales": frames[0], "orders": frames[1], "contracts": contracts,
+            "contract_scope": {(product, cost) for cost, codes in by_cost.items() for product in codes},
             "audit": {"sales_rows": int(frames[0].source_rows.sum()),
                       "order_rows": int(frames[1].source_rows.sum()),
                       "sales_quantity": str(sum(previous.values(), Decimal(0))),
@@ -530,6 +525,47 @@ def load_allocation_sources(params: dict, parents: pd.DataFrame, reference: date
                                                               if group in historical), Decimal(0))),
                       "contract_rows": contract_rows,
                       "unused_orphan_codes": len(unused_orphans)}}
+
+
+def _load_contract_products(company, cost, codes, reference, limits):
+    from app.services.rddbc070_service import get_rddbc070_current_df
+    _company(company)
+    query = base.build_contract_price_params({'cost_apply_cd': cost,
+        'order_date': reference.isoformat(), 'order_product_code_list': sorted(codes)})
+    frame = get_rddbc070_current_df(query)
+    if frame.attrs.get('full_source_limit_hit') or len(frame) >= limits.source_top:
+        raise AllocationError('계약단가 원천이 부분 자료라 발주처를 변경하지 않았습니다.')
+    if not frame.empty and frame.duplicated(['단가적용거래처', '제품코드']).any():
+        raise AllocationError('제품별 유효 계약단가가 중복되었습니다.')
+    return frame
+
+
+def complete_allocation_contracts(data, parents, params, reference, selected):
+    """Reuse monthly facts; validate only previously unqueried cost/product pairs."""
+    products = set(parents['제품코드'].map(_text))
+    previous = _totals(data['sales'], products, data['master'], source='sales')
+    placed = _totals(data['orders'], products, data['master'], source='orders')
+    groups, residual, _, _ = _allocation_groups(data['master'], selected, previous, placed)
+    orderable = {_text(r['제품코드']) for r in parents.to_dict('records')
+                 if r.get('계산상태') != '수요/재고 사용자확인' and
+                 base.decimal_or_none(r['실제 발주수량']) is not None and r['실제 발주수량'] > 0}
+    required = {(product, groups[residual]['cost_apply']) for product in orderable}
+    for product, group in previous.keys() | placed.keys():
+        if product in orderable and group in groups and previous.get((product, group), 0) - placed.get((product, group), 0) > 0:
+            required.add((product, groups[group]['cost_apply']))
+    known = set(data.get('contract_scope', ()))
+    missing = required - known
+    by_cost = {}
+    for product, cost in missing:
+        by_cost.setdefault(cost, set()).add(product)
+    contracts = dict(data['contracts'])
+    limits = registered_query_limits(params)
+    for cost, codes in sorted(by_cost.items()):
+        frame = _load_contract_products(params['company_id'], cost, codes, reference, limits)
+        contracts.update(base._contract_purchase_price_map(frame))
+        if len(contracts) > limits.export_limit_rows:
+            raise AllocationError('배분 계약단가 누적 원본 안전 한도를 초과했습니다.')
+    return {**data, 'contracts': contracts, 'contract_scope': known | required}
 
 
 def _notice(params: dict, message: str, *, skipped: bool = False) -> dict:
@@ -564,7 +600,15 @@ def validate_parent_stock_application(params: dict) -> dict:
     return q
 
 
-def get_hospital_order_calculation_result(params=None, *, source_loader=base.load_sources,
+def load_parent_sources(params: dict) -> dict:
+    # Parent stock is product-wide; allocated hospital orders use different application pairs.
+    sources = base.load_sources(params, pending_all_applications=True)
+    if isinstance(sources.get('pending'), pd.DataFrame):
+        sources['pending'].attrs['application_scope'] = 'all_applications'
+    return sources
+
+
+def get_hospital_order_calculation_result(params=None, *, source_loader=load_parent_sources,
                                           allocation_loader=load_allocation_sources):
     started = time.perf_counter()
     q = dict(params or {})
@@ -636,9 +680,11 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=base.loa
     except AllocationError as exc:
         return _notice({**q, SELECTION: list(selected)}, str(exc), skipped=True)
     captured = {}
+    parent_sources = {}
 
     def capture(query):
         sources = source_loader(query)
+        parent_sources.update(sources)
         captured.update(sources.get('source_params') or query)
         return sources
 
@@ -708,6 +754,7 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=base.loa
                               else unallocated.get(_text(row['제품코드']), Decimal(0)))
     frame.attrs[REFERENCE_ATTR] = parent_records
     frame.attrs[ORIGINAL_ATTR] = frame.to_dict('records')
+    frame.attrs['order_calculation_presentation'] = True
     display = pd.DataFrame(frame, copy=False).head(300).copy()
     total = sum(frame['실제 발주수량'], Decimal(0))
     selected_display = (preflight_groups[selected[0]]['name'] if len(selected) == 1 else
@@ -749,6 +796,9 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=base.loa
             "parent_no_order_count": no_order_count,
             "parent_product_count": len(parent_records), "summary_md": summary, "llm_summary_md": summary,
             "order_header_metrics": dict(parent_payload['meta'].get('order_header_metrics') or {}),
+            "representative_vendor_period": parent_payload['meta'].get('representative_vendor_period'),
+            "representative_vendor_days": parent_payload['meta'].get('representative_vendor_days'),
+            "actual_vendor_basis": parent_payload['meta'].get('actual_vendor_basis', '대표매입처'),
             "order_display_conditions": {
                 "stock_location": stock_location,
                 "stock_location_codes": stock_location_codes,
@@ -765,9 +815,12 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=base.loa
     logging.getLogger('ssai').info('[hospital.perf] company_id=%s stage=result_assembly elapsed_ms=%.1f total_ms=%.1f parent_rows=%s review_rows=%s allocation_rows=%s',
                                   company, (time.perf_counter() - assembly_started) * 1000,
                                   (time.perf_counter() - started) * 1000, len(parents), review_count, len(frame))
-    return {"action": ACTION, "title": ACTION, "table": TABLE, "params": {**q, SELECTION: list(selected)},
+    payload = {"action": ACTION, "title": ACTION, "table": TABLE, "params": {**q, SELECTION: list(selected)},
             "df": frame, "df_display": display, "records": display.to_dict('records'),
             "columns": list(display), "data": summary, "message": summary, "meta": meta, "final": True}
+    from app.services.order_vendor_recalculation import remember
+    remember(payload, parent_sources, allocations=sources, selected=selected)
+    return payload
 
 
 def get_hospital_order_calculation_export_df(params=None):

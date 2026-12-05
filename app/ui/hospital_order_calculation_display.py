@@ -157,6 +157,9 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
         st.warning('현재 회사의 병원발주계산 표시 원본이 없습니다. 다시 조회하세요.')
         return True
     parents = project_product_information_frame_for_viewer(parents)
+    from app.ui.order_calculation_presentation import render_vendor_controls
+    original = ss.get('sims_export_tables', {}).get(key)
+    render_vendor_controls(item, meta, original)
     room = str(meta.get('room_id') or item.get('room_id') or '')
     message = str(item.get('id') or meta.get('message_id') or '')
     page_key = f'hospital_page::{company}::{room}::{key}::{message}'
@@ -290,6 +293,7 @@ def write_hospital_excel_if_any(writer, frame, *, sanitize, format_sheet) -> boo
     reference.loc[parent_rows, '실제 발주수량'] = reference.loc[parent_rows, '실제 발주수량'].map(
         lambda value: '참고: 사용자 확인' if value is None or pd.isna(value) else f'참고: {value:,}')
     for name, source in (('실제배분', frame), ('참고표_합계제외', reference)):
+        source.attrs['order_calculation_presentation'] = True
         exported = sanitize(source)
         exported.to_excel(writer, index=False, sheet_name=name)
         format_sheet(writer, exported, name)

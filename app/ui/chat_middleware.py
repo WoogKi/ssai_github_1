@@ -391,7 +391,8 @@ def _sanitize_dataframe_for_excel(df: pd.DataFrame) -> pd.DataFrame:
         return df
 
     df = _drop_sensitive_columns(df)
-    out = df.copy()
+    from app.ui.order_calculation_presentation import excel_projection
+    out = excel_projection(df).copy()
 
     try:
         out.columns = [
@@ -412,6 +413,24 @@ def _sanitize_dataframe_for_excel(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _apply_sims_excel_number_formats(writer: Any, df: pd.DataFrame, sheet_name: str) -> None:
+    if df.attrs.get('order_calculation_presentation') and writer.engine == 'openpyxl':
+        from numbers import Number
+        from decimal import Decimal
+        from openpyxl.styles import Alignment
+        sheet = writer.sheets[sheet_name]
+        for row in sheet.iter_rows(min_row=2):
+            for cell in row:
+                label = str(df.columns[cell.column - 1])
+                if isinstance(cell.value, (Number, Decimal)) and not isinstance(cell.value, bool):
+                    cell.number_format = '#,##0.##;[Red]-#,##0.##'
+                    if label in ('추세증감률', '수요조정률'):
+                        cell.number_format = '0.##"%";[Red]-0.##"%"'
+                    elif label == '추정손익률':
+                        cell.number_format = '0.##%;[Red]-0.##%'
+                    cell.alignment = Alignment(horizontal='right')
+                elif '코드' in label:
+                    cell.number_format = '@'
+        return
     money_cols = {
         "완료월총매출",
         "월평균매출",
@@ -4804,6 +4823,7 @@ def _make_table_downloads(df: pd.DataFrame) -> Tuple[io.BytesIO, io.BytesIO]:
             writer, excel_df, sanitize=_sanitize_dataframe_for_excel,
             format_sheet=_apply_sims_excel_number_formats,
         ) and not _write_supplier_stock_shortage_excel_if_any(writer, excel_df):
+            excel_df = _sanitize_dataframe_for_excel(excel_df)
             excel_df.to_excel(writer, index=False, sheet_name="SIMS")
             _apply_sims_excel_number_formats(writer, excel_df, "SIMS")
     xlsx_buf.seek(0)
@@ -6330,6 +6350,10 @@ def _render_sims_result_actions_lazy(
         )
 
         download_df = project_product_information_frame_for_viewer(download_df)
+    if str(clicked_action or '').strip() in {'발주 계산', '병원발주계산'}:
+        from app.ui.order_excel_export import render_order_erp_export
+        render_order_erp_export(download_df, clicked_meta or {}, action=clicked_action,
+            table_key=table_key, key_suffix=key_suffix, source_status=source_status)
     analysis_ctx, analysis_ctx_source = _select_sims_analysis_ctx_for_table(
         table_key=table_key,
         action=clicked_action,

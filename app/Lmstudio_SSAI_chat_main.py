@@ -812,6 +812,8 @@ def _clear_sims_runtime_for_company_change(reason: str = "company_change") -> No
         # 1-1) 액션별 view가 보관한 마지막 payload/widget 상태도 회사 DB 의존성이 있으므로 제거한다.
         #      예: 사용자목록 24건(company_id=1)이 company_id=4 전환 직후 다시 stash되는 문제 차단.
         view_prefixes = (
+            '__order_vendor_recalculation',
+            "__sims_download_bytes::order_erp::",
             "__users_",
             "__codes_",
             "__ven_",

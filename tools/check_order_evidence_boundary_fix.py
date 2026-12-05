@@ -131,7 +131,8 @@ def test_source_scope_and_facts() -> None:
     pending = build_pending_params(base)
     unit = build_order_unit_history_params(base, reference=date(2026, 10, 6))
     assert "order_vendor_cd" not in pending and "order_vendor_cd" not in unit
-    assert "order_staff_nm" in pending and "order_staff_nm" not in unit
+    # Product selection staff is not the R170 document registrar for existing orders.
+    assert "order_staff_nm" not in pending and "order_staff_nm" not in unit
     assert unit["date_from"] == "20260706" and unit["date_to"] == "20261006"
     assert unit["stock_apply_cd"] == pending["stock_apply_cd"]
     assert unit["cost_apply_cd"] == pending["cost_apply_cd"]

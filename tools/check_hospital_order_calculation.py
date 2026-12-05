@@ -115,8 +115,9 @@ class HospitalTests(unittest.TestCase):
         actual, reference = workbook.worksheets
         self.assertEqual(actual.max_row - 1, 1789)
         self.assertEqual(reference.max_row - 1, 1789 + 1115)
-        self.assertEqual(list(next(actual.values)), list(frame.columns))
-        self.assertEqual(list(next(reference.values)), list(shown.columns))
+        from app.ui.order_calculation_presentation import LABELS
+        self.assertEqual(list(next(actual.values)), [LABELS.get(c, c) for c in frame.columns])
+        self.assertEqual(list(next(reference.values)), [LABELS.get(c, c) for c in shown.columns])
         for sheet in (actual, reference):
             header = list(next(sheet.values))
             cells = [row[header.index('실제 발주수량')] for row in list(sheet.rows)[1:]]

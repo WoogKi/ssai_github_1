@@ -45,7 +45,7 @@ _ACTION_WORDS = (
 )
 _VALUE_BOUNDARY = (
     r"(?=\s+(?:발주처(?:코드|명)?|발주거래처(?:코드|명)?|예상매출처(?:코드|명)?|실납처(?:코드|명)?|"
-    r"매입처(?:코드|명)?|재고위치(?:코드|명)?|재고적용처(?:코드|명)?|재고적용코드|"
+    r"대표매입처(?:코드|명)?|매입처(?:코드|명)?|재고위치(?:코드|명)?|재고적용처(?:코드|명)?|재고적용코드|"
     r"단가적용거래처(?:코드|명)?|단가적용처(?:코드|명)?|단가적용코드|거래처(?:코드|명)?|"
     r"제품(?:코드|명|키워드|그룹명?|구분명?|분류명?|단가|등록자|수정자)?|"
     r"품목(?:코드|명|키워드)?|보험코드|바코드|제약사명?|제조사|키워드|발주담당자|발주담당|제약담당자|제약담당|담당자|"
@@ -70,9 +70,10 @@ def _yyyymmdd(value: str) -> str:
     return digits
 
 
-def _extract_code(text: str, labels: tuple[str, ...]) -> str:
+def _extract_code(text: str, labels: tuple[str, ...], *, whole_labels: bool = False) -> str:
     label_pattern = "|".join(re.escape(label) for label in labels)
-    match = re.search(rf"(?:{label_pattern})\s*[:=]?\s*([A-Za-z0-9]{{1,15}})", text)
+    prefix = r'(?<![가-힣A-Za-z0-9])' if whole_labels else ''
+    match = re.search(rf"{prefix}(?:{label_pattern})\s*[:=]?\s*([A-Za-z0-9]{{1,15}})", text)
     return _clean(match.group(1)) if match else ""
 
 
@@ -327,7 +328,7 @@ def _extract_registered_roles(
     """Extract role-specific codes/names from registry labels without collapsing roles."""
     params: dict[str, str] = {}
     for code_key, name_key in roles:
-        code = _extract_code(raw, filter_labels(feature, code_key))
+        code = _extract_code(raw, filter_labels(feature, code_key), whole_labels=feature.table_key == 'order_calculation')
         name = _extract_name(raw, filter_labels(feature, name_key))
         if not code and re.fullmatch(r"[A-Za-z0-9]{1,15}", name):
             code, name = name, ""
@@ -429,14 +430,17 @@ def _resolve_order_nlq(
                 unsupported.append(f"{label} {value}".strip())
         if unsupported:
             params["_unsupported_order_conditions"] = unsupported
-    params.update(_extract_registered_roles(raw, feature, (
+    vendor_roles = (
         ("order_vendor_cd", "order_vendor_nm"),
         ("cost_apply_cd", "cost_apply_nm"),
         ("stock_apply_cd", "stock_apply_nm"),
         ("stock_cd", "stock_nm"),
         ("expected_vendor_cd", "expected_vendor_nm"),
         ("real_vendor_cd", "real_vendor_nm"),
-    )))
+    )
+    if action_spec.mode == 'calculation':
+        vendor_roles += (('purchase_vendor_cd', 'purchase_vendor_nm'), ('major_vendor_cd', 'major_vendor_nm'))
+    params.update(_extract_registered_roles(raw, feature, vendor_roles))
     from app.services.order_stock_location_scope import extract_order_stock_terms
 
     stock_terms = extract_order_stock_terms(raw)
@@ -524,6 +528,7 @@ def _resolve_order_nlq(
 
     if (
         not params.get("order_vendor_nm")
+        and not any(params.get(k) for k in ('purchase_vendor_cd', 'purchase_vendor_nm', 'major_vendor_cd', 'major_vendor_nm'))
         and not _has_explicit_order_residual_owner(params)
     ):
         residual_entity = _extract_unlabeled_order_vendor(
@@ -667,7 +672,7 @@ def _resolve_hospital_calculation_nlq(text: str, *, today: date | None) -> dict[
         if not isinstance(value, (str, int)) or value == "":
             continue
         value_labels = (spec.label, *spec.aliases)
-        if spec.key in {'order_vendor_cd', 'cost_apply_cd', 'stock_apply_cd'}:
+        if spec.key in {'order_vendor_cd', 'purchase_vendor_cd', 'major_vendor_cd', 'cost_apply_cd', 'stock_apply_cd'}:
             value_labels += filter_labels(ORDER_CALCULATION, spec.key[:-3] + '_nm')
         for label in sorted(value_labels, key=len, reverse=True):
             remaining = re.sub(
@@ -855,6 +860,10 @@ def resolve_registered_erp_table_nlq(
         )
         resolved = _resolve_order_nlq(condition_text, ORDER_CALCULATION, action_spec, today=today or kst_today())
         params = resolved["params"]
+        if params.get('purchase_vendor_cd') or params.get('purchase_vendor_nm'):
+            for field in ('date_from', 'date_to'):
+                if params.get(field):
+                    params['purchase_' + field] = params.pop(field)
         unconsumed_tail = _unconsumed_calculation_action_tail(_clean(text))
         if unconsumed_tail:
             params["_unconsumed_order_condition"] = unconsumed_tail

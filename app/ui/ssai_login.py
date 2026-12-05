@@ -173,6 +173,7 @@ def _clear_company_dependent_state() -> None:
 
     # SIMS 현재표 / 분석 컨텍스트 / 다운로드 캐시 정리
     keys_to_clear = [
+        '__order_vendor_recalculation',
         "__sims_context",
         "__sims_context_text",
         "__sims_context_note",
@@ -207,6 +208,9 @@ def _clear_company_dependent_state() -> None:
 
     for key in keys_to_clear:
         st.session_state.pop(key, None)
+    for key in list(st.session_state):
+        if str(key).startswith("__sims_download_bytes::order_erp::"):
+            st.session_state.pop(key, None)
 
     # 테이블 저장소 정리
     for key in [

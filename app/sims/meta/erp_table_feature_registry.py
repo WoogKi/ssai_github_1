@@ -283,7 +283,12 @@ ORDER_CALCULATION = ErpTableFeatureSpec(
     table_key="order_calculation", source_table="snapshot.frequency_product",
     category="발주 계산", required_permission="IO_READ",
     primary_key=("company_id", "order_date", "order_vendor_cd", "physic_cd"),
-    filters=RDDBC170_RDDBC180.filters,
+    filters=RDDBC170_RDDBC180.filters + (
+        ErpFilterSpec('purchase_vendor_cd', '매입처코드', 'Rddbc110.Rd11_Ven_Cd', 'code'),
+        ErpFilterSpec('purchase_vendor_nm', '매입처명', 'Rddbc110.Rd11_Ven_Cd -> R030', 'text', ('매입처',)),
+        ErpFilterSpec('major_vendor_cd', '대표매입처코드', 'ranked normal inbound vendor', 'code'),
+        ErpFilterSpec('major_vendor_nm', '대표매입처명', 'ranked normal inbound vendor', 'text', ('대표매입처',)),
+    ),
     actions=(ErpTableActionSpec(
         action="발주 계산", aliases=("발주 추천", "발주 수량 계산", "권장 발주량", "추천 발주량", "발주할 수량"), mode="calculation",
         service_function="app.services.order_calculation_service.get_order_calculation_result",

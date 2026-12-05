@@ -90,6 +90,17 @@ def view_order_calculation(params=None, *, hospital=False):
         with c5:
             maker_nm = st.text_input("제약사명 포함", value=str(defaults.get("maker_nm") or ""))
         vendor = {"order_vendor_cd": vendor_cd.strip(), "order_vendor_nm": vendor_nm.strip()}
+        v1, v2, v3, v4 = st.columns(4)
+        with v1:
+            purchase_cd = st.text_input('매입처코드', value=str(defaults.get('purchase_vendor_cd') or ''))
+        with v2:
+            purchase_nm = st.text_input('매입처명', value=str(defaults.get('purchase_vendor_nm') or ''))
+        with v3:
+            major_cd = st.text_input('대표매입처코드', value=str(defaults.get('major_vendor_cd') or ''))
+        with v4:
+            major_nm = st.text_input('대표매입처명', value=str(defaults.get('major_vendor_nm') or ''))
+        vendor.update(purchase_vendor_cd=purchase_cd.strip(), purchase_vendor_nm=purchase_nm.strip(),
+                      major_vendor_cd=major_cd.strip(), major_vendor_nm=major_nm.strip())
         product = render_product_master_filters(prefix=prefix, ns="calculation", defaults=defaults,
             only_use_default=False, include_price_filters=False, include_audit_filters=False, include_only_use=False, compact=True)
         product["maker_nm"] = maker_nm.strip()
@@ -115,10 +126,18 @@ def view_order_calculation(params=None, *, hospital=False):
                 for field in ('cost_apply', 'stock_apply'):
                     if identity.get(field + '_cd'):
                         identity.pop(field + '_nm', None)
-                if previous and previous['identity'] == identity and previous['mode'] != mode:
+                cached_pending = previous['sources'].get('pending') if previous else None
+                pending_scope_matches = (not hospital or
+                    getattr(cached_pending, 'attrs', {}).get('application_scope') == 'all_applications')
+                selection_scope_matches = bool(previous and previous['sources'].get('source_params', {}).get('_order_selection_contract'))
+                if previous and previous['identity'] == identity and previous['mode'] != mode and pending_scope_matches and selection_scope_matches:
                     query.update({k: v for k, v in previous['source_params'].items() if k.endswith('_apply_nm')})
                     return previous['sources']
-                sources = load_sources(query)
+                if hospital:
+                    from app.services.hospital_order_calculation_service import load_parent_sources
+                    sources = load_parent_sources(query)
+                else:
+                    sources = load_sources(query)
                 if sources.get('snapshot', {}).get('meta', {}).get('snapshot_status') == 'ready':
                     st.session_state[reuse_key] = {'company_id': company, 'identity': identity,
                         'mode': mode, 'source_params': dict(query), 'sources': sources}
