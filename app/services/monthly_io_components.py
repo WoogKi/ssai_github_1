@@ -94,7 +94,8 @@ def whole_checksum(facts: Iterable[MonthlyIoFact]) -> str:
     return hashlib.sha256("\n".join(fact_checksum(item) for item in ordered).encode("ascii")).hexdigest()
 
 
-def _r110_scope(plan: FrequencySnapshotPlan, io_scope: SavedIoScope, binds: dict[str, Any]) -> str:
+def _r110_scope(plan: FrequencySnapshotPlan, io_scope: SavedIoScope, binds: dict[str, Any],
+                product_codes: tuple[str, ...] | None = None) -> str:
     if not io_scope.normal_inbound_codes or not plan.stock_codes:
         raise SnapshotContractError("monthly R110 requires stored inbound and stock scope")
     join, dimensions = _product_dimension_scope_sql(
@@ -115,6 +116,9 @@ def _r110_scope(plan: FrequencySnapshotPlan, io_scope: SavedIoScope, binds: dict
         product_di_code_expression="P.Rd04_Physic_Di",
     )
     dimensions_sql = "\n  AND ".join(filters)
+    if product_codes is not None:
+        from app.services.product_master_filter_contract import bound_product_subset
+        dimensions_sql += "\n  AND " + bound_product_subset("I.Rd11_Physic_Cd", product_codes, binds)
     return f"""{join}
 WHERE I.Rd11_Io_Gu_Gcode = '0012' AND {io_clause}
   AND I.Rd11_Stock_Cd_Gcode = '0018' AND I.Rd11_Stock_Cd IN ({', '.join(stock_names)})
@@ -123,7 +127,8 @@ WHERE I.Rd11_Io_Gu_Gcode = '0012' AND {io_clause}
 
 
 def monthly_product_universe_sql(
-    plan: FrequencySnapshotPlan, *, include_add_date: bool = False,
+    plan: FrequencySnapshotPlan, *, include_add_date: bool = False, include_attributes: bool = False,
+    include_ct_attributes: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Read only the stored-profile product authority needed for an incremental month."""
     binds: dict[str, Any] = {}
@@ -135,6 +140,13 @@ def monthly_product_universe_sql(
     )
     where = "\n  AND " + "\n  AND ".join(filters) if filters else ""
     add_date = ", LTRIM(RTRIM(P.Rd04_Add_Date)) AS product_add_date" if include_add_date else ""
+    if include_attributes:
+        add_date += """, CONCAT(P.Rd04_Physic_Group_Gcode,':',P.Rd04_Physic_Group) AS product_group_key,
+        CONCAT(P.Rd04_Physic_Di_Gcode,':',P.Rd04_Physic_Di) AS product_di_key,
+        CONCAT(P.Rd04_Physic_Tax_Gcode,':',P.Rd04_Physic_Tax) AS product_class_key"""
+    if include_ct_attributes:
+        add_date += """, RTRIM(P.Rd04_Orven_Cd) AS master_order_vendor_code,
+        RTRIM(P.Rd04_Physic_Cd) AS master_raw_product_code"""
     sql = f"""SELECT DISTINCT LTRIM(RTRIM(P.Rd04_Physic_Cd)) AS product_code{add_date}
 FROM dbo.Rddbc040 AS P
 WHERE P.Rd04_Physic_Cd <> ''{where}
@@ -145,12 +157,13 @@ ORDER BY product_code"""
 def r110_monthly_base_sql(
     plan: FrequencySnapshotPlan, io_scope: SavedIoScope, *, first_month: str,
     last_month: str | None = None,
+    product_codes: tuple[str, ...] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     from calendar import monthrange
     end = last_month or plan.basis_to[:6]
     binds: dict[str, Any] = {"monthly_from": f"{first_month}01",
                              "monthly_to": f"{end}{monthrange(int(end[:4]), int(end[4:]))[1]:02d}"}
-    scope = _r110_scope(plan, io_scope, binds)
+    scope = _r110_scope(plan, io_scope, binds, product_codes)
     sql = f"""SELECT LEFT(I.Rd11_In_YyMmDd, 6) AS basis_month,
        LTRIM(RTRIM(I.Rd11_Physic_Cd)) AS product_code,
        LTRIM(RTRIM(I.Rd11_Stock_Cd)) AS stock_code,
@@ -171,12 +184,13 @@ ORDER BY basis_month, product_code, stock_code, io_code"""
 def r110_monthly_price_sql(
     plan: FrequencySnapshotPlan, io_scope: SavedIoScope, *, first_month: str,
     last_month: str | None = None,
+    product_codes: tuple[str, ...] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     from calendar import monthrange
     end = last_month or plan.basis_to[:6]
     binds: dict[str, Any] = {"monthly_from": f"{first_month}01",
                              "monthly_to": f"{end}{monthrange(int(end[:4]), int(end[4:]))[1]:02d}"}
-    scope = _r110_scope(plan, io_scope, binds)
+    scope = _r110_scope(plan, io_scope, binds, product_codes)
     price_clause = bind_io_codes("I.Rd11_Io_Gu", io_scope.price_codes, binds, prefix="monthly_price_io")
     sql = f"""WITH Candidate AS (
     SELECT LEFT(I.Rd11_In_YyMmDd, 6) AS basis_month,
@@ -232,13 +246,14 @@ ORDER BY basis_month, product_code, row_kind, unit_price"""
 
 def r110_historical_tail_sql(
     plan: FrequencySnapshotPlan, io_scope: SavedIoScope, *, historical_month: str,
+    product_codes: tuple[str, ...] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Seed one pre-window latest eligible price per raw product key."""
     binds: dict[str, Any] = {
         "monthly_from": "19000101", "monthly_to": f"{historical_month}31",
         "historical_month": historical_month,
     }
-    scope = _r110_scope(plan, io_scope, binds)
+    scope = _r110_scope(plan, io_scope, binds, product_codes)
     price_clause = bind_io_codes("I.Rd11_Io_Gu", io_scope.price_codes, binds, prefix="historical_price_io")
     sql = f"""WITH Eligible AS (
     SELECT LTRIM(RTRIM(I.Rd11_Physic_Cd)) AS product_code,
@@ -298,6 +313,65 @@ def r110_facts(base: pd.DataFrame, prices: pd.DataFrame) -> tuple[MonthlyIoFact,
         ))
     whole_checksum(output)
     return tuple(output)
+
+
+def r110_facts_from_raw(rows: Iterable[Mapping[str, Any]], *, months: set[str],
+                        price_codes: set[str], seed_month: str | None = None) -> tuple[MonthlyIoFact, ...]:
+    """Lossless counterpart of the existing BASE/Bucket/RankedTail SQL.
+
+    The caller supplies already company/stock/I/O/profile scoped evidence.
+    This also supports an empty changed partition (a confirmed deletion).
+    """
+    bases: dict[tuple[str, str, str, str], list[Any]] = {}
+    buckets: dict[tuple[str, str, Decimal], list[Any]] = {}
+    tails: dict[tuple[str, str, str], tuple[Any, ...]] = {}
+    for row in rows:
+        month, code = str(row["purchase_date"])[:6], str(row["product_code"])
+        paid = _decimal(row["paid_quantity"], field="paid_quantity")
+        bonus = _decimal(row["bonus_quantity"], field="bonus_quantity")
+        original = _decimal(row["original_supply_amount"], field="original_supply_amount")
+        amount = _decimal(row["final_supply_amount"], field="final_supply_amount")
+        if month in months:
+            key = month, code, str(row["stock_code"]), str(row["io_code"])
+            base = bases.setdefault(key, [0, ZERO, ZERO, ZERO, ZERO])
+            for index, value in enumerate((1, paid, bonus, original, amount)):
+                base[index] += value
+        if str(row["io_code"]) not in price_codes or paid <= 0 or amount <= 0:
+            continue
+        raw_code = str(row.get("raw_product_code", code))
+        with localcontext() as ctx:
+            ctx.prec = 60
+            unit = (amount / paid).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+        if month in months:
+            bucket = buckets.setdefault((month, code, unit), [0, ZERO, ZERO])
+            for index, value in enumerate((1, paid, amount)):
+                bucket[index] += value
+        targets = ([month] if month in months else [])
+        if seed_month and month <= seed_month:
+            targets.append(seed_month)
+        candidate = (str(row["purchase_date"]), int(row["purchase_seq"]),
+                     str(row["vendor_code"]), paid, amount)
+        for target in targets:
+            key = target, code, raw_code
+            if key not in tails or candidate[:3] > tails[key][:3]:
+                tails[key] = candidate
+    base_frame = pd.DataFrame([
+        dict(zip(("basis_month", "product_code", "stock_code", "io_code"), key),
+             **dict(zip(("source_row_count", "source_paid_quantity", "source_bonus_quantity",
+                         "source_original_supply_amount", "source_final_supply_amount"), values)))
+        for key, values in sorted(bases.items())])
+    price_rows = [dict(row_kind="PRICE_BUCKET", basis_month=month, product_code=code,
+                       raw_product_code="", unit_price=unit, trade_count=values[0],
+                       paid_quantity=values[1], supply_amount=values[2], purchase_date=None,
+                       purchase_seq=None, vendor_code=None, tie_count=None, tie_conflict=False)
+                  for (month, code, unit), values in sorted(buckets.items())]
+    price_rows.extend(dict(row_kind="PRICE_TAIL", basis_month=month, product_code=code,
+                           raw_product_code=raw_code, unit_price=Decimal(-1), trade_count=1,
+                           paid_quantity=values[3], supply_amount=values[4],
+                           purchase_date=values[0], purchase_seq=values[1], vendor_code=values[2],
+                           tie_count=1, tie_conflict=False)
+                      for (month, code, raw_code), values in sorted(tails.items()))
+    return r110_facts(base_frame, pd.DataFrame(price_rows))
 
 
 def r120_facts_from_raw_chunks(
@@ -370,7 +444,11 @@ def r120_facts_from_raw_chunks(
         for _ in projections:
             pass
     else:
-        projection_result["result"] = _aggregate_product_statistics_event_chunks(projections)
+        def retain_projection():
+            for frame in projections:
+                projection_result.setdefault("frames", []).append(frame)
+                yield frame
+        projection_result["result"] = _aggregate_product_statistics_event_chunks(retain_projection())
     facts = tuple(MonthlyIoFact(
         basis_month=month, source_kind="R120", row_kind="BASE", product_code=product,
         stock_code=stock, io_code=io, bucket_unit_price=Decimal(-1), raw_product_code="",
@@ -378,6 +456,49 @@ def r120_facts_from_raw_chunks(
     ) for (month, product, stock, io), values in sorted(totals.items()))
     whole_checksum(facts)
     return facts
+
+
+def compare_monthly_r120_projection(facts: tuple[MonthlyIoFact, ...], projection: tuple[Any, ...],
+                       *, product_codes: set[str] | None = None) -> dict[str, int]:
+    totals: dict[tuple[str, str, str], list[Decimal]] = defaultdict(lambda: [Decimal(0), Decimal(0)])
+    returns: dict[str, list[Decimal]] = defaultdict(lambda: [Decimal(0), Decimal(0), Decimal(0)])
+    for fact in facts:
+        if fact.source_kind != "R120":
+            continue
+        if product_codes is not None and fact.product_code not in product_codes:
+            raise AssertionError("monthly R120 fact escaped the stored product scope")
+        key = (fact.basis_month, fact.product_code, fact.stock_code)
+        totals[key][0] += fact.normal_event_count
+        totals[key][1] += fact.normal_event_quantity
+        returns[fact.product_code][0] += fact.return_event_count
+        returns[fact.product_code][1] += fact.return_quantity
+        returns[fact.product_code][2] += fact.return_supply_amount
+    normal_mismatch = 0
+    direct_keys: set[tuple[str, str, str]] = set()
+    for row in projection[0]:
+        if product_codes is not None and str(row["product_code"]) not in product_codes:
+            continue
+        key = (str(row["month"]), str(row["product_code"]), str(row["stock_code"]))
+        direct_keys.add(key)
+        actual = totals.get(key, [Decimal(0), Decimal(0)])
+        if actual != [Decimal(str(row["occurrence_count"])), Decimal(str(row["outbound_quantity"]))]:
+            normal_mismatch += 1
+    normal_mismatch += sum(1 for key in set(totals) - direct_keys if totals[key] != [Decimal(0), Decimal(0)])
+    return_mismatch = 0
+    direct_returns = {
+        str(product): expected for product, expected in projection[5].items()
+        if product_codes is None or str(product) in product_codes
+    }
+    for product, expected in direct_returns.items():
+        actual = returns.get(product, [Decimal(0), Decimal(0), Decimal(0)])
+        if actual != [Decimal(str(expected["event_count"])), Decimal(str(expected["quantity"])),
+                      Decimal(str(expected["supply_amount"]))]:
+            return_mismatch += 1
+    return_mismatch += sum(1 for product in set(returns) - set(direct_returns)
+                           if returns[product] != [Decimal(0), Decimal(0), Decimal(0)])
+    return {"normal_monthly_mismatch_count": normal_mismatch,
+            "return_product_mismatch_count": return_mismatch,
+            "normal_monthly_group_count": len(direct_keys)}
 
 
 def reconstruct_purchase_prices(

@@ -50,6 +50,17 @@ def ascii_text_bindings():
         _ascii_text_binding.reset(token)
 
 
+def prepare_ascii_text_bindings(cursor, params):
+    """Reuse the char/varchar key contract without coercing Unicode search values."""
+    import pyodbc
+
+    cursor.setinputsizes([
+        (pyodbc.SQL_VARCHAR, max(1, len(value)), 0)
+        if isinstance(value, str) and value.isascii() else None
+        for value in params
+    ])
+
+
 @contextmanager
 def observe_detail_query(observer, *, request_id=None):
     token = _detail_stage.set(observer)
@@ -128,12 +139,7 @@ def execute_bound_select(sql: str, params: Iterable[Any], *, company_id=None, pr
                         sql, missing = prepare(cursor)
                     params = tuple(params)
                     if _ascii_text_binding.get():
-                        import pyodbc
-                        cursor.setinputsizes([
-                            (pyodbc.SQL_VARCHAR, max(1, len(value)), 0)
-                            if isinstance(value, str) and value.isascii() else None
-                            for value in params
-                        ])
+                        prepare_ascii_text_bindings(cursor, params)
                     stage("execute")
                     diagnostic("execute")
                     cursor.execute(sql, *params)

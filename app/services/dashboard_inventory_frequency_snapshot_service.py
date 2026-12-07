@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -10,11 +11,13 @@ import logging
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from uuid import uuid4
 
 import pandas as pd
 from sqlalchemy import text
@@ -380,12 +383,148 @@ def _require_plan_io_scope(plan: FrequencySnapshotPlan, io_scope: SavedIoScope) 
         raise SnapshotContractError("selected I/O scope differs from the saved plan")
 
 
+_active_generation_lock: ContextVar[Any] = ContextVar("snapshot_generation_lock", default=None)
+
+
+def _process_start_identity(pid: int) -> str | None:
+    if os.name != "nt":
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")",1)[1].split()[19]
+        except (OSError,IndexError):
+            return None
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32",use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = (wintypes.DWORD,wintypes.BOOL,wintypes.DWORD)
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,*([ctypes.POINTER(wintypes.FILETIME)]*4))
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000,False,pid)
+    if not handle:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle,*(ctypes.byref(value) for value in times)):
+            return None
+        return str((times[0].dwHighDateTime<<32)|times[0].dwLowDateTime)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _parse_generation_lock(data: str) -> dict[str, Any]:
+    try:
+        lines = data.splitlines()
+        if len(lines) <= 1:
+            return {"legacy_lock": True}
+        value = json.loads(lines[1])
+        if lines[0] != "ssai snapshot generation lock" or not isinstance(value, dict):
+            return {"ownership": "unknown"}
+        return value
+    except ValueError:
+        return {"ownership":"unknown"}
+
+
+def _lock_metadata(path: Path) -> dict[str, Any]:
+    try:
+        return _parse_generation_lock(path.read_text("utf-8"))
+    except (OSError, UnicodeError):
+        return {"ownership": "unknown"}
+
+
+def _generation_owner_status(pid: Any, expected_start: Any) -> str:
+    """Do not treat access denied or a missing creation identity as process death."""
+    if type(pid) is not int or pid <= 0 or not isinstance(expected_start, str) or not expected_start:
+        return "unknown"
+    current = _process_start_identity(pid)
+    if current is not None:
+        return "running" if current == expected_start else "pid_reused"
+    if os.name != "nt":
+        try:
+            os.stat(f"/proc/{pid}")
+        except FileNotFoundError:
+            return "not_running"
+        except OSError:
+            pass
+        return "unknown"
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return "not_running" if ctypes.get_last_error() == 87 else "unknown"
+    try:
+        code = wintypes.DWORD()
+        kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        if kernel.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259:
+            return "not_running"
+        return "unknown"
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def update_generation_progress(message: str) -> None:
+    active = _active_generation_lock.get()
+    if active is None:
+        return
+    _key,path,token,descriptor,metadata = active
+    if _lock_metadata(path).get("token") != token:
+        raise SnapshotGenerationInProgressError("generation lock ownership changed")
+    metadata.update(stage=str(message)[:240],heartbeat_unix=time.time())
+    data = ("ssai snapshot generation lock\n"+json.dumps(metadata,sort_keys=True)+"\n").encode("utf-8")
+    os.lseek(descriptor,0,os.SEEK_SET)
+    os.ftruncate(descriptor,0)
+    os.write(descriptor,data)
+
+
+def _generation_lock_path(plan: FrequencySnapshotPlan, key: SnapshotKey, lock_root: Path | None = None) -> Path:
+    digest_input = "|".join((key.company_id,key.snapshot_type,key.evaluation_month,key.scope_fingerprint,
+                             key.schema_version,key.algorithm_version,key.profile_fingerprint))
+    root = lock_root or Path(tempfile.gettempdir()) / "ssai_snapshot_generation_locks"
+    return root / f"frequency_snapshot_{hashlib.sha256(digest_input.encode('utf-8')).hexdigest()}.lock"
+
+
+def inspect_frequency_generation_lock(plan: FrequencySnapshotPlan, *, key: SnapshotKey | None = None,
+                                      lock_root: Path | None = None) -> dict[str, Any]:
+    path = _generation_lock_path(plan,key or frequency_snapshot_key(plan,product_statistics=True),lock_root)
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return {"exists":False,"action":"none"}
+    except OSError:
+        return {"exists": True, "owner": {"ownership": "unknown"},
+                "owner_process_matches": None, "recovery_candidate": False,
+                "action": "lock unreadable; no lock removal performed"}
+    try:
+        metadata = _parse_generation_lock(data.decode("utf-8"))
+    except UnicodeError:
+        metadata = {"ownership": "unknown"}
+    pid = metadata.get("pid")
+    start = _process_start_identity(pid) if type(pid) is int and pid>0 else None
+    matches = start == metadata.get("process_start") if start and metadata.get("process_start") else None
+    import socket
+    status = _generation_owner_status(pid, metadata.get("process_start"))
+    local = metadata.get("host") == socket.gethostname()
+    recoverable = (metadata.get("lock_version") == 2 and local
+                   and isinstance(metadata.get("token"), str) and bool(metadata["token"])
+                   and status in {"not_running", "pid_reused"})
+    return {"exists": True, "owner": metadata, "owner_process_matches": matches,
+            "owner_process_status": status, "same_host": local,
+            "recovery_candidate": recoverable,
+            "file_sha256": hashlib.sha256(data).hexdigest(),
+            "action": "owner stopped; verify DB transaction/operation state before explicit recovery" if recoverable
+                      else "manual ownership/DB state review required; no lock removal performed"}
+
+
 @contextmanager
 def frequency_snapshot_generation_guard(
     plan: FrequencySnapshotPlan,
     *,
     lock_root: Path | None = None,
     key: SnapshotKey | None = None,
+    allow_owned_reentry: bool = False,
 ) -> Iterable[SnapshotKey]:
     """Serialize one company/month/scope generation across local CLI processes.
 
@@ -393,6 +532,12 @@ def frequency_snapshot_generation_guard(
     this prevents a crashed run from silently overlapping a later retry.
     """
     key = key or frequency_snapshot_key(plan, product_statistics=True)
+    active = _active_generation_lock.get()
+    if allow_owned_reentry and active is not None and active[0] == key:
+        if _lock_metadata(active[1]).get("token") != active[2]:
+            raise SnapshotGenerationInProgressError("generation lock ownership changed")
+        yield key
+        return
     digest_input = "|".join(
         (
             key.company_id,
@@ -414,13 +559,23 @@ def frequency_snapshot_generation_guard(
         raise SnapshotGenerationInProgressError(
             "snapshot generation is already in progress for the same company, evaluation month, and scope"
         ) from exc
+    metadata: dict[str, Any] = {}
     try:
-        os.write(descriptor, b"ssai snapshot generation lock\n")
-        yield key
+        import socket
+        metadata = dict(lock_version=2,host=socket.gethostname(),pid=os.getpid(),process_start=_process_start_identity(os.getpid()),token=str(uuid4()),
+                        company_id=plan.company_id,evaluation_month=plan.evaluation_month,
+                        started_unix=time.time(),heartbeat_unix=time.time(),stage="started")
+        os.write(descriptor,("ssai snapshot generation lock\n"+json.dumps(metadata,sort_keys=True)+"\n").encode("utf-8"))
+        context_token = _active_generation_lock.set((key,path,metadata["token"],descriptor,metadata))
+        try:
+            yield key
+        finally:
+            _active_generation_lock.reset(context_token)
     finally:
         os.close(descriptor)
         try:
-            path.unlink()
+            if metadata.get("token") and _lock_metadata(path).get("token") == metadata["token"]:
+                path.unlink()
         except FileNotFoundError:
             pass
 
@@ -1117,6 +1272,7 @@ def product_statistics_raw_event_stream_sql(
     include_original_supply: bool = False,
     stream_from: str | None = None,
     ordered: bool = True,
+    product_codes: tuple[str, ...] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Return one ordered, profile-scoped R120 stream for Python aggregation."""
     if io_scope is not None:
@@ -1142,6 +1298,9 @@ def product_statistics_raw_event_stream_sql(
         ) if io_scope is not None else ""
     )
     product_join, product_clause = _product_dimension_scope_sql(plan, binds, product_alias="P")
+    if product_codes is not None:
+        from app.services.product_master_filter_contract import bound_product_subset
+        product_clause += "\n  AND " + bound_product_subset("O.Rd12_Physic_Cd", product_codes, binds)
     return f"""
 SELECT LTRIM(RTRIM(O.Rd12_Out_YyMmDd)) AS outbound_date,
        LTRIM(RTRIM(O.Rd12_Ven_Cd)) AS vendor_code,
@@ -1167,10 +1326,20 @@ WHERE O.Rd12_Out_YyMmDd >= :price_lookback_from AND O.Rd12_Out_YyMmDd <= :basis_
 
 def product_statistics_compact_event_stream_sql(
     plan: FrequencySnapshotPlan, *, io_scope: SavedIoScope,
+    include_original_supply: bool = False, recent_from: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Keep recent slip rows exact; send only deduplicated monthly price evidence for older rows."""
-    raw_sql, raw_binds = product_statistics_raw_event_stream_sql(plan, io_scope=io_scope, ordered=False)
+    raw_sql, raw_binds = product_statistics_raw_event_stream_sql(plan, io_scope=io_scope, ordered=False,
+        include_original_supply=include_original_supply)
     binds = dict(raw_binds)
+    split = ':basis_from'
+    if recent_from is not None:
+        if len(recent_from) != 8 or not recent_from.isascii() or not recent_from.isdigit() or recent_from > plan.basis_from:
+            raise ValueError('compact recent range must cover the Snapshot basis')
+        binds['compact_recent_from'] = recent_from
+        split = ':compact_recent_from'
+    original_history = ',CAST(0 AS decimal(38,6)) AS original_supply_amount' if include_original_supply else ''
+    original_raw = ',original_supply_amount' if include_original_supply else ''
     normal_clause = bind_io_codes("H.io_tcode", io_scope.outbound_codes, binds, prefix="historical_normal_io")
     sql = f"""WITH Raw AS (
 {raw_sql}
@@ -1180,7 +1349,7 @@ def product_statistics_compact_event_stream_sql(
            MAX(H.paid_quantity) AS paid_quantity,
            MAX(H.supply_amount) AS supply_amount
     FROM Raw AS H
-    WHERE H.outbound_date < :basis_from AND H.io_gcode='0012' AND {normal_clause}
+    WHERE H.outbound_date < {split} AND H.io_gcode='0012' AND {normal_clause}
       AND H.outbound_quantity > 0 AND H.outbound_quantity=FLOOR(H.outbound_quantity)
       AND H.outbound_date <> '' AND H.vendor_code <> '' AND H.outbound_seq <> ''
       AND H.product_code <> '' AND H.stock_code <> ''
@@ -1205,13 +1374,13 @@ SELECT CONCAT(basis_month,'01') AS outbound_date,
        CAST('0012' AS varchar(4)) AS io_gcode,CAST('000' AS varchar(3)) AS io_tcode,
        CAST('' AS varchar(100)) AS cost_apply_code,
        CAST(0 AS decimal(38,6)) AS outbound_quantity,
-       paid_quantity,supply_amount,CAST('historical_price' AS varchar(20)) AS stream_row_kind
+       paid_quantity,supply_amount{original_history},CAST('historical_price' AS varchar(20)) AS stream_row_kind
 FROM HistoricalMonthly
 UNION ALL
 SELECT outbound_date,vendor_code,outbound_seq,product_code,stock_code,
-       io_gcode,io_tcode,cost_apply_code,outbound_quantity,paid_quantity,supply_amount,
+       io_gcode,io_tcode,cost_apply_code,outbound_quantity,paid_quantity,supply_amount{original_raw},
        CAST('raw' AS varchar(20)) AS stream_row_kind
-FROM Raw WHERE outbound_date >= :basis_from
+FROM Raw WHERE outbound_date >= {split}
 ORDER BY outbound_date,vendor_code,outbound_seq,io_tcode"""
     return sql, binds
 
@@ -1349,12 +1518,23 @@ def _query_company_chunks(
 
 
 def _stream_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
     if value is None or pd.isna(value):
         return ""
     return str(value).strip()
 
 
 def _stream_decimal(value: Any, *, field: str, nullable: bool = False) -> Decimal | None:
+    # pyodbc decimal(38,6) values already satisfy the canonical scale. Avoid
+    # millions of pandas/str/context conversions without changing rounding.
+    if isinstance(value, Decimal) and value.is_finite():
+        if value.as_tuple().exponent == -6:
+            if value.is_zero():
+                return Decimal("0.000000")
+            if value.adjusted() >= 32:
+                raise SnapshotContractError(f"raw outbound stream {field} exceeds decimal(38,6)")
+            return value
     if value is None or pd.isna(value):
         if nullable:
             return None
@@ -1406,6 +1586,7 @@ def _python_product_statistics_projection_chunks(
     io_scope: SavedIoScope | None = None,
     raw_row_observer: Callable[[Mapping[str, Any]], None] | None = None,
     accepted_event_observer: Callable[[Mapping[str, Any]], None] | None = None,
+    progress_reporter: ProgressReporter | None = None,
 ) -> Iterable[pd.DataFrame]:
     """Convert one ordered raw R120 stream to the legacy 22-column projection."""
     required = {
@@ -1501,10 +1682,14 @@ def _python_product_statistics_projection_chunks(
         normal_exact = {}
         return_exact = {}
 
+    processed_rows = 0
     for chunk in chunks:
         if not isinstance(chunk, pd.DataFrame) or not required.issubset(chunk.columns):
             raise SnapshotContractError("raw outbound event stream columns are invalid")
         for record in chunk.to_dict("records"):
+            if progress_reporter is not None and processed_rows % 50000 == 0:
+                progress_reporter(f"stage=source2_python phase=processing rows={processed_rows}")
+            processed_rows += 1
             if record.get("stream_row_kind") == "historical_price":
                 key = (_stream_text(record.get("product_code")), _stream_text(record.get("outbound_date"))[:6])
                 current = sales_monthly.setdefault(key, [Decimal(0), Decimal(0)])
@@ -1535,7 +1720,7 @@ def _python_product_statistics_projection_chunks(
                 flush_slip()
                 current_slip = slip
                 if len(output_rows) >= max(1, int(output_chunk_rows)):
-                    yield pd.DataFrame.from_records(output_rows, columns=_PRODUCT_STATISTICS_STREAM_COLUMNS)
+                    yield pd.DataFrame(output_rows, columns=_PRODUCT_STATISTICS_STREAM_COLUMNS, dtype=object)
                     output_rows = []
 
             ascii_digits = len(io_tcode) == 3 and io_tcode.isascii() and io_tcode.isdigit()
@@ -1585,7 +1770,7 @@ def _python_product_statistics_projection_chunks(
 
     flush_slip()
     if output_rows:
-        yield pd.DataFrame.from_records(output_rows, columns=_PRODUCT_STATISTICS_STREAM_COLUMNS)
+        yield pd.DataFrame(output_rows, columns=_PRODUCT_STATISTICS_STREAM_COLUMNS, dtype=object)
 
     tail_rows = [projection(row_kind="diagnostics", **diagnostics)]
     latest_prices: dict[str, tuple[str, Decimal, Decimal]] = {}
@@ -1605,7 +1790,7 @@ def _python_product_statistics_projection_chunks(
             stock_code="", return_event_count=event_count, return_quantity=quantity,
             return_supply_amount=supply_amount,
         ))
-    yield pd.DataFrame.from_records(tail_rows, columns=_PRODUCT_STATISTICS_STREAM_COLUMNS)
+    yield pd.DataFrame(tail_rows, columns=_PRODUCT_STATISTICS_STREAM_COLUMNS, dtype=object)
     if metrics is not None:
         total_ms = (time.perf_counter() - started) * 1000
         metrics["python_aggregate_ms"] = round(max(0.0, total_ms - float(metrics.get("fetch_ms") or 0)), 3)
@@ -1888,6 +2073,7 @@ def _aggregate_result(frame: pd.DataFrame) -> tuple[list[dict[str, Any]], dict[s
 
 def _load_approved_monthly_purchase_prices(
     plan: FrequencySnapshotPlan, io_scope: SavedIoScope,
+    *, timeout_seconds: int = 120,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Use only approved, checksum-checked monthly evidence; do not requery ERP."""
     from app.services.monthly_io_components import reconstruct_purchase_prices
@@ -1896,8 +2082,8 @@ def _load_approved_monthly_purchase_prices(
     started = time.perf_counter()
     scope_key = io_scope.fingerprint(plan.profile_fingerprint)
     repository = SqlServerMonthlyIoRepository(
-        lambda: connect_company_analytics_db(plan.company_id, "reader"),
-        lambda: connect_company_analytics_db(plan.company_id, "writer"),
+        lambda: connect_company_analytics_db(plan.company_id, "reader", timeout=max(1, int(timeout_seconds))),
+        lambda: connect_company_analytics_db(plan.company_id, "writer", timeout=max(1, int(timeout_seconds))),
     )
     first_six = _month_start_months_before(plan.basis_from, 3)[:6]
     first_index = int(first_six[:4]) * 12 + int(first_six[4:]) - 1
@@ -1989,6 +2175,42 @@ def _overlay_monthly_purchase_prices(
     return updated
 
 
+def _revision_purchase_prices(plan: FrequencySnapshotPlan, context: Any,
+                              lifecycle_df: pd.DataFrame) -> dict[str, dict[str, Any]]:
+    from app.services.monthly_io_components import reconstruct_purchase_prices
+
+    first_six = _month_start_months_before(plan.basis_from, 3)[:6]
+    codes = tuple(str(value).strip() for value in lifecycle_df.product_code)
+    if set(codes) != {code for code, _ in context.state.products}:
+        raise SnapshotContractError("SOURCE_CHANGED: revision product membership differs from lifecycle")
+    prices = reconstruct_purchase_prices(
+        context.state.facts, three_month_from=plan.basis_from[:6], six_month_from=first_six,
+        basis_month=plan.basis_to[:6], product_codes=codes,
+    )
+    # Keep the existing direct SQL algorithm as the independent price authority.
+    # A revision is never allowed to mask a stale capture or reducer defect.
+    for row in lifecycle_df.itertuples(index=False):
+        actual = getattr(row, "avg_purchase_unit_cost", None)
+        cached = prices.get(str(row.product_code).strip(), {})
+        expected = cached.get("unit_price")
+        actual_missing = actual is None or pd.isna(actual)
+        if (actual_missing != (expected is None)
+                or not actual_missing and Decimal(str(actual)) != expected):
+            raise SnapshotContractError("revision purchase price differs from independent source")
+        if cached:
+            actual_basis = (str(getattr(row, "purchase_price_basis_month", None) or ""),
+                            str(getattr(row, "purchase_price_basis_kind", None) or ""),
+                            int(getattr(row, "excluded_purchase_trade_count", 0) or 0),
+                            Decimal(str(getattr(row, "excluded_purchase_quantity", 0) or 0)),
+                            Decimal(str(getattr(row, "excluded_purchase_amount", 0) or 0)))
+            expected_basis = tuple(cached[key] for key in (
+                "basis_month", "basis_kind", "excluded_trade_count", "excluded_quantity", "excluded_amount",
+            ))
+            if actual_basis != expected_basis:
+                raise SnapshotContractError("revision purchase basis differs from independent source")
+    return prices
+
+
 def _generate_frequency_snapshot_draft_locked(
     *, plan: FrequencySnapshotPlan, created_by: str, timeout_seconds: int = 120,
     query_executor: QueryExecutor | None = None, repository: Any | None = None,
@@ -1997,11 +2219,17 @@ def _generate_frequency_snapshot_draft_locked(
     io_scope: SavedIoScope | None = None, shadow_only: bool = False,
     saved_io_full: bool = False,
     monthly_reuse: bool = True,
+    monthly_revision: Any | None = None,
 ) -> dict[str, Any]:
     actor = str(created_by or "").strip()
     if not actor:
         raise SnapshotContractError("created_by is required")
     use_saved_io = shadow_only or saved_io_full
+    if monthly_revision is not None:
+        if not use_saved_io:
+            raise SnapshotContractError("monthly revision requires Saved I/O")
+        monthly_revision.require_plan(plan, io_scope)
+        monthly_revision.verify_source()
     if use_saved_io:
         if io_scope is None or io_scope.policy_version != FULL_POLICY_VERSION:
             raise SnapshotContractError("saved I/O calculation requires the full saved I/O policy")
@@ -2015,13 +2243,17 @@ def _generate_frequency_snapshot_draft_locked(
     elif io_scope is not None:
         raise SnapshotContractError("saved I/O candidates cannot be written as a Snapshot draft")
     query = query_executor or _query_company_df
-    report = progress_reporter or (lambda _message: None)
+    def report(message: str) -> None:
+        update_generation_progress(message)
+        if progress_reporter is not None:
+            progress_reporter(message)
     evaluation_last_day = date(
         int(plan.evaluation_month[:4]),
         int(plan.evaluation_month[4:]),
         calendar.monthrange(int(plan.evaluation_month[:4]), int(plan.evaluation_month[4:]))[1],
     )
     lifecycle_cutoff = min(evaluation_last_day, kst_today()).strftime("%Y%m%d")
+    lifecycle_cutoff = getattr(monthly_revision, "lifecycle_cutoff", lifecycle_cutoff)
     def load_source2() -> tuple[tuple[Any, ...], dict[str, Any]]:
         aggregate_sql, aggregate_binds = (
             product_statistics_compact_event_stream_sql(plan, io_scope=io_scope)
@@ -2045,10 +2277,12 @@ def _generate_frequency_snapshot_draft_locked(
     monthly_cache_metrics: dict[str, Any] = {"status": "direct", "reused_months": []}
     source2_executor: ThreadPoolExecutor | None = None
     source2_future: Any | None = None
-    if saved_io_full and monthly_reuse and query_executor is None:
+    if saved_io_full and monthly_reuse and query_executor is None and monthly_revision is None:
         source2_executor = ThreadPoolExecutor(max_workers=1)
         source2_future = source2_executor.submit(load_source2)
-        monthly_price_cache, monthly_cache_metrics = _load_approved_monthly_purchase_prices(plan, io_scope)
+        monthly_price_cache, monthly_cache_metrics = _load_approved_monthly_purchase_prices(
+            plan, io_scope, timeout_seconds=timeout_seconds,
+        )
         report(
             "monthly_price_cache status=%s months=%s elapsed_ms=%s" % (
                 monthly_cache_metrics.get("status"),
@@ -2096,6 +2330,19 @@ def _generate_frequency_snapshot_draft_locked(
         raise SnapshotContractError("product lifecycle query returned an invalid shape")
     if use_saved_io and not {"representative_vendor_code", "purchase_cost_apply_code"}.issubset(lifecycle_df.columns):
         raise SnapshotContractError("representative purchase vendor evidence is missing")
+    if monthly_revision is not None:
+        revised_prices = _revision_purchase_prices(plan, monthly_revision, lifecycle_df)
+        source_metrics["monthly_revision"] = {
+            "revision_checksum": monthly_revision.revision_checksum,
+            "effective_checksum": monthly_revision.state.checksum,
+            "cached_product_count": len(revised_prices),
+            "direct_price_exact": "PASS",
+            "approval_dependency": "requires_explicit_revision_approval_workflow",
+        }
+        if not shadow_only:
+            lifecycle_df = lifecycle_df.copy()
+            lifecycle_df["avg_purchase_unit_cost"] = None
+            lifecycle_df = _overlay_monthly_purchase_prices(lifecycle_df, revised_prices)
     if monthly_price_cache:
         lifecycle_df = _overlay_monthly_purchase_prices(lifecycle_df, monthly_price_cache)
     if source2_future is None:
@@ -2134,17 +2381,24 @@ def _generate_frequency_snapshot_draft_locked(
             if use_saved_io else product_statistics_event_stream_sql(plan)
         )
         source2_started = time.perf_counter()
-        source2_frame = query(plan.company_id, aggregate_sql, aggregate_binds, timeout_seconds)
         source2_metrics = {} if use_saved_io else None
-        source2_chunks = (
-            _python_product_statistics_projection_chunks(
-                (source2_frame,), basis_from=plan.basis_from, io_scope=io_scope,
-                metrics=source2_metrics,
-            ) if use_saved_io else (source2_frame,)
-        )
-        monthly_rows, diagnostics, product_day_counts, product_customer_counts, outbound_paid_quantities, return_statistics, sales_prices = _aggregate_product_statistics_event_chunks(
-            source2_chunks,
-        )
+        captured_projection = getattr(monthly_revision, "projection", None) if not shadow_only else None
+        if captured_projection is not None:
+            source2_result = captured_projection
+        else:
+            if hasattr(monthly_revision,"source2_chunks"):
+                raw_chunks = monthly_revision.source2_chunks(plan.company_id,aggregate_sql,aggregate_binds,timeout_seconds)
+            else:
+                source2_frame = query(plan.company_id, aggregate_sql, aggregate_binds, timeout_seconds)
+                raw_chunks = (source2_frame,)
+            source2_chunks = (
+                _python_product_statistics_projection_chunks(
+                    raw_chunks, basis_from=plan.basis_from, io_scope=io_scope,
+                    metrics=source2_metrics, progress_reporter=report,
+                ) if use_saved_io else raw_chunks
+            )
+            source2_result = _aggregate_product_statistics_event_chunks(source2_chunks)
+        monthly_rows, diagnostics, product_day_counts, product_customer_counts, outbound_paid_quantities, return_statistics, sales_prices = source2_result
         source_metrics["source2"] = {
             **(source2_metrics or {}),
             "total_ms": round((time.perf_counter() - source2_started) * 1000, 3),
@@ -2161,6 +2415,23 @@ def _generate_frequency_snapshot_draft_locked(
     outbound_paid_quantities = {code: value for code, value in outbound_paid_quantities.items() if code in product_code_set}
     return_statistics = {code: value for code, value in return_statistics.items() if code in product_code_set}
     sales_prices = {code: value for code, value in sales_prices.items() if code in product_code_set}
+    if monthly_revision is not None:
+        from app.services.monthly_io_components import compare_monthly_r120_projection
+
+        outbound_facts = tuple(
+            fact for fact in monthly_revision.state.facts
+            if fact.source_kind == "R120" and fact.product_code in product_code_set
+            and plan.basis_from[:6] <= fact.basis_month <= plan.basis_to[:6]
+        )
+        check = compare_monthly_r120_projection(
+            outbound_facts,
+            (monthly_rows, diagnostics, product_day_counts, product_customer_counts,
+             outbound_paid_quantities, return_statistics, sales_prices),
+            product_codes=product_code_set,
+        )
+        if check["normal_monthly_mismatch_count"] or check["return_product_mismatch_count"]:
+            raise SnapshotContractError("revision R120 differs from independent source")
+        source_metrics["monthly_revision"]["outbound_exact"] = check
     for price in sales_prices.values():
         price["status"] = _price_status(plan.evaluation_month, price.get("basis_month"))
     first_inbound_months: dict[str, Any] = {}
@@ -2245,6 +2516,8 @@ def _generate_frequency_snapshot_draft_locked(
         plan.stock_mode,
     )
     report("등급 계산 중")
+    if monthly_revision is not None:
+        monthly_revision.verify_source()
     relational_snapshot = build_product_statistics_relational_snapshot_from_aggregates(
         company_id=plan.company_id, evaluation_month=plan.evaluation_month, monthly_rows=monthly_rows,
         product_codes=product_codes, product_day_counts=product_day_counts,
@@ -2256,7 +2529,8 @@ def _generate_frequency_snapshot_draft_locked(
         sales_prices=sales_prices,
         adjustment_only_products=adjustment_only_products,
         profitability_unavailable_products=profitability_unavailable_products,
-        stock_codes=plan.stock_codes, source_watermark=None,
+        stock_codes=plan.stock_codes,
+        source_watermark=monthly_revision.watermark if monthly_revision is not None else None,
         source_watermark_status="unverified", source_diagnostics=diagnostics,
         profile_fingerprint=(selected_io_snapshot_key(plan, io_scope).profile_fingerprint
                              if use_saved_io else plan.profile_fingerprint),
@@ -2334,12 +2608,15 @@ def _generate_frequency_snapshot_draft_locked(
     }
 
 
-def generate_frequency_snapshot_draft(*, plan: FrequencySnapshotPlan, created_by: str, timeout_seconds: int = 120, query_executor: QueryExecutor | None = None, repository: Any | None = None, force: bool = False, progress_reporter: ProgressReporter | None = None, classification_authority_loader: Callable[..., Any] = load_effective_company_classification_authority, saved_io_full: bool = False, monthly_reuse: bool = True) -> dict[str, Any]:
+def generate_frequency_snapshot_draft(*, plan: FrequencySnapshotPlan, created_by: str, timeout_seconds: int = 120, query_executor: QueryExecutor | None = None, repository: Any | None = None, force: bool = False, progress_reporter: ProgressReporter | None = None, classification_authority_loader: Callable[..., Any] = load_effective_company_classification_authority, saved_io_full: bool = False, monthly_reuse: bool = True, monthly_revision: Any | None = None) -> dict[str, Any]:
     """Generate one exact snapshot draft while preventing an overlapping run."""
     require_unified_snapshot_algorithm(plan.evaluation_month, saved_io_full=saved_io_full)
     io_scope = resolve_saved_io_scope(plan.io_gu_codes, confirmed_trade_roles=True) if saved_io_full else None
     key = selected_io_snapshot_key(plan, io_scope) if io_scope is not None else None
-    with frequency_snapshot_generation_guard(plan, key=key):
+    if monthly_revision is not None and hasattr(monthly_revision, "query"):
+        query_executor = monthly_revision.query
+        classification_authority_loader = monthly_revision.classification
+    with frequency_snapshot_generation_guard(plan, key=key,allow_owned_reentry=hasattr(monthly_revision,"query")):
         return _generate_frequency_snapshot_draft_locked(
             plan=plan,
             created_by=created_by,
@@ -2351,6 +2628,7 @@ def generate_frequency_snapshot_draft(*, plan: FrequencySnapshotPlan, created_by
             classification_authority_loader=classification_authority_loader,
             io_scope=io_scope, saved_io_full=saved_io_full,
             monthly_reuse=monthly_reuse,
+            monthly_revision=monthly_revision,
         )
 
 
@@ -2366,16 +2644,18 @@ def calculate_saved_io_three_grades_shadow(
     query_executor: QueryExecutor | None = None, progress_reporter: ProgressReporter | None = None,
     classification_authority_loader: Callable[..., Any] = load_effective_company_classification_authority,
     execute: bool = False,
+    monthly_revision: Any | None = None,
 ) -> dict[str, Any]:
     """Reuse the two-source grade calculation without creating or publishing a Snapshot."""
     if query_executor is None and not execute:
         raise SnapshotContractError("live Saved I/O Shadow requires explicit execution approval")
     io_scope = resolve_saved_io_scope(plan.io_gu_codes, confirmed_trade_roles=True)
     key = selected_io_snapshot_key(plan, io_scope)
-    with frequency_snapshot_generation_guard(plan, key=key):
+    with frequency_snapshot_generation_guard(plan, key=key,allow_owned_reentry=hasattr(monthly_revision,"query")):
         return _generate_frequency_snapshot_draft_locked(
             plan=plan, created_by=created_by, timeout_seconds=timeout_seconds,
             query_executor=query_executor, progress_reporter=progress_reporter,
             classification_authority_loader=classification_authority_loader,
             io_scope=io_scope, shadow_only=True,
+            monthly_revision=monthly_revision,
         )

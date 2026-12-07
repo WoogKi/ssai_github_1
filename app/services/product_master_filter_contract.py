@@ -642,3 +642,18 @@ def append_product_master_filter_clauses(
     if keyword and keyword_expressions:
         clauses.append("(" + " OR ".join(f"{expr} LIKE ?" for expr in keyword_expressions) + ")")
         bind_values.extend([f"%{keyword}%"] * len(keyword_expressions))
+
+
+def bound_product_subset(column, codes, binds):
+    """Optional finite product authority, retaining leading zeros and bound values."""
+    values = tuple(sorted(set(codes)))
+    if not values or len(values) > 500 or any(not isinstance(c, str) or not c.strip() for c in values):
+        raise ValueError("product subset must contain 1..500 nonempty string codes")
+    names = []
+    for index, code in enumerate(values):
+        name = f"product_subset_{index}"
+        if name in binds:
+            raise ValueError("product subset bind collision")
+        binds[name] = code
+        names.append(":" + name)
+    return f"LTRIM(RTRIM({column})) IN ({','.join(names)})"

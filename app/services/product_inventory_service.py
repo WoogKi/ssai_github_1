@@ -3189,6 +3189,22 @@ def _single_descriptor_pair(values: pd.Series) -> tuple[str, str]:
     return next(iter(pairs))
 
 
+def _inventory_activity_mask(grp: pd.DataFrame, *, include_amounts: bool,
+                             perf: Dict[str, Any]) -> pd.Series:
+    columns = ["carry_qty", "now_in_qty", "now_out_qty", "stock_qty"]
+    if include_amounts:
+        columns += ["carry_amt", "in_amt", "out_amt", "stock_amt"]
+    mask = pd.Series(False, index=grp.index)
+    for column in columns:
+        mask |= _to_num(grp[column]).ne(0)
+    before = set(grp["physic_cd"])
+    after = set(grp.loc[mask, "physic_cd"])
+    perf["row_scope"] = dict(measured=True, policy="nonzero_quantity_or_amount" if include_amounts else "nonzero_quantity",
+        products_before_zero_filter=len(before), products_after_zero_filter=len(after),
+        zero_activity_products_excluded=len(before - after), zero_activity_rows_excluded=int((~mask).sum()))
+    return mask
+
+
 def _prepare_grouped_df(
     src_df: pd.DataFrame,
     last_df: pd.DataFrame,
@@ -3328,12 +3344,7 @@ def _prepare_grouped_df(
         current_calc_started = time.perf_counter()
         grp["curr_insu_unit"] = _calc_current_insu_unit(grp, params["date_to"])
         grp["insu_amt"] = _round_money(_to_num(grp["stock_qty"]) * _to_num(grp["curr_insu_unit"]))
-        keep_mask = (
-            (_to_num(grp["carry_qty"]) != 0)
-            | (_to_num(grp["now_in_qty"]) != 0)
-            | (_to_num(grp["now_out_qty"]) != 0)
-            | (_to_num(grp["stock_qty"]) != 0)
-        )
+        keep_mask = _inventory_activity_mask(grp, include_amounts=False, perf=perf)
         result = grp.loc[keep_mask].sort_values(
             ["group_nm", "physic_nm", "physic_cd"],
             ascending=[True, True, True],
@@ -3413,16 +3424,7 @@ def _prepare_grouped_df(
     perf["dc_calc_ms"] = round((time.perf_counter() - dc_calc_started) * 1000, 1)
 
     finalize_started = time.perf_counter()
-    keep_mask = (
-        (_to_num(grp["carry_qty"]) != 0)
-        | (_to_num(grp["now_in_qty"]) != 0)
-        | (_to_num(grp["now_out_qty"]) != 0)
-        | (_to_num(grp["stock_qty"]) != 0)
-        | (_to_num(grp["carry_amt"]) != 0)
-        | (_to_num(grp["in_amt"]) != 0)
-        | (_to_num(grp["out_amt"]) != 0)
-        | (_to_num(grp["stock_amt"]) != 0)
-    )
+    keep_mask = _inventory_activity_mask(grp, include_amounts=True, perf=perf)
     grp = grp.loc[keep_mask].copy()
 
     grp = grp.sort_values(
@@ -4317,6 +4319,11 @@ def get_product_inventory_result(params: Optional[Dict[str, Any]] = None) -> Dic
                 clean_text(perf_meta["frequency_snapshot_prefilter"].get("fallback_reason")),
             )
 
+        meta["inventory_row_scope"] = {
+            **dict(group_perf.get("row_scope") or {"measured": False}),
+            "date_from": date_from, "date_to": date_to, "stock_mode": cfg["stock_mode"],
+            "current_stock_query": bool(cfg.get("current_stock_query")),
+        }
         detail_count = int(meta.get("detail_count", 0) or 0)
 
         if df_display is None or df_display.empty or detail_count <= 0:

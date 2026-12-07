@@ -60,13 +60,10 @@ def _verified_kst_day(value: Any) -> str:
     return verified.astimezone(timezone(timedelta(hours=9))).strftime("%Y%m%d")
 
 
-def _verify_approved_universe_reuse(
+def _prove_approved_universe_membership(
     *, company_id: int, current_rows: pd.DataFrame, existing: dict[str, dict[str, Any]],
     profile_fingerprint: str, scope_fingerprint: str, stock_codes: tuple[str, ...],
-    source_first_dates: Callable[
-        [tuple[str, ...], str, str], dict[str, dict[tuple[str, str], str | None]]
-    ],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, set[str]]]:
     """Prove add-only monthly scope changes without touching approved generations."""
     registration: dict[str, str] = {}
     for row in current_rows.itertuples(index=False):
@@ -123,6 +120,23 @@ def _verify_approved_universe_reuse(
             "fingerprint_match": True,
             "post_verification_candidate_count": len(late_codes),
         }
+    proof["new_product_count"] = len(candidates)
+    return proof, excluded_by_month
+
+
+def _verify_approved_universe_reuse(
+    *, company_id: int, current_rows: pd.DataFrame, existing: dict[str, dict[str, Any]],
+    profile_fingerprint: str, scope_fingerprint: str, stock_codes: tuple[str, ...],
+    source_first_dates: Callable[
+        [tuple[str, ...], str, str], dict[str, dict[tuple[str, str], str | None]]
+    ],
+) -> dict[str, Any]:
+    proof, excluded_by_month = _prove_approved_universe_membership(
+        company_id=company_id, current_rows=current_rows, existing=existing,
+        profile_fingerprint=profile_fingerprint, scope_fingerprint=scope_fingerprint,
+        stock_codes=stock_codes,
+    )
+    candidates = set().union(*excluded_by_month.values()) if excluded_by_month else set()
     if candidates:
         proof["new_product_count"] = len(candidates)
         first_day = f"{min(excluded_by_month)}01"
@@ -256,45 +270,9 @@ def _assert_exact_prices(direct: pd.DataFrame, reconstructed: dict[str, dict[str
 
 def _assert_exact_r120(facts: tuple[MonthlyIoFact, ...], projection: tuple[Any, ...],
                        *, product_codes: set[str] | None = None) -> dict[str, int]:
-    totals: dict[tuple[str, str, str], list[Decimal]] = defaultdict(lambda: [Decimal(0), Decimal(0)])
-    returns: dict[str, list[Decimal]] = defaultdict(lambda: [Decimal(0), Decimal(0), Decimal(0)])
-    for fact in facts:
-        if fact.source_kind != "R120":
-            continue
-        if product_codes is not None and fact.product_code not in product_codes:
-            raise AssertionError("monthly R120 fact escaped the stored product scope")
-        key = (fact.basis_month, fact.product_code, fact.stock_code)
-        totals[key][0] += fact.normal_event_count
-        totals[key][1] += fact.normal_event_quantity
-        returns[fact.product_code][0] += fact.return_event_count
-        returns[fact.product_code][1] += fact.return_quantity
-        returns[fact.product_code][2] += fact.return_supply_amount
-    normal_mismatch = 0
-    direct_keys: set[tuple[str, str, str]] = set()
-    for row in projection[0]:
-        if product_codes is not None and str(row["product_code"]) not in product_codes:
-            continue
-        key = (str(row["month"]), str(row["product_code"]), str(row["stock_code"]))
-        direct_keys.add(key)
-        actual = totals.get(key, [Decimal(0), Decimal(0)])
-        if actual != [Decimal(str(row["occurrence_count"])), Decimal(str(row["outbound_quantity"]))]:
-            normal_mismatch += 1
-    normal_mismatch += sum(1 for key in set(totals) - direct_keys if totals[key] != [Decimal(0), Decimal(0)])
-    return_mismatch = 0
-    direct_returns = {
-        str(product): expected for product, expected in projection[5].items()
-        if product_codes is None or str(product) in product_codes
-    }
-    for product, expected in direct_returns.items():
-        actual = returns.get(product, [Decimal(0), Decimal(0), Decimal(0)])
-        if actual != [Decimal(str(expected["event_count"])), Decimal(str(expected["quantity"])),
-                      Decimal(str(expected["supply_amount"]))]:
-            return_mismatch += 1
-    return_mismatch += sum(1 for product in set(returns) - set(direct_returns)
-                           if returns[product] != [Decimal(0), Decimal(0), Decimal(0)])
-    return {"normal_monthly_mismatch_count": normal_mismatch,
-            "return_product_mismatch_count": return_mismatch,
-            "normal_monthly_group_count": len(direct_keys)}
+    from app.services.monthly_io_components import compare_monthly_r120_projection
+
+    return compare_monthly_r120_projection(facts, projection, product_codes=product_codes)
 
 
 def run(company_id: int, evaluation_month: str, *, apply: bool, timeout: int,
@@ -467,7 +445,8 @@ def run(company_id: int, evaluation_month: str, *, apply: bool, timeout: int,
 def run_incremental(company_id: int, evaluation_month: str, *, apply: bool, plan_only: bool,
                     timeout: int, created_by: str,
                     event_callback: Callable[..., None] | None = None,
-                    evidence_callback: Callable[[MonthlyIoMaterialization], None] | None = None) -> dict[str, Any]:
+                    evidence_callback: Callable[[MonthlyIoMaterialization], None] | None = None,
+                    monthly_revision: Any | None = None) -> dict[str, Any]:
     from app.services.dashboard_inventory_frequency_snapshot_service import _month_start_months_before
 
     scope = resolve_dashboard_profile_stock_scope(company_id=company_id)
@@ -527,6 +506,10 @@ def run_incremental(company_id: int, evaluation_month: str, *, apply: bool, plan
         },
         "erp_select_count": 0, "new_months": {},
     }
+    if monthly_revision is not None and not plan_only:
+        monthly_revision.verify_monthly_reuse(plan, io_scope, existing)
+        result["monthly_revision_checksum"] = monthly_revision.revision_checksum
+        result["reuse_status"] = "revision_pinned_source_verified"
     if plan_only or not missing:
         return result
     if any(month not in purchase_months for month in missing):
@@ -534,8 +517,11 @@ def run_incremental(company_id: int, evaluation_month: str, *, apply: bool, plan
     if apply:
         _require_closed_source_months(tuple(missing), today=date.today())
     product_sql, product_binds = monthly_product_universe_sql(plan, include_add_date=True)
-    master = _query_decimal(company_id, product_sql, product_binds, timeout)
-    result["erp_select_count"] += 1
+    if monthly_revision is not None and hasattr(monthly_revision, "monthly_item"):
+        master = pd.DataFrame({"product_code":[code for code,_ in monthly_revision.state.products]})
+    else:
+        master = _query_decimal(company_id, product_sql, product_binds, timeout)
+        result["erp_select_count"] += 1
     product_codes = tuple(sorted({str(value).strip() for value in master.product_code if str(value).strip()}))
     if not product_codes:
         raise ValueError("stored profile product universe is empty")
@@ -549,17 +535,36 @@ def run_incremental(company_id: int, evaluation_month: str, *, apply: bool, plan
         source_selects += selects
         return found
 
-    universe_proof = _verify_approved_universe_reuse(
-        company_id=company_id, current_rows=master, existing=existing,
-        profile_fingerprint=plan.profile_fingerprint, scope_fingerprint=scope_key,
-        stock_codes=plan.stock_codes, source_first_dates=first_dates,
-    )
+    if monthly_revision is None:
+        universe_proof = _verify_approved_universe_reuse(
+            company_id=company_id, current_rows=master, existing=existing,
+            profile_fingerprint=plan.profile_fingerprint, scope_fingerprint=scope_key,
+            stock_codes=plan.stock_codes, source_first_dates=first_dates,
+        )
+    else:
+        if set(product_codes) != {code for code, _ in monthly_revision.state.products}:
+            raise ValueError("SOURCE_CHANGED: product master differs from the pinned revision")
+        universe_proof = {"changed_months": [], "revision_checksum": monthly_revision.revision_checksum,
+                          "status": "historical_changes_preserved_as_revision_not_rebuilt"}
     universe_proof["historical_source_select_count"] = source_selects
     result["erp_select_count"] += source_selects
     result["product_universe_reuse_proof"] = universe_proof
     if universe_proof["changed_months"]:
         result["reuse_status"] = "approved_with_new_product_source_absence_verified"
     for month in missing:
+        if monthly_revision is not None and hasattr(monthly_revision, "monthly_item"):
+            item = monthly_revision.monthly_item(month)
+            item.validate()
+            if evidence_callback is not None:
+                evidence_callback(item)
+            result["new_months"][month] = dict(status="captured_component_draft_ready",fact_count=len(item.facts),
+                                                checksum=item.checksum,saved=False,empty_source_month=not bool(item.facts))
+            if apply:
+                saved = _save_or_resume_monthly_draft(repository,item,created_by=created_by)
+                result["new_months"][month].update(saved)
+                if event_callback:
+                    event_callback(month,saved["manifest_id"],saved["generation_no"],item.checksum,len(item.facts),"draft")
+            continue
         month_end = f"{month}{calendar.monthrange(int(month[:4]), int(month[4:]))[1]:02d}"
         month_plan = replace(plan, basis_from=f"{month}01", basis_to=month_end,
                              basis_months=(month, month, month))
@@ -589,6 +594,8 @@ def run_incremental(company_id: int, evaluation_month: str, *, apply: bool, plan
             product_codes, plan.stock_codes, tuple(facts),
         )
         item.validate()
+        if monthly_revision is not None:
+            monthly_revision.verify_source()
         if evidence_callback is not None:
             evidence_callback(item)
         result["new_months"][month] = {
@@ -615,7 +622,35 @@ def main() -> int:
     parser.add_argument("--created-by", default=getpass.getuser())
     parser.add_argument("--incremental", action="store_true")
     parser.add_argument("--plan-only", action="store_true")
+    revision_args = parser.add_mutually_exclusive_group()
+    revision_args.add_argument("--with-source-revision", action="store_true")
+    revision_args.add_argument("--with-universe-supplement", action="store_true")
+    revision_args.add_argument("--revision-checksum")
+    parser.add_argument("--change-tracking", action="store_true")
+    parser.add_argument("--ct-bootstrap", action="store_true")
+    parser.add_argument("--common-close", action="store_true", help="Unified new/replacement/reuse close pipeline")
+    parser.add_argument("--close-phase", choices=('initial','second','adjustment'), default='initial')
+    parser.add_argument("--as-of", help="YYYYMMDD fixed close cutoff")
+    parser.add_argument("--source-consistency", choices=('snapshot','serializable'), default='snapshot')
     args = parser.parse_args()
+    if args.common_close:
+        if args.change_tracking or args.ct_bootstrap or args.with_source_revision or args.with_universe_supplement or args.revision_checksum or args.plan_only:
+            parser.error('common close cannot be combined with the legacy capture options')
+        from app.services.monthly_close_engine import run_close
+        from app.services.monthly_io_revision_runtime import company_plan
+        from app.services.sql_server_monthly_close_repository import company_repository
+        try:
+            result, _, _ = run_close(company_plan(args.company_id,args.evaluation_month),
+                as_of=args.as_of or date.today().strftime('%Y%m%d'), actor=args.created_by,
+                phase=args.close_phase,mode=args.source_consistency,timeout=args.timeout_seconds,apply=args.apply,
+                repository=company_repository(args.company_id,args.timeout_seconds))
+            print(json.dumps({'ok':True,**result},ensure_ascii=False,default=str))
+            return 0
+        except Exception as exc:
+            from app.services.dashboard_inventory_frequency_snapshot import SnapshotContractError
+            message = str(exc) if isinstance(exc,(ValueError,SnapshotContractError)) else '월마감 실행 오류: 민감한 DB 상세정보는 출력하지 않습니다.'
+            print(json.dumps({'ok':False,'error_type':type(exc).__name__,'error':message},ensure_ascii=False))
+            return 1
     from app.services.snapshot_operation_history import OperationEvent, record_event, utc_now
     from uuid import uuid4
 
@@ -635,18 +670,41 @@ def main() -> int:
         ))
 
     try:
+        if args.change_tracking and not (args.with_source_revision or args.revision_checksum):
+            parser.error("--change-tracking requires --with-source-revision or --revision-checksum")
+        if args.ct_bootstrap and not (args.change_tracking and args.with_source_revision and args.apply):
+            parser.error("--ct-bootstrap requires --change-tracking --with-source-revision --apply")
         if args.plan_only and not args.incremental:
             parser.error("--plan-only requires --incremental")
+        if (args.with_source_revision or args.with_universe_supplement or args.revision_checksum) and (not args.incremental or args.plan_only):
+            parser.error("source revisions require --incremental and a non-plan-only execution")
         if args.apply and not args.plan_only:
             record_event(OperationEvent(args.company_id, "monthly_build", "source_start", "started",
                                         run_id=run_id, started_at=started_at,
                                         evaluation_month=args.evaluation_month))
         if args.incremental:
-            result = run_incremental(
-                args.company_id, args.evaluation_month, apply=args.apply,
-                plan_only=args.plan_only, timeout=args.timeout_seconds, created_by=args.created_by,
-                event_callback=monthly_event if args.apply and not args.plan_only else None,
-            )
+            if args.with_universe_supplement:
+                from app.services.monthly_io_revision_runtime import company_plan
+                from app.services.monthly_io_universe_supplement import execute
+                result = execute(
+                    company_plan(args.company_id, args.evaluation_month), builder=run_incremental,
+                    apply=args.apply, actor=args.created_by, timeout=args.timeout_seconds,
+                    event_callback=monthly_event if args.apply else None,
+                )
+            elif args.with_source_revision or args.revision_checksum:
+                from app.services.monthly_io_revision_runtime import company_plan, execute_monthly
+                revision_plan = company_plan(args.company_id,args.evaluation_month)
+                result = execute_monthly(revision_plan,builder=run_incremental,apply=args.apply,
+                    actor=args.created_by,checksum=args.revision_checksum,timeout=args.timeout_seconds,
+                    progress=lambda message: print("[snapshot.capture] "+message,flush=True),
+                    **({"change_tracking":True,"ct_bootstrap":args.ct_bootstrap} if args.change_tracking else {}),
+                    event_callback=monthly_event if args.apply else None)
+            else:
+                result = run_incremental(
+                    args.company_id, args.evaluation_month, apply=args.apply,
+                    plan_only=args.plan_only, timeout=args.timeout_seconds, created_by=args.created_by,
+                    event_callback=monthly_event if args.apply and not args.plan_only else None,
+                )
         else:
             result = run(args.company_id, args.evaluation_month, apply=args.apply,
                          timeout=args.timeout_seconds, created_by=args.created_by,

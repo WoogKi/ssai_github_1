@@ -24,7 +24,8 @@ _ORIGIN = {"runtime", "backfill"}
 _KINDS = {"snapshot_generate", "monthly_build", "inspect", "approve_publish", "cleanup"}
 _DETAIL_KEYS = {"stage_timings_ms", "source_call_count", "reused_months", "monthly_manifest_ids",
                 "deleted_snapshot_ids", "deleted_monthly_ids", "no_op", "source_verified",
-                "grade_counts", "approval_reason"}
+                "grade_counts", "approval_reason", "revision_checksum", "close_input_checksum",
+                "close_payload_sha256", "close_payload_bytes", "close_source_epoch"}
 _COLUMNS = (
     "event_key", "company_id", "analytics_target_hash", "run_id", "operation_kind",
     "stage", "result_status", "origin", "operation_date", "started_at", "finished_at",
@@ -112,6 +113,16 @@ def _validated_values(event: OperationEvent, target_hash: str) -> tuple[Any, ...
         reason = event.details["approval_reason"]
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             raise ValueError("invalid operation approval reason")
+    for checksum_key in ('revision_checksum','close_input_checksum','close_payload_sha256','close_source_epoch'):
+        if checksum_key not in event.details:
+            continue
+        revision = event.details[checksum_key]
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", revision):
+            raise ValueError("invalid operation revision checksum")
+    if 'close_payload_bytes' in event.details:
+        size=event.details['close_payload_bytes']
+        if type(size) is not int or size<=0 or size>2147483647:
+            raise ValueError('invalid close input byte count')
     if any(not isinstance(value, (str, int, float, bool, list, tuple, dict, type(None)))
            for value in event.details.values()):
         raise ValueError("unsupported operation detail value")

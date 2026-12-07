@@ -13,10 +13,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.services.ssai_analytics_snapshot_migration import (  # noqa: E402
-    MIGRATIONS,
     SnapshotMigrationError,
     apply_snapshot_migrations,
     inspect_snapshot_schema,
+    snapshot_migrations,
 )
 
 
@@ -61,7 +61,11 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true", help="Apply schema migrations")
     parser.add_argument("--inspect", action="store_true", help="Read schema and smoke row counts")
     parser.add_argument("--applied-by", default="", help="Non-secret migration actor label")
+    parser.add_argument("--include-monthly-revisions", action="store_true", help="Include additive Migration 012")
+    parser.add_argument("--include-common-close", action="store_true", help="Include additive Migration 013 (explicit apply only)")
     args = parser.parse_args()
+    migrations = snapshot_migrations(include_monthly_revisions=args.include_monthly_revisions,
+                                     include_common_close=args.include_common_close)
 
     try:
         target = _target_summary(args.company_id)
@@ -75,6 +79,26 @@ def main() -> int:
             conn = connect_company_analytics_db(args.company_id, "migration")
             try:
                 result.update(inspect_snapshot_schema(conn))
+                if args.include_monthly_revisions or args.include_common_close:
+                    from app.services.monthly_io_revision_migration import MONTHLY_IO_REVISION_MIGRATIONS
+                    expected = MONTHLY_IO_REVISION_MIGRATIONS[0]
+                    row = conn.cursor().execute(
+                        "SELECT migration_checksum FROM snapshot.schema_migrations WHERE migration_id=?",
+                        expected.migration_id).fetchone()
+                    required = {"monthly_io_revision","monthly_io_revision_change","monthly_io_revision_approval"}
+                    result["monthly_revision_schema_ready"] = bool(row and str(row[0]) == expected.checksum
+                        and required.issubset(set(result.get("tables") or ())))
+                if args.include_common_close:
+                    from app.services.monthly_close_migration import MONTHLY_CLOSE_MIGRATIONS
+                    expected = MONTHLY_CLOSE_MIGRATIONS[0]
+                    row = conn.cursor().execute(
+                        'SELECT migration_checksum FROM snapshot.schema_migrations WHERE migration_id=?',
+                        expected.migration_id).fetchone()
+                    required = ('monthly_close_input','monthly_close_month','monthly_close_approval')
+                    present = all(conn.cursor().execute(
+                        "SELECT OBJECT_ID(?, 'U')",'snapshot.'+name).fetchone()[0] is not None
+                        for name in required)
+                    result['common_close_schema_ready'] = bool(row and str(row[0])==expected.checksum and present)
             finally:
                 conn.close()
         except Exception as exc:
@@ -93,7 +117,7 @@ def main() -> int:
                     **target,
                     "migrations": [
                         {"migration_id": item.migration_id, "checksum": item.checksum}
-                        for item in MIGRATIONS
+                        for item in migrations
                     ],
                 },
                 ensure_ascii=False,
@@ -107,7 +131,7 @@ def main() -> int:
     try:
         conn = connect_company_analytics_db(args.company_id, "migration")
         try:
-            result["migration"] = apply_snapshot_migrations(conn, applied_by=actor)
+            result["migration"] = apply_snapshot_migrations(conn, applied_by=actor, migrations=migrations)
         finally:
             conn.close()
     except Exception as exc:

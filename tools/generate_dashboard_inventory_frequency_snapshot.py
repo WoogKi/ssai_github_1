@@ -93,10 +93,24 @@ def main() -> int:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--saved-io-full", action="store_true", help="company-profile saved-I/O contract")
     parser.add_argument("--direct-price-baseline", action="store_true", help="Exact comparison only: bypass approved monthly price reuse")
+    revisions = parser.add_mutually_exclusive_group()
+    revisions.add_argument("--with-source-revision", action="store_true")
+    revisions.add_argument("--revision-checksum")
+    parser.add_argument("--change-tracking", action="store_true")
+    parser.add_argument("--ct-bootstrap", action="store_true")
+    parser.add_argument("--lock-status",action="store_true",help="Inspect local lock ownership without removing it")
     args = parser.parse_args()
+    if args.change_tracking and not (args.with_source_revision or args.revision_checksum):
+        parser.error("--change-tracking requires --with-source-revision or --revision-checksum")
+    if args.ct_bootstrap and not (args.change_tracking and args.with_source_revision and args.apply):
+        parser.error("--ct-bootstrap requires --change-tracking --with-source-revision --apply")
+    if args.lock_status and args.apply:
+        parser.error("--lock-status cannot be combined with --apply")
 
     if args.direct_price_baseline and not args.saved_io_full:
         parser.error("--direct-price-baseline requires --saved-io-full")
+    if (args.with_source_revision or args.revision_checksum) and (not args.saved_io_full or args.direct_price_baseline):
+        parser.error("source revisions require --saved-io-full and cannot use --direct-price-baseline")
 
     if args.saved_io_full and (args.force or not args.dashboard_profile):
         parser.error("--saved-io-full requires --dashboard-profile and no --force")
@@ -177,6 +191,12 @@ def main() -> int:
             return 1
         output["product_scope"]["profile_fingerprint"] = selected_io_snapshot_key(plan, io_scope).profile_fingerprint
     if not args.apply:
+        if args.lock_status:
+            from app.services.dashboard_inventory_frequency_snapshot_service import inspect_frequency_generation_lock
+            key = selected_io_snapshot_key(plan,io_scope) if args.saved_io_full else None
+            output["generation_lock"] = inspect_frequency_generation_lock(plan,key=key)
+        output["source_revision"] = {"requested": bool(args.with_source_revision or args.revision_checksum),
+                                     "migration": "012_monthly_io_revision_v1", "source_capture_executed":False}
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
 
@@ -185,15 +205,21 @@ def main() -> int:
                                 run_id=run_id, started_at=started_at,
                                 evaluation_month=args.evaluation_month))
     try:
-        result = generate_frequency_snapshot_draft(
-            plan=plan,
-            created_by=actor,
-            timeout_seconds=max(1, int(args.timeout_seconds)),
-            force=bool(args.force),
-            progress_reporter=lambda message: print(f"[진행] {message}", flush=True),
-            saved_io_full=bool(args.saved_io_full),
-            monthly_reuse=not bool(args.direct_price_baseline),
-        )
+        if args.with_source_revision or args.revision_checksum:
+            from app.services.monthly_io_revision_runtime import execute_snapshot
+            result,output["source_revision"] = execute_snapshot(plan,actor=actor,checksum=args.revision_checksum,
+                timeout=args.timeout_seconds,progress=lambda message: print("[snapshot.capture] "+message,flush=True),
+                **({"change_tracking":True,"ct_bootstrap":args.ct_bootstrap} if args.change_tracking else {}))
+        else:
+            result = generate_frequency_snapshot_draft(
+                plan=plan,
+                created_by=actor,
+                timeout_seconds=max(1, int(args.timeout_seconds)),
+                force=bool(args.force),
+                progress_reporter=lambda message: print(f"[진행] {message}", flush=True),
+                saved_io_full=bool(args.saved_io_full),
+                monthly_reuse=not bool(args.direct_price_baseline),
+            )
         relational_snapshot = result["relational_snapshot"]
         draft = result["draft"]
         grade_counts: dict[str, int] = {}

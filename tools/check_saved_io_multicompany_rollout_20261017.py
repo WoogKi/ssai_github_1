@@ -145,6 +145,7 @@ def test_approval_preflight_uses_selected_company_profile() -> None:
         company_id=4, contract_version="2.1", stock_code=["00001"],
         evaluation_month="202610", expected_profile_fingerprint=key.profile_fingerprint,
         saved_io_full=True, expected_checksum="0" * 64, generation=1,
+        approve=False,
     )
 
     class Repository:

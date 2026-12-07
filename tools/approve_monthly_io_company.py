@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -35,6 +36,8 @@ def _approve_verified_item(
     approved_by: str, approval_reason: str, source_select_count: int,
     evaluation_month: str, repo: SqlServerMonthlyIoRepository,
     target_hasher: Callable[[int], str],
+    revision_checksum: str | None = None,
+    close_input_checksum: str | None = None,
 ) -> None:
     now = utc_now()
     event = OperationEvent(
@@ -48,8 +51,11 @@ def _approve_verified_item(
         exact_status="passed", whole_checksum=item.checksum,
         approved_by=approved_by, approval_status="approved",
         details={"source_call_count": source_select_count,
-                 "source_verified": True, "approval_reason": approval_reason.strip()},
+                 "source_verified": True, "approval_reason": approval_reason.strip(),
+                 **({"revision_checksum":revision_checksum} if revision_checksum else {})},
     )
+    if close_input_checksum:
+        event = replace(event, details={**event.details, 'close_input_checksum':close_input_checksum})
     approved = repo.approve_checked(
         item, generation_no, expected_checksum=item.checksum,
         approved_by=approved_by, approval_reason=approval_reason,
@@ -73,6 +79,7 @@ def inspect_or_approve_month(
     evidence_builder: Callable[..., dict[str, Any]] = run_incremental,
     scope_loader: Callable[..., Any] = resolve_dashboard_profile_stock_scope,
     target_hasher: Callable[[int], str] = analytics_target_hash,
+    revision_context: Any | None = None,
 ) -> dict[str, Any]:
     if company_id <= 0 or manifest_id <= 0 or generation_no <= 0 or not 1 <= timeout <= 120:
         raise ValueError("invalid monthly approval identity or timeout")
@@ -100,6 +107,11 @@ def inspect_or_approve_month(
     )
     args = dict(company_id=company_id, evaluation_month=evaluation_month,
                 timeout=timeout, created_by=approved_by)
+    revision_metrics = None
+    if revision_context is not None:
+        from app.services.monthly_io_revision_runtime import assert_current_capture
+        revision_metrics = assert_current_capture(plan,revision_context,timeout=timeout)
+        args["monthly_revision"] = revision_context
     preparation = evidence_builder(**args, apply=False, plan_only=True)
     if tuple(preparation["missing_months"]) != (basis_month,):
         raise ValueError("exactly one unapproved final month is required")
@@ -126,10 +138,11 @@ def inspect_or_approve_month(
         "basis_month": basis_month, "manifest_id": manifest_id,
         "generation_no": generation_no, "checksum": item.checksum,
         "product_count": len(item.product_codes), "fact_count": len(item.facts),
-        "source_select_count": fresh["erp_select_count"],
+        "source_select_count": fresh["erp_select_count"] + (revision_metrics["erp_source_select_count"] if revision_metrics else 0),
         "r110_exact": "fresh_source_matches_stored_facts",
         "r120_exact": "direct_projection_and_stored_facts_match",
         "status": "inspected_draft",
+        **({"revision_checksum":revision_context.revision_checksum} if revision_context is not None else {}),
     }
     if not approve:
         return result
@@ -139,8 +152,9 @@ def inspect_or_approve_month(
     _approve_verified_item(
         item=item, manifest_id=manifest_id, generation_no=generation_no,
         approved_by=approved_by, approval_reason=approval_reason,
-        source_select_count=fresh["erp_select_count"], evaluation_month=evaluation_month,
+        source_select_count=result["source_select_count"], evaluation_month=evaluation_month,
         repo=repo, target_hasher=target_hasher,
+        revision_checksum=revision_context.revision_checksum if revision_context is not None else None,
     )
     result["status"] = "published_approved"
     return result
@@ -243,6 +257,43 @@ def inspect_or_approve_initial_months(
             "r120_exact": fresh["r120_exact"], "months": results}
 
 
+def inspect_common_month(*, company_id, evaluation_month, basis_month, manifest_id, generation_no,
+                         expected_checksum, input_checksum, approved_by, approval_reason, approve=False,
+                         timeout=120, close_repository=None, repository=None):
+    from app.services.monthly_close_engine import reduce_inputs
+    from app.services.monthly_io_revision_runtime import company_plan
+    from app.services.sql_server_monthly_close_repository import company_repository
+    plan = company_plan(company_id, evaluation_month)
+    _require_closed_source_months((basis_month,), today=date.today())
+    if basis_month != plan.basis_to[:6] or not approved_by.strip() or not approval_reason.strip():
+        raise ValueError('invalid common close monthly approval scope')
+    close_repo = close_repository or company_repository(company_id, timeout)
+    context = close_repo.load(input_checksum)
+    context.require_plan(plan, resolve_saved_io_scope(plan.io_gu_codes, confirmed_trade_roles=True))
+    independent, exact = reduce_inputs(json.loads(context._json), plan)
+    if independent.checksum != context.checksum:
+        raise ValueError('common close independent component Exact differs')
+    item = independent.monthly_item(basis_month)
+    if item.checksum != expected_checksum:
+        raise ValueError('common close monthly expected checksum mismatch')
+    repo = repository or SqlServerMonthlyIoRepository(close_repo.read, close_repo.write)
+    stored = repo.read_generation(item, generation_no)
+    if (stored.manifest_id != manifest_id or stored.materialization.checksum != item.checksum
+            or stored.materialization.product_universe_fingerprint != item.product_universe_fingerprint
+            or (stored.status,stored.approval_status) != ('draft','pending')):
+        raise ValueError('common close monthly Draft identity differs')
+    result = {'status':'inspected_draft','company_id':company_id,'basis_month':basis_month,
+        'manifest_id':manifest_id,'generation_no':generation_no,'checksum':item.checksum,
+        'close_input_checksum':input_checksum,'exact':exact}
+    if approve:
+        _approve_verified_item(item=item,manifest_id=manifest_id,generation_no=generation_no,
+            approved_by=approved_by,approval_reason=approval_reason,source_select_count=0,
+            evaluation_month=evaluation_month,repo=repo,target_hasher=analytics_target_hash,
+            close_input_checksum=input_checksum)
+        result['status']='published_approved'
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--company-id", type=int, required=True)
@@ -256,8 +307,23 @@ def main() -> int:
     parser.add_argument("--approval-reason", required=True)
     parser.add_argument("--approve", action="store_true")
     parser.add_argument("--timeout-seconds", type=int, default=120)
+    parser.add_argument("--revision-checksum")
+    parser.add_argument("--close-input-checksum")
     args = parser.parse_args()
+    if args.close_input_checksum:
+        if args.revision_checksum or args.initial_batch_file or any(v is None for v in
+                (args.basis_month,args.manifest_id,args.generation,args.expected_checksum)):
+            parser.error('common close requires a single pinned monthly identity, without legacy revision flags')
+        result = inspect_common_month(company_id=args.company_id,evaluation_month=args.evaluation_month,
+            basis_month=args.basis_month,manifest_id=args.manifest_id,generation_no=args.generation,
+            expected_checksum=args.expected_checksum,input_checksum=args.close_input_checksum,
+            approved_by=args.approved_by,approval_reason=args.approval_reason,approve=args.approve,
+            timeout=args.timeout_seconds)
+        print(json.dumps(result,ensure_ascii=False,sort_keys=True))
+        return 0
     if args.initial_batch_file:
+        if args.revision_checksum:
+            parser.error("initial full build cannot use a source revision")
         if any(value is not None for value in (args.basis_month, args.manifest_id,
                                                 args.generation, args.expected_checksum)):
             parser.error("initial batch and single-month identity are mutually exclusive")
@@ -279,12 +345,18 @@ def main() -> int:
         if any(value is None for value in (args.basis_month, args.manifest_id,
                                            args.generation, args.expected_checksum)):
             parser.error("single-month approval requires month, manifest, generation and checksum")
+        revision_context = None
+        if args.revision_checksum:
+            from app.services.monthly_io_revision_runtime import company_plan, load_context
+            revision_context = load_context(company_plan(args.company_id,args.evaluation_month),
+                                             args.revision_checksum,timeout=args.timeout_seconds)
         result = inspect_or_approve_month(
             company_id=args.company_id, evaluation_month=args.evaluation_month,
             basis_month=args.basis_month, manifest_id=args.manifest_id,
             generation_no=args.generation, expected_checksum=args.expected_checksum,
             approved_by=args.approved_by, approval_reason=args.approval_reason,
             approve=args.approve, timeout=args.timeout_seconds,
+            revision_context=revision_context,
         )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0

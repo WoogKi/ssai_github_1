@@ -729,6 +729,7 @@ def product_lifecycle_sql(
     cached_purchase_manifest_ids: Iterable[int] = (),
     cached_purchase_company_id: int | None = None,
     precomputed_purchase_prices: bool = False,
+    transaction_summary_json: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Read profile-scoped lifecycle and product-universe evidence once."""
     cutoff = str(cutoff_date or "").strip()
@@ -1175,6 +1176,38 @@ OUTER APPLY (
             "       PP.basis_month AS purchase_price_basis_month"
         )
         price_join = "LEFT JOIN LatestPurchasePrice AS PP ON PP.product_code=P.product_code AND PP.price_rank=1"
+    if transaction_summary_json is not None:
+        if not (snapshot_projection_only and average_purchase_price and not include_first_outbound):
+            raise SnapshotContractError("CT lifecycle replay requires the Saved I/O v3 projection")
+        binds["ct_lifecycle"] = transaction_summary_json
+        # Only product/monthly-stock authority is live here. Transaction inputs
+        # are fixed, per-product aggregates from the immutable CT capture.
+        cached_sql = f"""WITH ProductUniverse AS (
+    SELECT LTRIM(RTRIM(P.Rd04_Physic_Cd)) AS product_code,
+           CONCAT(LTRIM(RTRIM(P.Rd04_Physic_Group_Gcode)),':',LTRIM(RTRIM(P.Rd04_Physic_Group))) product_group_key,
+           CONCAT(LTRIM(RTRIM(P.Rd04_Physic_Di_Gcode)),':',LTRIM(RTRIM(P.Rd04_Physic_Di))) product_di_key,
+           CONCAT(LTRIM(RTRIM(P.Rd04_Physic_Tax_Gcode)),':',LTRIM(RTRIM(P.Rd04_Physic_Tax))) product_class_key
+    FROM dbo.Rddbc040 P WHERE P.Rd04_Physic_Cd <> '' {product_filter_sql}
+), Captured AS (
+    SELECT * FROM OPENJSON(:ct_lifecycle) WITH (
+      product_code varchar(128),first_normal_inbound_month char(6),basis_inbound_present int,
+      current_detail_quantity decimal(38,6),representative_vendor_code varchar(128),
+      avg_purchase_unit_cost decimal(38,10),purchase_price_basis_month char(6),
+      purchase_price_basis_kind varchar(16),excluded_purchase_trade_count bigint,
+      excluded_purchase_quantity decimal(38,6),excluded_purchase_amount decimal(38,6),
+      original_purchase_quantity decimal(38,6),original_purchase_amount decimal(38,6),
+      purchase_center_price decimal(28,6))
+){monthly_stock_cte}
+SELECT P.product_code,P.product_group_key,P.product_di_key,P.product_class_key,
+       C.first_normal_inbound_month,
+       CASE WHEN COALESCE(S.stock_quantity,0)+COALESCE(C.current_detail_quantity,0)<>0 THEN 1 ELSE 0 END current_stock_present,
+       C.basis_inbound_present,C.representative_vendor_code,CAST(NULL AS varchar(20)) purchase_cost_apply_code,
+       C.excluded_purchase_trade_count,C.excluded_purchase_quantity,C.excluded_purchase_amount,
+       C.original_purchase_quantity,C.original_purchase_amount,C.purchase_center_price,
+       C.purchase_price_basis_kind,C.avg_purchase_unit_cost,C.purchase_price_basis_month
+FROM ProductUniverse P LEFT JOIN Captured C ON C.product_code=P.product_code
+{monthly_stock_join} ORDER BY P.product_code"""
+        return cached_sql, binds
     sql = f"""
 WITH ProductUniverse AS (
     SELECT LTRIM(RTRIM(P.Rd04_Physic_Cd)) AS product_code,

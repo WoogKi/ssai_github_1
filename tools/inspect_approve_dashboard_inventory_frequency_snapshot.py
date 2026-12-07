@@ -218,10 +218,34 @@ def run_approval_workflow(args: argparse.Namespace, repository: Any,
         action=lambda: repository.inspect_generation(key, args.generation),
     )
     authority = _inspection_authority(inspection)
+    native = getattr(inspection, "relational_snapshot", None)
+    watermark = (getattr(native, "source_watermark", None)
+                 or (authority or {}).get("source_watermark") or "")
+    revision_proof = None
+    if str(watermark).startswith('monthly-close-v1:'):
+        if not getattr(args,'saved_io_full',False):
+            raise ValueError('common close Snapshot requires Saved IO dependency verification')
+        from app.services.monthly_close_engine import inspect_close_snapshot
+        revision_proof = _stage(timings,'common_close_fixed_source_exact',generation_no=args.generation,
+            checksum=expected_checksum,action=lambda: inspect_close_snapshot(plan,watermark,expected_checksum,
+                timeout=getattr(args,'timeout_seconds',120)))
+    if str(watermark).startswith("monthly-revision-v1:") and not getattr(args,"saved_io_full",False):
+        raise ValueError("revision-pinned Snapshot requires dependency-aware fresh Exact approval; legacy approval is blocked")
     if inspection.status == "corrupt" or authority is None:
         raise ValueError(f"snapshot inspection failed: {inspection.status}: {inspection.reason}")
     if inspection.checksum.lower() != expected_checksum:
         raise ValueError("expected checksum does not match inspected generation")
+    if str(watermark).startswith("monthly-revision-v1:"):
+        from app.services.monthly_io_revision_runtime import fresh_exact, load_context
+        from app.services.sql_server_monthly_io_revision_repository import revision_pin
+
+        pin = revision_pin(watermark)
+        context = load_context(plan,pin[0],timeout=getattr(args,"timeout_seconds",120))
+        if context.state.checksum != pin[1]:
+            raise ValueError("revision effective checksum differs from the Snapshot pin")
+        revision_proof = _stage(timings,"revision_fresh_source_exact",generation_no=args.generation,
+            checksum=expected_checksum,action=lambda: fresh_exact(plan,context,expected_checksum,
+                timeout=getattr(args,"timeout_seconds",120),progress=lambda message: print("[snapshot.exact] "+message,flush=True)))
     verification = _stage(
         timings,
         "pre_approval_verification",
@@ -230,6 +254,8 @@ def run_approval_workflow(args: argparse.Namespace, repository: Any,
         action=lambda: _verify_expected(authority, args),
     )
     output = _output(inspection, verification)
+    if revision_proof is not None:
+        output["revision_exact"] = revision_proof
     preserved = None
     if args.preserve_generation:
         preserved = _stage(
@@ -269,6 +295,7 @@ def run_approval_workflow(args: argparse.Namespace, repository: Any,
             approved_by=args.approved_by,
             approval_reason=args.approval_reason,
             **({"saved_io_verified": True} if getattr(args, "saved_io_full", False) else {}),
+            **({"revision_proof":revision_proof} if revision_proof is not None else {}),
         ),
     )
     if approval_committed is not None:
@@ -312,6 +339,8 @@ def run_approval_workflow(args: argparse.Namespace, repository: Any,
         ):
             raise ValueError("preserved generation changed during approval")
     final_output = _output(post, post_verification)
+    if revision_proof is not None:
+        final_output["revision_exact"] = revision_proof
     if preserved_after is not None:
         final_output["preserved_generation"] = {
             "generation_no": preserved_after.generation_no,
@@ -349,6 +378,7 @@ def main() -> int:
     parser.add_argument("--approve", action="store_true")
     parser.add_argument("--approved-by", default="")
     parser.add_argument("--approval-reason", default="")
+    parser.add_argument("--timeout-seconds",type=int,default=120)
     args = parser.parse_args()
     from app.services.snapshot_operation_history import OperationEvent, record_event, utc_now
     from uuid import uuid4

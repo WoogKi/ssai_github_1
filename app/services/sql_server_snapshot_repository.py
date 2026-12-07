@@ -520,6 +520,7 @@ class SqlServerSnapshotRepository:
         approved_by: str,
         approval_reason: str,
         saved_io_verified: bool = False,
+        revision_proof: dict[str, Any] | None = None,
     ) -> SnapshotPublishResult:
         checksum = str(expected_checksum or "").strip().lower()
         if len(checksum) != 64 or any(ch not in "0123456789abcdef" for ch in checksum):
@@ -531,6 +532,7 @@ class SqlServerSnapshotRepository:
             approval_reason=approval_reason,
             expected_checksum=checksum,
             saved_io_verified=saved_io_verified,
+            revision_proof=revision_proof,
         )
 
     def _approve(
@@ -542,6 +544,7 @@ class SqlServerSnapshotRepository:
         approval_reason: str,
         expected_checksum: str,
         saved_io_verified: bool = False,
+        revision_proof: dict[str, Any] | None = None,
     ) -> SnapshotPublishResult:
         if key.algorithm_version in {SAVED_IO_FULL_SHADOW_ALGORITHM_VERSION, SAVED_IO_CONTRACT_ALGORITHM_VERSION, SAVED_IO_FUTURE_PROFIT_ALGORITHM_VERSION, SAVED_IO_AVG_PURCHASE_ALGORITHM_VERSION} and not saved_io_verified:
             raise SnapshotContractError("candidate Saved I/O prices cannot be approved")
@@ -603,6 +606,13 @@ class SqlServerSnapshotRepository:
                     raise ValueError("manifest and payload checksum do not match")
                 self._validate_payload(payload, key)
             manifest_id = int(row[0])
+            from app.services.sql_server_monthly_io_revision_repository import record_snapshot_approval
+
+            watermark = snapshot.source_watermark if representation in {
+                RELATIONAL_FREQUENCY_REPRESENTATION, EXTENDED_RELATIONAL_FREQUENCY_REPRESENTATION,
+            } else payload.get("source_watermark")
+            record_snapshot_approval(cursor,key,manifest_id,int(generation_no),str(row[3]),
+                                     watermark,revision_proof,actor,reason)
             cursor.execute(
                 """
                 /* snapshot.approve.supersede */
@@ -963,7 +973,7 @@ class SqlServerSnapshotRepository:
                 SELECT TOP 1 m.manifest_id, m.generation_no, m.checksum, m.item_count,
                        m.storage_representation,
                        CASE WHEN EXISTS (SELECT 1 FROM snapshot.payload p WHERE p.manifest_id=m.manifest_id)
-                            THEN 1 ELSE 0 END AS payload_exists
+                            THEN 1 ELSE 0 END AS payload_exists, m.source_watermark
                 FROM snapshot.manifest m
                 WHERE m.company_id=? AND m.snapshot_type=? AND m.evaluation_month=?
                   AND m.scope_fingerprint=? AND m.schema_version=? AND m.algorithm_version=?
@@ -978,6 +988,9 @@ class SqlServerSnapshotRepository:
                 unavailable = self._unavailable_status(cursor, key)
                 return FrequencyProjectionReadResult(status=unavailable.status, reason=unavailable.reason)
             manifest_id, generation_no, checksum, item_count, representation, payload_exists = int(manifest[0]), int(manifest[1]), str(manifest[2]), int(manifest[3]), str(manifest[4] or ""), bool(manifest[5])
+            if len(manifest) > 6:
+                from app.services.sql_server_monthly_io_revision_repository import verify_snapshot_dependency
+                verify_snapshot_dependency(cursor,key,manifest_id,generation_no,checksum,manifest[6])
             if representation not in {
                 "legacy_json_v1", RELATIONAL_FREQUENCY_REPRESENTATION,
                 EXTENDED_RELATIONAL_FREQUENCY_REPRESENTATION,
@@ -1208,7 +1221,7 @@ class SqlServerSnapshotRepository:
             representation_cursor = representation_conn.cursor()
             profile_clause, profile_values = _profile_clause(key)
             representation_row = representation_cursor.execute(
-                f"""SELECT TOP 1 manifest_id, generation_no, checksum, approval_status, approved_at, approved_by, approval_reason, storage_representation
+                f"""SELECT TOP 1 manifest_id, generation_no, checksum, approval_status, approved_at, approved_by, approval_reason, storage_representation, source_watermark
                    FROM snapshot.manifest
                    WHERE company_id=? AND snapshot_type=? AND evaluation_month=?
                      AND scope_fingerprint=? AND schema_version=? AND algorithm_version=?
@@ -1222,6 +1235,10 @@ class SqlServerSnapshotRepository:
                 RELATIONAL_FREQUENCY_REPRESENTATION,
                 EXTENDED_RELATIONAL_FREQUENCY_REPRESENTATION,
             }:
+                if len(representation_row) > 8:
+                    from app.services.sql_server_monthly_io_revision_repository import verify_snapshot_dependency
+                    verify_snapshot_dependency(representation_cursor,key,int(representation_row[0]),
+                                               int(representation_row[1]),str(representation_row[2]),representation_row[8])
                 return SnapshotReadResult(
                     status=SNAPSHOT_STATUS_READY, manifest_id=int(representation_row[0]), generation_no=int(representation_row[1]),
                     checksum=str(representation_row[2]), approval_status=str(representation_row[3]), approved_at=str(representation_row[4] or ""),

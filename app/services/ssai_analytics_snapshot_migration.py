@@ -848,6 +848,17 @@ MIGRATIONS = (
 )
 
 
+def snapshot_migrations(*, include_monthly_revisions: bool = False,
+                        include_common_close: bool = False) -> tuple[SnapshotMigration, ...]:
+    if not include_monthly_revisions and not include_common_close:
+        return MIGRATIONS
+    from app.services.monthly_io_revision_migration import MONTHLY_IO_REVISION_MIGRATIONS
+    if include_common_close:
+        from app.services.monthly_close_migration import MONTHLY_CLOSE_MIGRATIONS
+        return MIGRATIONS + MONTHLY_IO_REVISION_MIGRATIONS + MONTHLY_CLOSE_MIGRATIONS
+    return MIGRATIONS + MONTHLY_IO_REVISION_MIGRATIONS
+
+
 def configure_migration_session(cursor: Any) -> dict[str, int]:
     """Set and prove the session options required by filtered-index DDL."""
     cursor.execute(MIGRATION_SESSION_SET_SQL)
