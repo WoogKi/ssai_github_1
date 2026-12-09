@@ -41,9 +41,12 @@ def full_source(mode):
 SCRIPT='''
 import json
 from decimal import Decimal
+import time
 import streamlit as st
 from tools.check_order_excel_button import full_source
 from app.ui import chat_middleware as chat
+from app.services import order_vendor_recalculation as vendor
+from app.services.business_calendar_service import kst_today
 mode=st.selectbox('시험', ['general288','hospital275','general3','hospital3','preview','partial','expired','foreign','large','unbound','noexport'],key='qa_mode')
 quantity=st.number_input('최종 수량',min_value=0,value=17,step=1)
 st.session_state['current_room']='room'
@@ -53,8 +56,16 @@ action='병원발주계산' if mode.startswith('hospital') else '발주 계산'
 display=frame.head(30).copy() if mode in ('preview','partial') else frame.copy()
 stored=frame.head(50).copy() if mode=='partial' else frame
 meta=dict(table_key='table',user_id='42',company_id=3,room_id='room',row_count_total=len(frame),
+          order_query_scope={'company_id':3,'user_id':'42','epoch':7},
           download_row_count=len(frame),download_column_count=len(frame.columns),
           download_columns=list(frame.columns),hospital_order_calculation=mode.startswith('hospital'))
+token='fixture-'+mode
+scope=meta['order_query_scope']
+meta[vendor.TOKEN]=token
+st.session_state[vendor.CACHE]={token:dict(owner=('42','3','room'), table_key='table', query_scope=scope,
+    sources={'erp_order_recheck':(time.monotonic(), {}, {}),
+             'input_order_date':'2026-01-01' if st.session_state.get('qa_past') else kst_today().isoformat()})}
+st.session_state[vendor.LATEST]=token if not st.session_state.get('qa_historical') else 'newer'
 item=dict(action=action,table_key='table',meta=meta,df=display if mode!='expired' else None)
 owner=dict(user_id='42',company_id='4' if mode=='foreign' else '3',room_id='room',
            action=action,table_key='table',rows=len(stored),columns=list(stored))
@@ -86,6 +97,8 @@ class OrderButton(TestCase):
         self.stack.enter_context(patch.object(chat,'_get_sims_download_lazy_threshold_rows',side_effect=self.threshold))
         self.stack.enter_context(patch.object(chat,'_get_sims_excel_eager_max_cells',return_value=10**9))
         self.stack.enter_context(patch.object(ui,'query_scope',side_effect=self.scope))
+        self.guard=self.stack.enter_context(patch.object(ui,'verify_erp_open_orders'))
+        self.stack.enter_context(patch('app.services.erp_table_query_service.query_scope', side_effect=self.scope))
 
     @staticmethod
     def threshold():
@@ -93,7 +106,7 @@ class OrderButton(TestCase):
 
     @staticmethod
     def scope(*args,**kwargs):
-        if chat.st.session_state.get('qa_mode')=='noexport':
+        if chat.st.session_state.get('qa_mode')=='noexport' and (kwargs.get('export') or args and args[0]=='EXPORT_EXCEL'):
             raise PermissionError('EXPORT_EXCEL denied')
         return dict(company_id=3,user_id='42',epoch=7)
 
@@ -106,9 +119,15 @@ class OrderButton(TestCase):
                 app.session_state['__sims_download_bytes::qa']=None
                 app.session_state['__sims_download_ready::qa']=False
             app.selectbox[0].set_value(mode).run()
+        self.prepare(app)
         self.assertFalse(list(app.exception),list(app.exception))
         self.calculation.assert_not_called()
         return app
+
+    def prepare(self,app):
+        button=next((b for b in app.button if b.label=='미입고 확인 및 ERP 등록자료 준비'),None)
+        if button:
+            button.click().run()
 
     def labels(self,app):
         return [b.proto.label for b in app.get('download_button')]
@@ -177,6 +196,8 @@ class OrderButton(TestCase):
         before=self.artifact(app).data
         app.number_input[0].set_value(19).run()
         self.assertFalse(list(app.exception),list(app.exception))
+        self.assertNotIn('ERP 발주등록 Excel 다운로드',self.labels(app))
+        self.prepare(app)
         rows=self.verify_excel(app,288)
         self.assertEqual(rows[1][4],19)
         self.assertNotEqual(self.artifact(app).data,before)
@@ -210,9 +231,28 @@ class OrderButton(TestCase):
                     artifact=SimpleNamespace(data=b'legacy-file',mime=mime,filename='legacy',members=('old.xlsx',)))
                 app.run()
                 self.assertFalse(list(app.exception),list(app.exception))
+                self.prepare(app)
                 self.verify_excel(app,288)
                 self.assertEqual(len(self.artifact(app).members),2)
                 self.all_buttons(app)
+
+    def test_latest_source_and_live_open_orders_are_required(self):
+        app=AppTest.from_string(SCRIPT,default_timeout=30).run()
+        self.guard.assert_not_called()
+        self.guard.side_effect=ValueError('계산 이후 ERP 미입고가 달라진 제품 1개가 있습니다. 다시 계산하세요.')
+        self.prepare(app)
+        self.guard.assert_called_once()
+        self.assertNotIn('ERP 발주등록 Excel 다운로드',self.labels(app))
+        self.assertTrue(any('다시 계산' in x.value for x in app.warning))
+        app.session_state['qa_historical']=True
+        app.run()
+        self.assertFalse(any(b.label=='미입고 확인 및 ERP 등록자료 준비' for b in app.button))
+        self.assertIn('EXCEL 저장',self.labels(app))
+        app.session_state['qa_historical']=False
+        app.session_state['qa_past']=True
+        app.run()
+        self.assertFalse(any(b.label=='미입고 확인 및 ERP 등록자료 준비' for b in app.button))
+        self.assertIn('EXCEL 저장',self.labels(app))
 
 
 if __name__=='__main__':

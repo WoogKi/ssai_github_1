@@ -1041,6 +1041,7 @@ def try_handle_goods_nlq(
         barcode = _clean_goods_token(m.group(1) or "")
 
     ven_nm_kw = _extract_vendor_keyword(manager_residual)
+    order_vendor_nm_kw = _extract_labeled_keyword(manager_residual, r'발주처(?:명)?(?!코드|담당자)')
 
     group_name_kw = _extract_labeled_keyword(t, _GROUP_LABEL_PATTERNS)
     di_name_kw = _extract_labeled_keyword(t, _DI_LABEL_PATTERNS)
@@ -1060,7 +1061,7 @@ def try_handle_goods_nlq(
 
     if (
         physic_cd or insu_cd or barcode
-        or ven_nm_kw or maker_manager_nm_kw or order_vendor_manager_nm_kw
+        or ven_nm_kw or order_vendor_nm_kw or maker_manager_nm_kw or order_vendor_manager_nm_kw
         or group_name_kw or di_name_kw or physic_gu_name_kw
         or product_prescription_semantic or product_di_semantic_group
         or add_user_nm_kw or add_date_from or add_date_to
@@ -1075,7 +1076,7 @@ def try_handle_goods_nlq(
 
 
     if not any([
-        physic_cd, insu_cd, barcode, ven_nm_kw, maker_manager_nm_kw, order_vendor_manager_nm_kw, keyword,
+        physic_cd, insu_cd, barcode, ven_nm_kw, order_vendor_nm_kw, maker_manager_nm_kw, order_vendor_manager_nm_kw, keyword,
         group_name_kw, di_name_kw, physic_gu_name_kw,
         add_user_nm_kw, add_date_from, add_date_to,
         mod_user_nm_kw, mod_date_from, mod_date_to,
@@ -1166,7 +1167,10 @@ def try_handle_goods_nlq(
         unit_price_kw=unit_price_kw,
         final_price_date_kw=final_price_date_kw,
     )
-    if physic_cd and len(physic_cd) <= 6 and not (maker_manager_nm_kw or order_vendor_manager_nm_kw):
+    if order_vendor_nm_kw:
+        params_out['발주처'] = order_vendor_nm_kw
+        query_summary = (query_summary + ' | ' if query_summary else '') + '발주처 ' + order_vendor_nm_kw
+    if physic_cd and len(physic_cd) <= 6 and not (maker_manager_nm_kw or order_vendor_manager_nm_kw or order_vendor_nm_kw):
         df = get_goods_detail_full(physic_cd=physic_cd)
         if df is None:
             df = pd.DataFrame()
@@ -1209,6 +1213,7 @@ def try_handle_goods_nlq(
         insu_cd=insu_cd,
         barcode=barcode,
         ven_nm_kw=ven_nm_kw,
+        order_vendor_nm_kw=order_vendor_nm_kw,
         maker_manager_nm_kw=maker_manager_nm_kw,
         order_vendor_manager_nm_kw=order_vendor_manager_nm_kw,
         group_name_kw=group_name_kw,

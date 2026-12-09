@@ -7235,6 +7235,15 @@ def _try_handle_io_nlq(
     params = dict(parsed.get("params") or {})
     if not action:
         return False
+    if action == "발주 계산" and params.get("_ambiguous_order_type"):
+        message = parsed["condition_hint"]
+        push_sims_result_to_chat({
+            "final": True, "type": "text", "title": "발주 유형 확인", "action": action,
+            "params": {}, "data": message, "message": message,
+            "meta": {"nlq": True, "nlq_query": txt, "result_status": "input_required",
+                     "service_call_skipped": True, "source_call_count": 0},
+        }, action)
+        return True
     if parsed.get("scope_bound"):
         # Never run a scoped plan through the generic service/view retry path.
         owned = _registered_detail_request(txt, session_state, room)

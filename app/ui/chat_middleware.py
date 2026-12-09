@@ -417,16 +417,28 @@ def _apply_sims_excel_number_formats(writer: Any, df: pd.DataFrame, sheet_name: 
         from numbers import Number
         from decimal import Decimal
         from openpyxl.styles import Alignment
+        from app.ui.order_calculation_presentation import quantity_text, LABELS, INTEGER_COLUMNS
         sheet = writer.sheets[sheet_name]
         for row in sheet.iter_rows(min_row=2):
             for cell in row:
                 label = str(df.columns[cell.column - 1])
+                key = next((key for key, value in LABELS.items() if value == label), label)
                 if isinstance(cell.value, (Number, Decimal)) and not isinstance(cell.value, bool):
-                    cell.number_format = '#,##0.##;[Red]-#,##0.##'
+                    display_value = Decimal(str(cell.value))
+                    suffix = ''
                     if label in ('추세증감률', '수요조정률'):
-                        cell.number_format = '0.##"%";[Red]-0.##"%"'
-                    elif label == '추정손익률':
-                        cell.number_format = '0.##%;[Red]-0.##%'
+                        suffix = '"%"'
+                    elif label in ('추정손익률', '추세계산 증감률', '추세계산 수요조정률'):
+                        display_value *= 100
+                        suffix = '%'
+                    pattern = '0.##' if '.' in quantity_text(display_value) else '0'
+                    if suffix:
+                        pattern = '0.00'
+                    elif key in INTEGER_COLUMNS:
+                        pattern = '0'
+                    if not suffix:
+                        pattern = '#,##' + pattern
+                    cell.number_format = f'{pattern}{suffix};[Red]-{pattern}{suffix}'
                     cell.alignment = Alignment(horizontal='right')
                 elif '코드' in label:
                     cell.number_format = '@'
@@ -4098,6 +4110,8 @@ def _build_sims_analysis_context_from_df(
         "analysis_target": "latest_sims_result_only",
         "analysis_key": str(uuid.uuid4()),
         "action": action,
+        "order_query_scope": meta.get('order_query_scope'),
+        "source_room_id": meta.get('source_room_id'),
         "params": safe_params,
         "row_count": analysis_row_count,
         "display_row_count": display_row_count,
@@ -4183,7 +4197,7 @@ def _build_full_source_analysis_ctx(
             "analysis_type", "query_summary", "condition", "amount_label",
             "amount_priority", "flow", "business_terms", "table_key",
             "source_table_key", "current_table_followup", "ledger_summary", "balance_facts", "turnover_facts",
-            "query_scope", "source_room_id",
+            "query_scope", "order_query_scope", "source_room_id",
         ) if key in meta
     }
     clean_meta.update(
@@ -4494,7 +4508,7 @@ def _build_sims_context_from_result(
     base_df = result.get("df")
     if not isinstance(base_df, pd.DataFrame):
         base_df = df_llm
-    if action_name == "병원발주계산" and isinstance(base_df, pd.DataFrame):
+    if action_name in ("병원발주계산", "발주 계산") and isinstance(base_df, pd.DataFrame):
         # pandas propagates/deep-copies large edit/reference attrs on every analysis slice.
         base_df = pd.DataFrame(base_df, copy=False)
 
@@ -4819,10 +4833,13 @@ def _make_table_downloads(df: pd.DataFrame) -> Tuple[io.BytesIO, io.BytesIO]:
         if resolve_sims_numeric_display_kind(col) == "fixed2":
             excel_df[col] = excel_df[col].map(lambda value: None if pd.isna(value) else _sanitize_excel_value(value))
     with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
+        from app.ui.order_calculation_presentation import write_order_excel_if_any
         if not write_hospital_excel_if_any(
             writer, excel_df, sanitize=_sanitize_dataframe_for_excel,
             format_sheet=_apply_sims_excel_number_formats,
-        ) and not _write_supplier_stock_shortage_excel_if_any(writer, excel_df):
+        ) and not _write_supplier_stock_shortage_excel_if_any(writer, excel_df) and not write_order_excel_if_any(
+            writer, excel_df, sanitize=_sanitize_dataframe_for_excel, format_sheet=_apply_sims_excel_number_formats,
+        ):
             excel_df = _sanitize_dataframe_for_excel(excel_df)
             excel_df.to_excel(writer, index=False, sheet_name="SIMS")
             _apply_sims_excel_number_formats(writer, excel_df, "SIMS")
@@ -5086,6 +5103,9 @@ def _stash_sims_export_provenance(
             )
             return
         store[table_key] = provenance
+        if meta.get("order_vendor_recalculation_token"):
+            from app.services.order_vendor_recalculation import bind_table
+            bind_table(meta, provenance)
     except Exception:
         log.warning("[chat.download.provenance] export provenance cache failed")
 
@@ -6532,10 +6552,13 @@ def _render_sims_result_actions_lazy(
             from app.ui.hospital_order_calculation_display import write_hospital_excel_if_any
             bio = io.BytesIO()
             with pd.ExcelWriter(bio, engine="openpyxl") as writer:
+                from app.ui.order_calculation_presentation import write_order_excel_if_any
                 if not write_hospital_excel_if_any(
                     writer, download_df, sanitize=_sanitize_dataframe_for_excel,
                     format_sheet=_apply_sims_excel_number_formats,
-                ) and not _write_supplier_stock_shortage_excel_if_any(writer, download_df):
+                ) and not _write_supplier_stock_shortage_excel_if_any(writer, download_df) and not write_order_excel_if_any(
+                    writer, download_df, sanitize=_sanitize_dataframe_for_excel, format_sheet=_apply_sims_excel_number_formats,
+                ):
                     excel_download_df = _sanitize_dataframe_for_excel(download_df)
                     for col in (clicked_meta or {}).get("exact_columns", ()):
                         if col in download_df:
@@ -10118,7 +10141,8 @@ def _build_sims_result_header_view(
         if hospital:
             display = safe_meta.get("order_display_conditions") or {}
             order_cards = [
-                (count_label, safe_meta.get("parent_product_count"), "건", None),
+                ("조회 부모" if 'positive_parent_count' in safe_meta else count_label,
+                 safe_meta.get("parent_product_count"), "건", None),
                 ("재고위치", display.get("stock_location"), "", None),
                 ("단가적용처", display.get("cost_application"), "", None),
                 ("재고적용처", display.get("stock_application"), "", None),
@@ -10128,6 +10152,7 @@ def _build_sims_result_header_view(
         else:
             order_cards = [
                 (count_label, full_rows, "건", None),
+                ("재고위치", (safe_meta.get('order_display_conditions') or {}).get('stock_location'), "", None),
                 ("화면", display_rows, "건", None),
                 ("적용 필요", metrics.get("needed_days"), "영업일", None),
                 ("입고예정", f"최근 {metrics['inbound_business_days']}" if metrics.get("inbound_business_days") else None, "영업일", None),
@@ -10142,6 +10167,28 @@ def _build_sims_result_header_view(
                 compact_lines.append(
                     f"발주대상 외 당월 출고 급증 확인 {spike_count:,}건은 제외됐습니다. 조회구분 '확인 필요'에서 확인하세요."
                 )
+        if (hospital and 'positive_parent_count' in safe_meta) or (not hospital and 'actual_quantity_total' in safe_meta):
+            from app.ui.order_calculation_presentation import quantity_text
+            order_cards = [card for card in order_cards if card[0] != '재고위치']
+            where = (safe_meta.get('order_display_conditions') or {}).get('stock_location_details')
+            if where:
+                compact_lines.append('재고위치: ' + where)
+            if hospital:
+                compact_lines.append(
+                    f"발주해당 부모 {safe_meta['positive_parent_count']:,}개 · 양수 배분 "
+                    f"{safe_meta['positive_allocation_count']:,}행 · 사용자확인 {safe_meta['parent_review_count']:,}개"
+                    f" · 실제 발주수량 {quantity_text(safe_meta['allocation_quantity'])}")
+            else:
+                counts = safe_meta.get('order_filter_diagnostics') or {}
+                compact_lines.append(
+                    f"추천 양수 {counts.get('positive_count', 0):,}건 중 확인 필요 "
+                    f"{counts.get('positive_review_count', 0):,}건 (단위 미확정 {counts.get('positive_unit_missing', 0):,}, "
+                    f"금액 미확정 {counts.get('positive_amount_missing', 0):,}) · 추천 없는 사용자확인 "
+                    f"{counts.get('review_reference_count', 0):,}건 · 실제 발주수량 {quantity_text(safe_meta['actual_quantity_total'])}")
+        changes = safe_meta.get('vendor_change_counts')
+        if changes:
+            compact_lines.append('실제 적용 완료: ' + safe_meta['actual_vendor_basis'] + ' · 제품 기준 변경: ' +
+                                 ' / '.join(f'{label} {count:,}개' for label, count in changes.items()))
 
     result_time_text = _sims_result_datetime_text(item, safe_meta)
     nlq_query = str(
@@ -10160,9 +10207,10 @@ def _build_sims_result_header_view(
     _sims_detail_add(details, "조회시각", result_time_text)
     _sims_detail_add(details, "응답완료", response_timing)
     _sims_detail_add(details, "전체 조회조건", full_condition)
-    if safe_meta.get("hospital_order_calculation"):
+    if safe_meta.get("hospital_order_calculation") or safe_meta.get("order_calculation_editable"):
         _sims_detail_add(details, "적용 재고위치코드", (safe_meta.get("order_display_conditions") or {}).get("stock_location_codes"))
         _sims_detail_add(details, "적용 재고위치", (safe_meta.get("order_display_conditions") or {}).get("stock_location_details"))
+        _sims_detail_add(details, "재고위치 조건 출처", (safe_meta.get('order_display_conditions') or {}).get('stock_location_source'))
         _sims_detail_add(details, "배분 재고적용처", (safe_meta.get("order_display_conditions") or {}).get("stock_application_details") or "전체")
     if safe_meta.get("order_calculation_editable"):
         _sims_detail_add(details, "계산기준", safe_meta.get("calculation_basis"))
@@ -10204,6 +10252,7 @@ def _build_sims_result_header_view(
         "download_rows": download_rows,
         "followup_available": followup_available,
         "hospital_order_calculation": bool(safe_meta.get("hospital_order_calculation")),
+        "expired": expired,
     }
 
 
@@ -10222,7 +10271,7 @@ def _render_sims_result_header_view(view: Dict[str, Any]) -> None:
                 for label, value, unit, decimals in view["order_cards"]:
                     with st.container(width=190, border=False):
                         _chat_metric_card(label, value, unit, decimals=decimals,
-                                          text_only=bool(view.get("hospital_order_calculation") and
+                                          text_only=bool(view.get("order_condition_cards") and
                                                          label in {"재고위치", "단가적용처", "재고적용처"}))
         for line in lines[1:]:
             st.caption(line)
@@ -10233,7 +10282,7 @@ def _render_sims_result_header_view(view: Dict[str, Any]) -> None:
     if line2:
         st.caption(line2)
     details = [str(x).strip() for x in ((view or {}).get("details") or []) if str(x).strip()]
-    if details:
+    if details and (not view.get('order_condition_cards') or view.get('expired')):
         with st.expander("상세 조회정보", expanded=False):
             st.markdown("\n".join(details))
 
@@ -10742,7 +10791,7 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
             if bool(meta.get("current_table_followup")):
                 # ??? ???? ?? compact header? ????.
                 pass
-            elif meta.get("order_calculation_editable"):
+            elif meta.get("order_calculation_editable") or meta.get('hospital_order_calculation'):
                 # The compact common header owns the complete order summary.
                 pass
             elif _chat_is_analysis_payload(item, meta, title):
@@ -11633,6 +11682,16 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
             if text_to_show in {"해당 자료 없습니다.", "해당 자료가 없습니다.", "조회 결과가 없습니다."}:
                 text_to_show = "해당 조회조건의 자료가 없습니다."
             st.info(text_to_show or "해당 조회조건의 자료가 없습니다.")
+            if (meta.get('hospital_reference_only') and item.get('action') == '병원발주계산'
+                    and meta.get('result_status') == 'no_data'):
+                from app.services.order_vendor_recalculation import hospital_zero_references
+                from app.ui.hospital_order_calculation_display import render_reference_table
+                counts = meta.get('order_reference_counts') or {}
+                for name, label in (('hospital_zero', '병원발주 참고표'), ('excluded', '재고위치 제외 제품')):
+                    if count := counts.get(name, 0):
+                        render_reference_table(lambda window, group=name: hospital_zero_references(meta, window, name=group),
+                                               f'{label} {count:,}개', f'hospital_zero::{uid2}::{name}', meta,
+                                               hospital=True, record_count=count)
             return
 
         # type이 달라도 message가 있으면 안내 메시지로 렌더

@@ -169,10 +169,14 @@ def _looks_vendor_master_query(text: str) -> bool:
     # 거래처 마스터 속성어
     return any(w in t for w in _VENDOR_MASTER_ATTR_WORDS)
 
+def normalize_order_calculation_intent(text: str) -> str:
+    return re.sub(r"(?<!\S)병워(?=(?:별)?\s*발주\s*계산)", "병원", text)
+
+
 def _norm(text: str) -> str:
     normalized = re.sub(r"\s+", " ", str(text or "")).strip()
     # 입고/매입 조회 action의 단일 빈출 오타만 action 판정 전에 보정한다.
-    return normalized.replace("메입", "매입")
+    return normalize_order_calculation_intent(normalized.replace("메입", "매입"))
 
 
 def unregistered_io_status_phrase(text: str) -> str:

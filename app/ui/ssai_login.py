@@ -174,6 +174,7 @@ def _clear_company_dependent_state() -> None:
     # SIMS 현재표 / 분석 컨텍스트 / 다운로드 캐시 정리
     keys_to_clear = [
         '__order_vendor_recalculation',
+        '__order_erp_latest_calculation',
         "__sims_context",
         "__sims_context_text",
         "__sims_context_note",

@@ -30,6 +30,7 @@ def test_snapshot_request():
         "stock_cd_list": ["00001", "00901"],
         "_order_stock_scope_resolved": True,
         "_order_stock_scope_policy": "saved",
+        "_order_stock_display_names": {"00001": "테스트 본사", "00901": "테스트 오토"},
     }
     scope = SimpleNamespace(
         stock_codes=["00001", "00901"],
@@ -49,8 +50,10 @@ def test_snapshot_request():
          patch.object(frequency, "resolve_dashboard_profile_stock_scope", return_value=scope), \
          patch.object(calendar, "next_business_day_on_or_after", return_value=SimpleNamespace(
              status="ready", effective_date="20261023")), \
+         patch.object(module, "_master", return_value=pd.DataFrame()) as master, \
          patch.object(module, "resolve_saved_io_scope", return_value=object()):
         result = module.load_sources(dict(params))
+    master.assert_called_once()
     assert result["snapshot"]["meta"]["snapshot_status"] == "ready"
     assert set(params).difference(seen) == {"date_from", "date_to", "month_from", "month_to"}
     assert seen["evaluation_month"] == "202610"
@@ -79,7 +82,8 @@ def test_after_snapshot():
     from tools.check_order_calculation_contract import fixture
 
     params, sources = fixture()
-    sources["suppliers"]["recent_inbound_vendor_staff_name"] = "테스트담당자"
+    sources["suppliers"]["master_order_staff_name"] = "테스트담당자"
+    sources["suppliers"]["recent_inbound_vendor_staff_name"] = "대표매입처의 다른 담당자"
     with patch.object(module, "get_current_company_id", return_value=params["company_id"]), \
          patch.object(module, "write_manual_validation_evidence", return_value=None):
         result = module.get_order_calculation_result(

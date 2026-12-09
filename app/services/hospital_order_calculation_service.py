@@ -13,7 +13,7 @@ import pandas as pd
 from app.db.mssql_client import get_current_company_id, query_to_df, read_only_request
 from app.services import order_calculation_service as base
 from app.services.erp_table_query_service import registered_query_limits
-from app.services.order_calculation_contract import amounts
+from app.services.order_calculation_contract import amounts_for_row
 from app.services.saved_io_scope import resolve_saved_io_scope
 
 ACTION = "병원발주계산"
@@ -207,7 +207,9 @@ def _allocation_groups(master: pd.DataFrame, selected, previous: dict, placed: d
 
 def allocate(parents: pd.DataFrame, *, company: int, master: pd.DataFrame,
              sales: pd.DataFrame, orders: pd.DataFrame, contracts: dict,
-             selected=(), limit: int = 100000) -> pd.DataFrame:
+             selected=(), limit: int = 100000, price_book=None) -> pd.DataFrame:
+    if parents.attrs.get('procurement_policy_version') and price_book is None:
+        raise AllocationError('병원별 가격 원천이 없어 부모 단가로 대체하지 않았습니다.')
     required = set(base.ROW_KEY) | {"실제 발주수량", "발주단가"}
     if not required.issubset(parents) or parents.duplicated(list(base.ROW_KEY)).any():
         raise AllocationError("제품별 원계산 식별키가 누락되거나 중복되었습니다.")
@@ -234,6 +236,8 @@ def allocate(parents: pd.DataFrame, *, company: int, master: pd.DataFrame,
     residual_templates = {}
     for row_number, parent in enumerate(parents.to_dict("records"), start=1):
         product = _text(parent["제품코드"])
+        if parent.get('발주대상') is False:
+            continue
         if product not in eligible:
             continue
         if parent.get("계산상태") == "수요/재고 사용자확인":
@@ -260,9 +264,15 @@ def allocate(parents: pd.DataFrame, *, company: int, master: pd.DataFrame,
                     raise AllocationError("유효한 양수 계약단가가 아닙니다.")
             last = previous.get((product, code), Decimal(0))
             current = placed.get((product, code), Decimal(0))
+            price_evidence = {}
+            policy_source = ''
+            if price_book is not None and not group.get('historical'):
+                from app.services.order_procurement_policy import select_price
+                resolved_price, policy_source, price_evidence = select_price(price_book, product, _text(parent['발주처코드']), group['cost_apply'])
+            else:
+                resolved_price = None if group.get('historical') else (price if price is not None else fallback)
             details[code] = {"last": last, "current": current, "need": last - current,
-                             "contract": price, "price": None if group.get('historical') else
-                             (price if price is not None else fallback),
+                             "contract": price, "price": resolved_price, 'price_evidence':price_evidence, 'policy_source':policy_source,
                              "allocated": Decimal(0), "residual": Decimal(0)}
         priority = sorted((c for c in details if groups[c]["selected"] and (selected or c != residual)),
                           key=lambda c: ("재고적용" in groups[c]["name"],
@@ -293,11 +303,14 @@ def allocate(parents: pd.DataFrame, *, company: int, master: pd.DataFrame,
                         "선택외 잔여배정": not group["selected"] and code == residual,
                         "발주단가": detail["price"],
                         "단가출처": "과거 기발주 참고" if group.get('historical') else
-                        ("계약단가" if detail["contract"] is not None else "기존 발주 계산 단가"),
+                        (detail['policy_source'] or ("계약단가" if detail["contract"] is not None else "기존 발주 계산 단가")),
                         "단가판정": "해당없음" if group.get('historical') else
                         ("미확정" if detail["price"] is None else "확정"),
                         "배분정책": SCOPED_POLICY if selected else POLICY})
-            row.update(amounts(detail["allocated"], detail["price"]))
+            row.update(detail['price_evidence'])
+            if detail['price'] is not None and (detail['price_evidence'].get('단가금액계약') == '미확정' or detail['price_evidence'].get('과세구분') == '미확정'):
+                row['단가판정'] = '단가확정·금액 세금근거 확인 필요'
+            row.update(amounts_for_row(detail['allocated'], row))
             if code == residual and not selected:
                 residual_templates[product] = row.copy()
             if detail["allocated"] == 0 and detail["need"] >= 0 and not (total == 0 and code == residual):
@@ -454,7 +467,7 @@ def build_aggregate_queries(params: dict, products: list[str], reference: date, 
 
 
 def load_allocation_sources(params: dict, parents: pd.DataFrame, reference: date, selected,
-                            *, master: pd.DataFrame | None = None) -> dict:
+                            *, master: pd.DataFrame | None = None, price_seed=None) -> dict:
     company = _company(params.get("company_id"))
     started = time.perf_counter()
     master = load_master(company) if master is None else master
@@ -483,6 +496,8 @@ def load_allocation_sources(params: dict, parents: pd.DataFrame, reference: date
         orderable_products = set()
         for row_number, parent in enumerate(parents.to_dict('records'), start=1):
             value = parent['실제 발주수량']
+            if parent.get('발주대상') is False:
+                continue
             if parent.get('계산상태') == '수요/재고 사용자확인' and (value is None or value is pd.NA):
                 continue
             quantity = _parent_quantity(value, row_number)
@@ -495,24 +510,33 @@ def load_allocation_sources(params: dict, parents: pd.DataFrame, reference: date
         by_cost: dict[str, set[str]] = (
             {groups[residual]['cost_apply']: set(orderable_products)} if orderable_products else {})
         for product, group in previous.keys() | placed.keys():
-            if (product in orderable_products and group in groups and
-                    previous.get((product, group), 0) - placed.get((product, group), 0) > 0):
+            if (product in orderable_products and group in groups and not groups[group].get('historical') and
+                    (parents.attrs.get('procurement_policy_version') or
+                     previous.get((product, group), 0) - placed.get((product, group), 0) > 0)):
                 by_cost.setdefault(groups[group]['cost_apply'], set()).add(product)
+        policy_book = None
         contracts = {}
         contract_rows = 0
-        for cost, codes in sorted(by_cost.items()):
-            frame = _load_contract_products(company, cost, codes, reference, limits)
-            contract_rows += len(frame)
-            if contract_rows > limits.export_limit_rows:
-                raise AllocationError("계약단가 원천의 완전성/누적 안전 한도를 확인해야 합니다.")
-            contracts.update(base._contract_purchase_price_map(frame))
+        required={(p,cost) for cost,codes in by_cost.items() for p in codes}
+        if parents.attrs.get('procurement_policy_version'):
+            from app.services.order_procurement_policy import hospital_book
+            policy_book = hospital_book(params, required, parents, reference, seed=price_seed)
+            contracts = policy_book['contracts']
+            contract_rows = len(policy_book['contract_records'])
+        else:
+            for cost, codes in sorted(by_cost.items()):
+                frame = _load_contract_products(company, cost, codes, reference, limits)
+                contract_rows += len(frame)
+                if contract_rows > limits.export_limit_rows:
+                    raise AllocationError("계약단가 원천의 완전성/누적 안전 한도를 확인해야 합니다.")
+                contracts.update(base._contract_purchase_price_map(frame))
     logging.getLogger('ssai').info(
         '[hospital.perf] company_id=%s stage=source_load sql_ms=%.1f validation_ms=%.1f total_ms=%.1f '
         'parent_products=%s orderable_products=%s cost_groups=%s contract_rows=%s',
         company, query_ms, validated_ms - query_ms, (time.perf_counter() - started) * 1000,
         len(products), len(orderable_products), len(by_cost), contract_rows)
     _company(company)
-    return {"master": master, "sales": frames[0], "orders": frames[1], "contracts": contracts,
+    return {"master": master, "sales": frames[0], "orders": frames[1], "contracts": contracts, 'price_book':policy_book,
             "contract_scope": {(product, cost) for cost, codes in by_cost.items() for product in codes},
             "audit": {"sales_rows": int(frames[0].source_rows.sum()),
                       "order_rows": int(frames[1].source_rows.sum()),
@@ -547,12 +571,18 @@ def complete_allocation_contracts(data, parents, params, reference, selected):
     placed = _totals(data['orders'], products, data['master'], source='orders')
     groups, residual, _, _ = _allocation_groups(data['master'], selected, previous, placed)
     orderable = {_text(r['제품코드']) for r in parents.to_dict('records')
-                 if r.get('계산상태') != '수요/재고 사용자확인' and
+                 if r.get('발주대상') is not False and r.get('계산상태') != '수요/재고 사용자확인' and
                  base.decimal_or_none(r['실제 발주수량']) is not None and r['실제 발주수량'] > 0}
     required = {(product, groups[residual]['cost_apply']) for product in orderable}
     for product, group in previous.keys() | placed.keys():
-        if product in orderable and group in groups and previous.get((product, group), 0) - placed.get((product, group), 0) > 0:
+        if (product in orderable and group in groups and not groups[group].get('historical') and
+                (parents.attrs.get('procurement_policy_version') or
+                 previous.get((product, group), 0) - placed.get((product, group), 0) > 0)):
             required.add((product, groups[group]['cost_apply']))
+    if parents.attrs.get('procurement_policy_version'):
+        from app.services.order_procurement_policy import hospital_book
+        book=hospital_book(params,required,parents,reference,seed=data.get('price_book'))
+        return {**data,'contracts':book['contracts'],'contract_scope':required,'price_book':book}
     known = set(data.get('contract_scope', ()))
     missing = required - known
     by_cost = {}
@@ -606,6 +636,32 @@ def load_parent_sources(params: dict) -> dict:
     if isinstance(sources.get('pending'), pd.DataFrame):
         sources['pending'].attrs['application_scope'] = 'all_applications'
     return sources
+
+
+def _no_allocations(q, parent_payload, parent_sources, references, parent_rows, selected, *, unallocated=Decimal(0)):
+    review = sum(row.get('계산상태') == '수요/재고 사용자확인' for row in parent_rows)
+    message = '계산이 완료되었습니다. 추가 발주 대상 0건 · 실제 배분 0행.'
+    if review:
+        message += f' 사용자 확인 제품 {review:,}개는 참고표에 보존했습니다.'
+    if unallocated:
+        message += f' 미배분수량 {unallocated:,}.'
+    result = _notice({**q, SELECTION: list(selected)}, message)
+    parent_meta = parent_payload['meta']
+    result['type'] = 'text'
+    result['df'] = pd.DataFrame(columns=ALLOCATION_KEY)
+    result['df'].attrs[REFERENCE_ATTR] = parent_rows
+    result['meta'].update(result_status='no_data', hospital_reference_only=True,
+                          parent_review_count=review, parent_product_count=len(parent_rows),
+                          query_summary=parent_meta.get('query_summary'), company_id=q['company_id'],
+                          order_query_scope=parent_meta.get('order_query_scope'),
+                          source_room_id=parent_meta.get('source_room_id'))
+    from app.services.order_vendor_recalculation import remember, verify_query_scope
+    verify_query_scope(result['meta']['order_query_scope'])
+    remember(result, parent_sources, allocations={}, selected=selected,
+             references={'hospital_zero': pd.DataFrame.from_records(parent_rows), **references})
+    if not parent_rows:
+        result.pop('df')
+    return result
 
 
 def get_hospital_order_calculation_result(params=None, *, source_loader=load_parent_sources,
@@ -688,7 +744,8 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
         captured.update(sources.get('source_params') or query)
         return sources
 
-    parent_payload = base.get_order_calculation_result(q, source_loader=capture)
+    references = {}
+    parent_payload = base.get_order_calculation_result(q, source_loader=capture, parent_references=references)
     logging.getLogger('ssai').info('[hospital.perf] company_id=%s stage=parent elapsed_ms=%.1f parent_status=%s',
                                   company, (time.perf_counter() - started) * 1000,
                                   parent_payload.get('meta', {}).get('result_status'))
@@ -697,22 +754,35 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
                 'meta': {**parent_payload.get('meta', {}), 'order_calculation_editable': False}}
     parents = parent_payload.get('df')
     if not isinstance(parents, pd.DataFrame) or parents.empty:
+        if isinstance(parents, pd.DataFrame):
+            return _no_allocations(q, parent_payload, parent_sources, references, [], selected)
         return {**parent_payload, 'action': ACTION, 'title': ACTION, 'table': TABLE,
                 'meta': {**parent_payload.get('meta', {}), 'order_calculation_editable': False}}
     reference = date.fromisoformat(parent_payload['meta']['order_header_metrics']['effective_business_date'])
     # The wrapper source loader must not bypass the parent's saved-location preparation.
     captured['company_id'] = company
+    parent_rows = parents.to_dict('records')
+    if allocation_loader is load_allocation_sources and not selected and all(
+        row.get('발주대상') is False or base.decimal_or_none(row['실제 발주수량']) == 0
+        or (row.get('계산상태') == '수요/재고 사용자확인'
+            and (row['실제 발주수량'] is None or row['실제 발주수량'] is pd.NA))
+        for row in parent_rows
+    ):
+        _company(company)
+        return _no_allocations(q, parent_payload, parent_sources, references, parent_rows, selected)
     stage = 'source_load'
     try:
         _company(company)
         if allocation_loader is load_allocation_sources:
-            sources = allocation_loader(captured, parents, reference, selected, master=master)
+            sources = allocation_loader(captured, parents, reference, selected, master=master,
+                                        price_seed=parent_sources.get('price_book'))
         else:
             sources = allocation_loader(captured, parents, reference, selected)
         stage = 'allocation'
         allocation_started = time.perf_counter()
         frame = allocate(parents, company=company, selected=selected,
                          limit=registered_query_limits(q).export_limit_rows,
+                         price_book=sources.get('price_book'),
                          **{k: sources[k] for k in ('master', 'sales', 'orders', 'contracts')})
         logging.getLogger('ssai').info('[hospital.perf] company_id=%s stage=allocation parent_rows=%s allocation_rows=%s elapsed_ms=%.1f',
                                       company, len(parents), len(frame), (time.perf_counter() - allocation_started) * 1000)
@@ -727,19 +797,11 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
         return result
     _company(company)
     assembly_started = time.perf_counter()
-    parent_rows = parents.to_dict('records')
-    review_products = {_text(row['제품코드']) for row in parent_rows
-                       if row.get('계산상태') == '수요/재고 사용자확인'}
-    if selected and (frame.empty or not frame['실제 발주수량'].gt(0).any()):
-        review_count = len(review_products & frame.attrs.get('hospital_eligible_products', set()))
-        result = _notice({**q, SELECTION: list(selected)},
-                         (f"선택 범위의 사용자 확인 제품 {review_count}개는 수량 미확정으로 신규 배분하지 않았습니다."
-                          if review_count else "선택한 재고적용처의 전월 매출 제품 중 추가 발주 대상이 없습니다."))
-        result['meta']['result_status'] = 'input_required' if review_count else 'no_data'
-        return result
-    if frame.empty:
-        return _notice({**q, SELECTION: list(selected)},
-                       f"사용자 확인 제품 {len(review_products)}개의 발주수량이 미확정이라 배분하지 않았습니다.")
+    if frame.empty or (selected and not frame['실제 발주수량'].gt(0).any()):
+        eligible = frame.attrs.get('hospital_eligible_products', set())
+        retained = [row for row in parent_rows if not selected or _text(row['제품코드']) in eligible]
+        return _no_allocations(q, parent_payload, parent_sources, references if not selected else {}, retained, selected,
+                               unallocated=sum(frame.attrs.get(UNALLOCATED_ATTR, {}).values(), Decimal(0)))
     # Session-cached frame metadata, not chat history or current-table quantities.
     unallocated = frame.attrs.get(UNALLOCATED_ATTR, {})
     selected_products = frame.attrs.get('hospital_eligible_products', set())
@@ -755,6 +817,9 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
     frame.attrs[REFERENCE_ATTR] = parent_records
     frame.attrs[ORIGINAL_ATTR] = frame.to_dict('records')
     frame.attrs['order_calculation_presentation'] = True
+    if parent_payload['df'].attrs.get('order_query_conditions'):
+        frame.attrs['order_query_conditions'] = {**parent_payload['df'].attrs['order_query_conditions'],
+            '배분 재고적용처': ','.join(selected) or '전체'}
     display = pd.DataFrame(frame, copy=False).head(300).copy()
     total = sum(frame['실제 발주수량'], Decimal(0))
     selected_display = (preflight_groups[selected[0]]['name'] if len(selected) == 1 else
@@ -783,9 +848,12 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
         f"{location_names[code]} ({code})" if code in location_names else f"명칭 미확인 ({code})"
         for code in stock_codes
     )
-    stock_location = (location_names.get(stock_codes[0], '명칭 미확인') if len(stock_codes) == 1 else
-                      f'{len(stock_codes)}개 선택' if stock_codes else '확인 필요')
+    from app.services.order_stock_location_scope import stock_display_conditions
+    stock_display = stock_display_conditions({**captured, 'stock_cd_list': stock_codes, '_order_stock_display_names': location_names})
+    stock_location = stock_display['stock_location']
     meta = {"result_status": "success", "row_count_total": len(frame), "row_count": len(display),
+            "order_query_scope": parent_payload['meta'].get('order_query_scope'),
+            "source_room_id": parent_payload['meta'].get('source_room_id'),
             "full_source_row_count": len(frame), "download_row_count": len(frame),
             "full_source_ready": True, "hospital_order_calculation": True,
             "order_calculation_editable": False,
@@ -793,13 +861,17 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
             "allocation_selected": bool(selected), "unallocated_quantity": str(unallocated_total),
             "allocation_quantity": str(total), "allocation_audit": sources.get('audit', {}),
             "parent_review_count": review_count,
+            "positive_parent_count": sum((base.decimal_or_none(row.get('추천 발주수량')) or 0) > 0 for row in parent_records),
+            "positive_allocation_count": int(frame['실제 발주수량'].gt(0).sum()),
             "parent_no_order_count": no_order_count,
             "parent_product_count": len(parent_records), "summary_md": summary, "llm_summary_md": summary,
             "order_header_metrics": dict(parent_payload['meta'].get('order_header_metrics') or {}),
             "representative_vendor_period": parent_payload['meta'].get('representative_vendor_period'),
             "representative_vendor_days": parent_payload['meta'].get('representative_vendor_days'),
             "actual_vendor_basis": parent_payload['meta'].get('actual_vendor_basis', '대표매입처'),
+            "procurement_policy_version": parent_payload['meta'].get('procurement_policy_version'),
             "order_display_conditions": {
+                **stock_display,
                 "stock_location": stock_location,
                 "stock_location_codes": stock_location_codes,
                 "stock_location_details": stock_location_details,
@@ -819,7 +891,10 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
             "df": frame, "df_display": display, "records": display.to_dict('records'),
             "columns": list(display), "data": summary, "message": summary, "meta": meta, "final": True}
     from app.services.order_vendor_recalculation import remember
-    remember(payload, parent_sources, allocations=sources, selected=selected)
+    from app.services.order_vendor_recalculation import verify_query_scope
+    verify_query_scope(meta.get('order_query_scope'))
+    remember(payload, parent_sources, allocations=sources, selected=selected,
+             references=references if not selected else {})
     return payload
 
 

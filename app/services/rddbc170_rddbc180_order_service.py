@@ -199,6 +199,8 @@ _ORDER_UNIT_HISTORY_MINIMAL_COLUMNS = """
 """.strip()
 
 _ORDER_PRICE_SCOPE_MAX_CODES = 200
+_ORDER_PRICE_DIRECT_PRODUCT_LIMIT = 64
+_EXPECTED_DIRECT_PRODUCT_LIMIT = 64
 _ORDER_UNIT_SCOPE_CHUNK_SIZE = 1000
 _ORDER_UNIT_SCOPE_MAX_CHUNKS = 25  # Retained for the historical chunk-baseline diagnostic.
 
@@ -320,6 +322,7 @@ def normalize_order_params(params: Optional[dict[str, Any]] = None, *, mode: str
     out["_order_unit_selected_scope"] = bool(source.get("_order_unit_selected_scope", False))
     out["pending_product_code_list"] = _clean_codes(source.get("pending_product_code_list"))
     out["_order_price_history_minimal"] = bool(source.get("_order_price_history_minimal", False))
+    out['_order_price_tax_evidence'] = bool(source.get('_order_price_tax_evidence', False))
     out["_order_unit_history_minimal"] = bool(source.get("_order_unit_history_minimal", False))
     out["include_blank_stock_cd"] = bool(out["stock_cd_list"] or out["stock_cd"])
     if mode == "order":
@@ -469,7 +472,9 @@ def _order_price_history_minimal_filters(params: dict[str, Any]) -> tuple[list[s
         clauses.append("D.Rd18_Cost_Apply_Cd = ?")
         values.append(params["cost_apply_cd"])
     product_codes = _clean_codes(params.get("order_price_product_code_list"))
-    if product_codes and len(product_codes) <= _ORDER_PRICE_SCOPE_MAX_CODES:
+    # Medium IN lists can repeat date-range seeks. The calculation already
+    # filters a bounded range read to its requested products and checks its cap.
+    if product_codes and len(product_codes) <= _ORDER_PRICE_DIRECT_PRODUCT_LIMIT:
         clauses.append(
             "D.Rd18_Physic_Cd IN (" + ",".join("?" for _ in product_codes) + ")"
         )
@@ -565,9 +570,12 @@ def get_order_df(params: Optional[dict[str, Any]] = None, *, mode: str = "order"
     selected_unit_scope = bool(minimal_unit_history and qparams.get("_order_unit_selected_scope") and unit_codes)
     large_unit_scope = selected_unit_scope and len(unit_codes) > _ORDER_UNIT_SCOPE_CHUNK_SIZE
     if minimal_history:
+        tax_select = (', D.Rd18_Quantity AS [발주수량], D.Rd18_Supply_Price AS [단가근거공급가액], D.Rd18_Tax_Price AS [단가근거세액]'
+                      if qparams.get('_order_price_tax_evidence') else '')
+        tax_output = ', [발주수량], [단가근거공급가액], [단가근거세액]' if tax_select else ''
         sql = f"""WITH PriceHistory AS (
 SELECT
-{_ORDER_PRICE_HISTORY_MINIMAL_COLUMNS},
+{_ORDER_PRICE_HISTORY_MINIMAL_COLUMNS}{tax_select},
     ROW_NUMBER() OVER (
         PARTITION BY D.Rd18_Physic_Cd, D.Rd18_Cost_Apply_Cd
         ORDER BY H.Rd17_Or_YyMmDd DESC, D.Rd18_OrVen_Cd, D.Rd18_Or_Seq, D.Rd18_Orsub_Seq
@@ -576,7 +584,7 @@ SELECT
 WHERE {' AND '.join(clauses)}
 )
 SELECT TOP {int(qparams['top'])}
-{_ORDER_PRICE_HISTORY_MINIMAL_OUTPUT_COLUMNS}
+{_ORDER_PRICE_HISTORY_MINIMAL_OUTPUT_COLUMNS}{tax_output}
 FROM PriceHistory
 WHERE [__order_price_rank] = 1
 ORDER BY [발주일자] DESC, [발주거래처코드], [발주순번], [상세순번]"""
@@ -615,7 +623,7 @@ WHERE {' AND '.join(clauses)}
         )
         out.attrs["order_price_scope_bind_count"] = (
             len(qparams.get("order_price_product_code_list") or ())
-            if minimal_history and len(qparams.get("order_price_product_code_list") or ()) <= _ORDER_PRICE_SCOPE_MAX_CODES
+            if minimal_history and len(qparams.get("order_price_product_code_list") or ()) <= _ORDER_PRICE_DIRECT_PRODUCT_LIMIT
             else 0
         )
         if selected_unit_scope:
@@ -642,24 +650,63 @@ def get_expected_inbound_product_totals(
 ) -> pd.DataFrame:
     """Return expected inbound quantity at product grain for one stock scope."""
     qparams = normalize_order_params(params, mode="expected")
-    clauses, values = _filters(qparams, mode="expected")
-    sql = f"""SELECT
-    RTRIM(D.Rd18_Physic_Cd) AS [제품코드],
-    SUM(CASE D.Rd18_Or_Di
+    capture_guard = bool(qparams.get('_capture_erp_order_recheck'))
+    app_filters = {
+        'cost_apply_cd': 'D.Rd18_Cost_Apply_Cd', 'stock_apply_cd': 'D.Rd18_Stock_Apply_Cd',
+        'cost_apply_nm': 'CV.Rd03_Ven_Nm', 'stock_apply_nm': 'SV.Rd03_Ven_Nm',
+    }
+    app_clauses, app_values = [], []
+    if capture_guard:
+        for name, column in app_filters.items():
+            if value := qparams.get(name):
+                by_name = name.endswith('_nm')
+                app_clauses.append(f'{column} {"LIKE" if by_name else "="} ?')
+                app_values.append(f'%{value}%' if by_name else value)
+    filter_params = {key: val for key, val in qparams.items() if key not in app_filters} if capture_guard else qparams
+    pending_products = qparams['pending_product_code_list']
+    post_filter = capture_guard and _EXPECTED_DIRECT_PRODUCT_LIMIT < len(pending_products) <= _ORDER_PRICE_SCOPE_MAX_CODES
+    if post_filter:
+        # Moderate IN lists can repeat the same warehouse-location resolution.
+        filter_params['pending_product_code_list'] = ()
+    clauses, values = _filters(filter_params, mode="expected")
+    quantity = """CASE D.Rd18_Or_Di
         WHEN '1' THEN D.Rd18_Quantity + D.Rd18_Oquantity
         WHEN '2' THEN D.Rd18_Quantity + D.Rd18_Oquantity - D.Rd18_In_Quantity
-        ELSE 0
-    END) AS [입고예정수량],
-    SUM(CASE WHEN NULLIF(LTRIM(RTRIM(D.Rd18_Stock_Cd)), '') IS NULL THEN 1 ELSE 0 END)
+        ELSE 0 END"""
+    guard_columns = (f', COUNT_BIG(*) AS [_전체적용처행수], SUM({quantity}) AS [_전체적용처미입고], '
+                     'SUM(CONVERT(bigint, CASE WHEN OrderLocation.match_count > 1 THEN 1 ELSE 0 END)) AS [_전체적용처위치중복], '
+                     'SUM(CONVERT(bigint, AppScope.in_scope)) AS [_선택적용처행수]') if capture_guard else ''
+    scope_apply = (f"CROSS APPLY (SELECT CASE WHEN {' AND '.join(app_clauses) or '1=1'} "
+                   'THEN 1 ELSE 0 END in_scope) AS AppScope') if capture_guard else ''
+    scoped_qty = f'CASE WHEN AppScope.in_scope=1 THEN {quantity} ELSE 0 END' if capture_guard else quantity
+    scoped = 'AppScope.in_scope=1 AND ' if capture_guard else ''
+    sql = f"""SELECT
+    RTRIM(D.Rd18_Physic_Cd) AS [제품코드],
+    SUM({scoped_qty}) AS [입고예정수량],
+    SUM(CASE WHEN {scoped}NULLIF(LTRIM(RTRIM(D.Rd18_Stock_Cd)), '') IS NULL THEN 1 ELSE 0 END)
         AS [_공백재고위치행수],
-    SUM(CASE WHEN OrderLocation.match_count > 1 THEN 1 ELSE 0 END)
-        AS [_중복재고위치행수]
+    SUM(CASE WHEN {scoped}OrderLocation.match_count > 1 THEN 1 ELSE 0 END)
+        AS [_중복재고위치행수]{guard_columns}
 {_JOINS}
+{scope_apply}
 WHERE {' AND '.join(clauses)}
 GROUP BY D.Rd18_Physic_Cd
 ORDER BY D.Rd18_Physic_Cd"""
-    sql, values = _bind_saved_order_locations(sql, values, qparams)
+    sql, values = _bind_saved_order_locations(sql, [*app_values, *values], qparams)
     out = execute_bound_select(sql, values)
+    if post_filter and isinstance(out, pd.DataFrame) and '제품코드' in out:
+        out = out.loc[out['제품코드'].map(_clean).isin(set(pending_products))]
+    guard = None
+    if capture_guard:
+        columns = ['제품코드', '_전체적용처행수', '_전체적용처미입고', '_전체적용처위치중복', '_선택적용처행수']
+        if (not isinstance(out, pd.DataFrame) or not set(columns).issubset(out)
+                or out[columns].isna().any().any()):
+            raise ValueError('ERP 발주 검증용 미입고 원천을 확인할 수 없습니다.')
+        keys = out['제품코드'].map(_clean)
+        if keys.eq('').any() or keys.duplicated().any():
+            raise ValueError('ERP 발주 검증용 미입고 제품 키가 유효하지 않습니다.')
+        guard = dict(zip(keys, out[columns[1:4]].itertuples(index=False, name=None)))
+        out = out.loc[out['_선택적용처행수'].gt(0)]
     include_blank = bool(qparams.get("include_blank_stock_cd"))
     stock_scope = list(_clean_codes(qparams.get("stock_cd_list")) or _clean_codes(qparams.get("stock_cd")))
     attrs = {
@@ -675,6 +722,8 @@ ORDER BY D.Rd18_Physic_Cd"""
         "ambiguous_saved_remark_rows": 0,
         "preserved_detail_dimensions": ["단가적용처코드", "재고적용처코드", "재고위치코드"],
     }
+    if guard is not None:
+        attrs['erp_order_open_guard'] = guard
     if out is None or not isinstance(out, pd.DataFrame) or out.empty:
         empty = pd.DataFrame(columns=["제품코드", "입고예정수량"])
         empty.attrs.update(attrs)

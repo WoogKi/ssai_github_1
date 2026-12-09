@@ -52,7 +52,8 @@ class HospitalPending(TestCase):
 
     def test_default_parent_loader_passes_scope_without_changing_application_settings(self):
         query={'company_id':3,'_display_context':'panel','stock_apply_cd':'50001','cost_apply_cd':'50002'}
-        def calculate(q,*,source_loader):
+        def calculate(q,*,source_loader,parent_references):
+            self.assertEqual(parent_references, {})
             source_loader(q)
             return {'meta':{'result_status':'success'},'df':pd.DataFrame()}
         with patch.object(h,'get_current_company_id',return_value=3), \
@@ -80,20 +81,22 @@ class HospitalPending(TestCase):
         self.assertTrue(actual['pending'].empty)
         self.assertEqual(actual['pending'].attrs['application_scope'],'all_applications')
 
-    def test_representative_amounts_keep_approved_minimum_unit_policy(self):
-        cases=[('620.8335030300946',4,555,610,None,60,10),
-               ('1217.263374418219',56,1026,1160,None,130,0),
-               ('756.2708049805881',12,703,740,None,40,0),
-               ('180.1659340430202',20,100,100,100,100,100)]
+    def test_representative_amounts_use_projected_stock_for_additional_orders(self):
+        cases=[('620.8335030300946',4,555,610,None,0,0),
+               ('1217.263374418219',56,1026,1160,None,0,0),
+               ('756.2708049805881',12,703,740,None,0,0),
+               ('180.1659340430202',20,10,100,100,100,0)]
         for demand,stock,old,new,unit,before,after in cases:
             with self.subTest(demand=demand):
                 kwargs=dict(stock=D(stock),safety_demand=D(demand)/5,horizon_demand=D(demand),
                             unit=D(unit) if unit else None,increasing=False)
-                self.assertEqual(h.base.calculate_quantities(pending=D(old),**kwargs)['추천 발주수량'],before)
+                initial=h.base.calculate_quantities(pending=D(old),**kwargs)
+                self.assertEqual(initial['추천 발주수량'],before)
                 actual=h.base.calculate_quantities(pending=D(new),**kwargs)
                 self.assertEqual(actual['추천 발주수량'],after)
                 if unit:
-                    self.assertTrue(actual['최소수량 적용'])
+                    self.assertGreater(initial['추천 발주수량'],0)
+                    self.assertFalse(actual['최소수량 적용'])
                     self.assertGreater(actual['계산 발주수량'],0)
 
     def test_allocation_preserves_parent_budget_without_subtracting_orders_twice(self):

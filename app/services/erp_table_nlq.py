@@ -12,6 +12,7 @@ from app.services.io_nlq import (
     extract_labeled_product_code,
     extract_nlq_natural_period,
     iter_nlq_period_clauses,
+    normalize_order_calculation_intent,
     nlq_period_to_date_range,
     resolve_nlq_period_clause,
     strip_nlq_period_tokens_for_entity_residual,
@@ -441,6 +442,15 @@ def _resolve_order_nlq(
     if action_spec.mode == 'calculation':
         vendor_roles += (('purchase_vendor_cd', 'purchase_vendor_nm'), ('major_vendor_cd', 'major_vendor_nm'))
     params.update(_extract_registered_roles(raw, feature, vendor_roles))
+    if action_spec.mode == 'order':
+        generic_code = _extract_code(raw, ('거래처코드',))
+        generic_vendor = _extract_name(raw, ('거래처명', '거래처'), stop_at_action=True)
+        if (generic_code or generic_vendor) and (params.get('order_vendor_cd') or params.get('order_vendor_nm')):
+            params.setdefault('_unsupported_order_conditions', []).append('발주처와 거래처의 중복 조건')
+        elif generic_code:
+            params['order_vendor_cd'] = generic_code
+        elif generic_vendor:
+            params['order_vendor_nm'] = generic_vendor
     from app.services.order_stock_location_scope import extract_order_stock_terms
 
     stock_terms = extract_order_stock_terms(raw)
@@ -785,6 +795,11 @@ def resolve_registered_erp_table_nlq(
     previous_params: dict[str, Any] | None = None,
 ) -> Optional[dict[str, Any]]:
     from app.services.vendor_turnover_nlq import match_turnover, parse_turnover
+    text = normalize_order_calculation_intent(text)
+    if (re.match(r"^\s*병(?!원)[가-힣]{1,2}\s*발주\s*계산", text) or
+            re.search(r"일반\s*발주\s*계산", text) and re.search(r"병원(?:별)?\s*발주\s*계산", text)):
+        return {"action": "발주 계산", "params": {"_ambiguous_order_type": True}, "result_status": "input_required",
+                "condition_hint": "일반 발주계산 또는 병원발주계산 중 하나를 지정해 주세요."}
     from app.services.vendor_turnover_report import TITLES as TURNOVER_TITLES
     turnover_table = detail_table or match_turnover(text)
     if turnover_table == "turnover_unspecified":

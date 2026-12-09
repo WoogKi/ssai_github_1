@@ -33,7 +33,7 @@ def orders():
 
 def workbook(data):
     with ZipFile(BytesIO(data)) as archive:
-        totals=[name for name in archive.namelist() if name.startswith('발주_전체_') and name.endswith('.xlsx')]
+        totals=[name for name in archive.namelist() if name.startswith(('발주계산_전체_', '병원발주계산_전체_')) and name.endswith('.xlsx')]
         if totals:
             assert len(totals)==1
             data=archive.read(totals[0])
@@ -56,8 +56,8 @@ class OrderExcel(TestCase):
         self.assertEqual(values[1][6],'ssai')
         self.assertEqual(values[1][2],'50001')
         self.assertEqual(values[1][4],10)
-        self.assertEqual(artifact.filename,'발주_전체및발주처별_20261204_231011_123.zip')
-        self.assertEqual(artifact.members[0],'발주_전체_20261204_231011_123.xlsx')
+        self.assertEqual(artifact.filename,'발주계산_전체및발주처별_20261204_231011_123.zip')
+        self.assertEqual(artifact.members[0],'발주계산_전체_20261204_231011_123.xlsx')
         self.assertEqual(len(artifact.members),2)
         book.close()
 
@@ -157,7 +157,7 @@ class OrderExcel(TestCase):
             for name in archive.namelist():
                 self.assertNotRegex(name,r'[<>:"/\\|?*]')
                 book,values=workbook(archive.read(name))
-                self.assertEqual(len(values),3 if name.startswith('발주_전체_') else 2)
+                self.assertEqual(len(values),3 if name.startswith('발주계산_전체_') else 2)
                 book.close()
 
     def test_hospital_only_allocations_and_parent_standard_code(self):
@@ -244,21 +244,24 @@ class OrderExcel(TestCase):
             room_id='room',action=action,table_key='table',rows=len(frame),columns=list(frame))})
         st=MagicMock()
         st.session_state=state
-        meta=meta or dict(row_count_total=len(frame),erp_order_export_target=target())
+        st.button.return_value=True
+        meta={**(meta or dict(row_count_total=len(frame),erp_order_export_target=target())),
+              'order_query_scope':dict(company_id=3,user_id='42',epoch=7)}
         with patch.object(ui,'st',st),patch.object(login,'get_current_user',return_value=SimpleNamespace(user_id=user)), \
                 patch.object(login,'get_selected_company',return_value={'company_id':company}), \
+                patch.object(ui,'erp_export_source'),patch.object(ui,'verify_erp_open_orders'), \
                 patch.object(ui,'query_scope',side_effect=scope) if callable(scope) else \
                 patch.object(ui,'query_scope',return_value=scope or dict(company_id=3,user_id='42',epoch=7)):
             ui.render_order_erp_export(frame,meta,action=action,table_key='table',key_suffix='qa',source_status=source_status)
         return st,state
 
-    def test_ui_direct_download_and_quantity_change_invalidates_bytes(self):
+    def test_ui_checked_download_and_quantity_change_invalidates_bytes(self):
         frame=orders().iloc[:1].copy()
         st,state=self.render(frame)
         st.download_button.assert_called_once()
-        st.button.assert_not_called()
+        st.button.assert_called_once()
         self.assertEqual(st.download_button.call_args.args[0],'ERP 발주등록 Excel 다운로드')
-        self.assertEqual(st.download_button.call_args.kwargs['on_click'],'ignore')
+        self.assertTrue(callable(st.download_button.call_args.kwargs['on_click']))
         book,values=workbook(st.download_button.call_args.kwargs['data'])
         self.assertEqual(values[1][4],10)
         book.close()
@@ -267,6 +270,8 @@ class OrderExcel(TestCase):
         book,values=workbook(st.download_button.call_args.kwargs['data'])
         self.assertEqual(values[1][4],17)
         book.close()
+        st.download_button.call_args.kwargs['on_click']()
+        self.assertNotIn('__sims_download_bytes::order_erp::qa',state)
 
     def test_ui_owner_permission_epoch_and_room_change_block(self):
         frame=orders().iloc[:1].copy()

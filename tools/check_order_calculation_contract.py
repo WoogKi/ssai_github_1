@@ -84,7 +84,9 @@ def test_quantities():
     assert calculate_quantities(stock=D(1), pending=D(0), safety_demand=D(1),
                                 horizon_demand=D(5))["추천 발주수량"] == 0
     result = calculate_quantities(stock=D(-2), pending=D(10), safety_demand=D(3), horizon_demand=D(50))
-    assert result["계산 발주수량"] == 42 and result["추천 발주수량"] == 40
+    assert result["가용예정재고"] == 8 and result["계산 발주수량"] == 42 and result["추천 발주수량"] == 0
+    shortage = calculate_quantities(stock=D(-2), pending=D(4), safety_demand=D(3), horizon_demand=D(50))
+    assert shortage["가용예정재고"] == 2 and shortage["추천 발주수량"] == 40
     assert recommend_quantity(D(43), D(10), increasing=True) == 50
     assert recommend_quantity(D(43), D(10), increasing=False) == 40
     assert recommend_quantity(D(3), D(10), increasing=False) == 10
@@ -972,7 +974,8 @@ from app.db.mssql_client import set_current_company_id
 from app.ui.order_calculation_editor import render_actual_quantity_editor
 set_current_company_id(7)
 p, s = fixture()
-with patch('app.services.order_calculation_service.get_current_company_id', return_value=7):
+with patch('app.services.order_calculation_service.get_current_company_id', return_value=7), \
+     patch('app.services.erp_table_query_service.query_scope', return_value={'company_id':7,'user_id':'fixture','epoch':1}):
     result = get_order_calculation_result(p, source_loader=lambda _params: s)
 f = result['df']
 st.session_state.setdefault('sims_export_tables', {'widget': f})
@@ -997,6 +1000,7 @@ render_actual_quantity_editor({'meta': {'table_key': 'widget'}}, {'table_key': '
     assert all(config[col].get('pinned') for col in ('제품코드', '제품명', '규격'))
     assert list(at.dataframe[0].value.columns[:3]) == ['제품코드', '제품명', '규격']
     assert '수량조정단위' not in at.dataframe[0].value.columns
+    assert at.dataframe[0].value['발주단위'].iloc[0] == '미확정'
     assert config['발주단위']['alignment'] == 'right'
     assert config['출고빈도등급']['label'] == '출고빈도등급'
     assert config['실제 발주수량']['label'].endswith('발주수량')
@@ -1017,7 +1021,7 @@ render_actual_quantity_editor({'meta': {'table_key': 'widget'}}, {'table_key': '
     at.session_state['sims_export_tables'] = {'widget': exact}
     at.session_state['sims_tables'] = {'widget': exact[display_columns]}
     at.run()
-    assert not at.exception and at.dataframe[0].value.shape == (284, 39)
+    assert not at.exception and at.dataframe[0].value.shape == (284, 32)
     assert len(at.session_state['sims_export_tables']['widget'].columns) == len(updated.columns)
     assert not at.selectbox
     many = pd.concat([updated] * 301, ignore_index=True)
@@ -1036,13 +1040,15 @@ def test_panel_download_render_policy():
     from pathlib import Path
     tree = ast.parse(Path('app/Lmstudio_SSAI_chat_main.py').read_text(encoding='utf-8-sig'))
     branch = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and
-        isinstance(n.test, ast.Compare) and
-        isinstance(n.test.left, ast.Name) and n.test.left.id == 'reason' and
-        any(isinstance(c, ast.Set) and {v.value for v in c.elts if isinstance(v, ast.Constant)} ==
-            {'chat_room_change', 'download_prepare'} for c in n.test.comparators))
+        any(isinstance(v, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'should_render' for t in v.targets)
+            and isinstance(v.value, ast.Constant) and v.value.value is False for v in n.body)
+        and {'chat_room_change', 'download_prepare'}.issubset(
+            {v.value for v in ast.walk(n.test) if isinstance(v, ast.Constant) and isinstance(v.value, str)}))
     expression = compile(ast.Expression(branch.test), 'panel-policy', 'eval')
     for reason, action, blocked in [('download_prepare', '발주 계산', True), ('download_prepare', '제품정보 조회', True), ('chat_room_change', '발주 계산', True), ('order_edit', '발주 계산', False)]:
         assert eval(expression, {'reason': reason, 'selected_now': {'action': action}}) == blocked
+    for action in ('매출처 잔고내역서', '매입처 잔고내역서', '매출처 회전일보고서', '매입처 회전일보고서'):
+        assert not eval(expression, {'reason': 'download_prepare', 'selected_now': {'action': action}})
 
 
 def test_empty_parameter_bridge_and_check_mode():
@@ -1054,7 +1060,8 @@ def test_empty_parameter_bridge_and_check_mode():
     params, sources = fixture()
     params["query_mode"] = "확인 필요"
     frame = assemble_result(params, sources)
-    assert frame.empty or (frame["계산상태"].str.contains("확인") | frame["발주단가"].isna() | frame["발주처코드"].eq("")).all()
+    assert list(frame["제품코드"]) == ["00001"]
+    assert frame.iloc[0]["추천 발주수량"] > 0 and pd.isna(frame.iloc[0]["발주단위"])
 
 
 def test_snapshot_scope_to_demand_scope():
@@ -1215,9 +1222,11 @@ if __name__ == "__main__":
             assert ui.render_actual_quantity_editor({}, {**result['meta'], 'table_key': 'shared'}, download_uid='shared')
         shown = captured['df'].data
         from app.ui.order_calculation_presentation import LABELS
-        for col in expected:
+        assert set(shown).issubset(expected)
+        assert '제품등록 발주처코드' in full and '제품등록 발주처코드' not in shown
+        for col in shown:
             if col != '실제 발주수량':
-                numeric = ui.is_sims_numeric_display_col(display, col) or col in ('월 기준 예상수량', '안전재고 기준수량', '발주단위')
+                numeric = ui.is_sims_numeric_display_col(display, col) or col in ('월 기준 예상수량', '안전재고 기준수량', '발주단위', '수요조정률')
                 if pd.api.types.is_bool_dtype(display[col]):
                     assert shown[col].tolist() == ['예' if bool(v) else '아니오' for v in display[col]]
                 elif numeric:
@@ -1227,12 +1236,19 @@ if __name__ == "__main__":
                             values.append('')
                         else:
                             number = D(str(value)) * (100 if col == '추정손익률' else 1)
-                            text = f'{number:,.2f}'.rstrip('0').rstrip('.')
-                            values.append(text + ('%' if col in ('추세증감률','수요조정률','추정손익률') else ''))
-                    assert shown[col].tolist() == values
+                            if col in ('추세증감률','수요조정률','추정손익률'):
+                                values.append(f'{number:,.2f}%')
+                            elif col in ('발주공급가액','발주세액','발주금액(부가세포함)','추천 발주수량','발주단위'):
+                                values.append(f'{number:,.0f}')
+                            else:
+                                values.append(f'{number:,.2f}'.rstrip('0').rstrip('.'))
+                    if col == '발주단위':
+                        assert values == [''] and shown[col].tolist() == ['미확정']
+                    else:
+                        assert shown[col].tolist() == values
                 else:
                     pd.testing.assert_series_equal(shown[col], expected[col])
-                assert captured['column_config'][col]['label'] == LABELS.get(col, ui._ORDER_VIEW_LABELS.get(col, col))
+                assert captured['column_config'][col]['label'] == LABELS.get(col, col)
         for col in ('발주단가', '발주금액(부가세포함)'):
             assert shown[col].eq('').all()
             assert captured['column_config'][col]['alignment'] == 'right'
@@ -1258,7 +1274,7 @@ if __name__ == "__main__":
         assert ui._ORDER_QUANTITY_COLORS['추천 발주수량'] in captured['df'].to_html()
         assert ui._ORDER_STOCK_COLOR in captured['df'].to_html()
         assert ui._ORDER_QUANTITY_COLORS['실제 발주수량'] not in captured['df'].to_html()
-        assert captured['column_config']['실제 발주수량']['label'].startswith('🟩')
+        assert captured['column_config']['실제 발주수량']['label'] == '실제 발주수량'
         assert captured['placeholder'] == ' '
         assert captured['height'] == height
         pd.testing.assert_frame_equal(full, saved)
@@ -1269,8 +1285,8 @@ if __name__ == "__main__":
         original = ['제품코드', '제품명', '규격', '계산 발주수량', '당월 정상출고수량',
                     '최근3개월평균', *columns, '추천 발주수량', '실제 발주수량']
         moved = ui._order_display_columns(original)
-        assert moved == ['제품코드', '제품명', '규격', '계산 발주수량', '당월 정상출고수량',
-                         *columns, '최근3개월평균', '추천 발주수량', '실제 발주수량']
+        assert moved == ['제품코드','제품명','규격','계산 발주수량','추천 발주수량','실제 발주수량',
+                         '발주단가','발주금액(부가세포함)','계산상태','당월 정상출고수량','최근3개월평균']
         assert original[5] == '최근3개월평균'
         frame = pd.DataFrame({
             '제품코드': [f'{i:05d}' for i in range(16)],
@@ -1333,7 +1349,7 @@ if __name__ == "__main__":
                 assert ui.render_actual_quantity_editor({}, {**result['meta'], 'table_key': 'order'}, download_uid='order')
                 assert len(edits) == (15, 284, 290, 300).index(count) + 1 and not views
                 assert len(edits[-1][0]) == count and list(edits[-1][0]) == editor_columns
-                assert len(edits[-1][0].columns) == len(display_columns) == 39
+                assert len(edits[-1][0].columns) == 32 and len(display_columns) == 39
                 assert edits[-1][1]['column_config']['출고빈도등급']['label'] == '출고빈도등급'
                 assert edits[-1][1]['column_config']['추천 발주수량']['width'] == 100
                 assert all(edits[-1][1]['column_config'][c]['pinned'] for c in ('제품코드', '제품명', '규격'))
@@ -1393,12 +1409,13 @@ if __name__ == "__main__":
             result = get_order_calculation_result(params, source_loader=lambda q: sources)
         view = chat._build_sims_result_header_view(result, result['meta'], result['df_display'])
         assert view['line1'] == view['line2'] == ''
-        assert len(view['compact_lines']) == 2
+        assert any('추천 없는 사용자확인' in line for line in view['compact_lines'])
         assert len(view['order_cards']) == 5
+        assert not any(card[0] == '재고위치' for card in view['order_cards'])
         assert [c[0] for c in view['order_condition_cards']] == ['발주일', '조회구분', '안전재고', '적정재고', '결제일']
         assert view['order_condition_cards'][0][1] == result['params']['order_date']
         assert view['compact_lines'][0] == ''
-        assert view['order_cards'][4][1] == result['meta']['elapsed_ms'] / 1000
+        assert view['order_cards'][-1][1] == result['meta']['elapsed_ms'] / 1000
         assert any('월 영업일' in line for line in view['details'])
         with patch.object(chat.st, 'caption'), patch.object(chat.st, 'container') as container, patch.object(chat.st, 'expander'), patch.object(chat.st, 'markdown'), patch.object(chat, '_chat_metric_card') as card:
             chat._render_sims_result_header_view(view)
@@ -1482,6 +1499,7 @@ if __name__ == "__main__":
                   "view_order_calculation({'order_date': '2026-09-14'})")
         with patch('app.db.mssql_client.get_current_company_id', return_value=7), \
              patch('app.services.order_calculation_service.get_current_company_id', return_value=7), \
+             patch('app.services.erp_table_query_service.query_scope', return_value={'company_id':7,'user_id':'fixture','epoch':1}), \
              patch('app.sims.views.order_calculation_view.load_sources', side_effect=loader), \
              patch('app.sims.views.order_calculation_view.render_product_master_filters', return_value={}):
             app = AppTest.from_string(script).run()
@@ -1542,7 +1560,8 @@ if __name__ == "__main__":
             all_rows = get_order_calculation_result({**params, 'query_mode': '전체'}, source_loader=lambda q: no_demand)
             confirm_rows = get_order_calculation_result({**params, 'query_mode': '확인 필요'}, source_loader=lambda q: no_demand)
             needed_rows = get_order_calculation_result({**params, 'query_mode': '발주해당자료만'}, source_loader=lambda q: no_demand)
-        assert (len(all_rows['df']), len(confirm_rows['df']), len(needed_rows['df'])) == (1, 1, 1)
+        assert (len(all_rows['df']), len(confirm_rows['df']), len(needed_rows['df'])) == (1, 1, 0)
+        assert confirm_rows['df']['제품코드'].tolist() == all_rows['df']['제품코드'].tolist()
         assert result['df_display']['규격'].iloc[0] == ''
         for required_column in ('제품명', '제약사', '출고빈도등급'):
             broken = {**sources, 'base': sources['base'].drop(columns=required_column, errors='ignore').copy()}

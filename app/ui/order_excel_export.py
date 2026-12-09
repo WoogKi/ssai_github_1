@@ -2,12 +2,14 @@
 import hashlib
 import json
 import logging
+import time
 
 import pandas as pd
 import streamlit as st
 
 from app.services import order_excel_export as export
 from app.services.erp_table_query_service import query_scope
+from app.services.order_vendor_recalculation import TOKEN, erp_export_source, verify_erp_open_orders
 
 
 def render_order_erp_export(frame, meta, *, action, table_key, key_suffix, source_status):
@@ -48,31 +50,47 @@ def render_order_erp_export(frame, meta, *, action, table_key, key_suffix, sourc
     if projected.empty:
         ss.pop(cache_key, None)
         return
-    signature = hashlib.sha256(json.dumps([export.EXPORT_FORMAT, context, projected.to_dict('records')],
+    try:
+        erp_export_source(meta)
+    except ValueError as exc:
+        ss.pop(cache_key, None)
+        st.caption(str(exc))
+        return
+    signature = hashlib.sha256(json.dumps([export.EXPORT_FORMAT, context, meta.get(TOKEN), projected.to_dict('records')],
         ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     cached = ss.get(cache_key)
-    if not isinstance(cached, dict) or cached.get('signature') != signature:
+    if (not isinstance(cached, dict) or cached.get('signature') != signature
+            or time.monotonic() - cached.get('prepared_at', 0) > 60):
         ss.pop(cache_key, None)
         cached = None
+    st.caption('전체 파일과 발주처별 파일은 같은 주문입니다. 둘 중 한 방식으로 한 번만 등록하세요.')
+    if cached is None and not st.button('미입고 확인 및 ERP 등록자료 준비', key=f'order_erp_prepare::{key_suffix}'):
+        return
     try:
-        scope = query_scope('IO_READ', expected=cached.get('scope') if cached else None, export=True)
+        scope = query_scope('IO_READ', expected=meta['order_query_scope'], export=True)
         if str(scope['company_id']) != context['company_id'] or str(scope['user_id']) != context['user_id']:
             raise PermissionError
         if cached is None:
-            artifact = export.build_download(projected)
+            verify_erp_open_orders(meta, projected)
+            artifact = export.build_download(projected, hospital=action == '병원발주계산')
             query_scope('IO_READ', expected=scope, export=True)
+            erp_export_source(meta)
             if str(ss.get('current_room') or '') != room:
                 raise PermissionError
-            cached = dict(signature=signature, scope=scope, artifact=artifact)
+            cached = dict(signature=signature, scope=scope, artifact=artifact, prepared_at=time.monotonic())
             ss[cache_key] = cached
         if str(ss.get('current_room') or '') != room:
             raise PermissionError
         artifact = cached['artifact']
         st.download_button('ERP 발주등록 Excel 다운로드', data=artifact.data,
-            file_name=artifact.filename, mime=artifact.mime, key=f'order_erp_file::{key_suffix}', on_click='ignore')
+            file_name=artifact.filename, mime=artifact.mime, key=f'order_erp_file::{key_suffix}',
+            on_click=lambda: ss.pop(cache_key, None))
     except PermissionError:
         ss.pop(cache_key, None)
         st.warning('현재 회사·사용자·다운로드 권한을 확인하세요.')
+    except ValueError as exc:
+        ss.pop(cache_key, None)
+        st.warning(str(exc))
     except Exception as exc:
         ss.pop(cache_key, None)
         logging.getLogger('ssai').error('[order.erp_export] preparation_failed error_class=%s', type(exc).__name__)

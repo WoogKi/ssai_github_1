@@ -8,6 +8,17 @@ from typing import Any, Mapping
 from app.services.io_nlq import resolve_stock_location_codes
 
 
+def stock_display_conditions(params):
+    codes = _values(params.get('stock_cd_list') or params.get('stock_cds') or params.get('stock_cd'))
+    names = params.get('_order_stock_display_names') or {}
+    return {
+        'stock_location': '·'.join(names.get(code) or f'명칭 미확인({code})' for code in codes) or '확인 필요',
+        'stock_location_codes': ', '.join(codes),
+        'stock_location_details': ', '.join(f'{names.get(code) or "명칭 미확인"} ({code})' for code in codes),
+        'stock_location_source': params.get('_order_stock_scope_source') or '확인 필요',
+    }
+
+
 def _values(value: Any) -> list[str]:
     items = value if isinstance(value, (list, tuple, set)) else [value]
     return [
@@ -23,7 +34,7 @@ def extract_order_stock_terms(text: str) -> tuple[list[str], list[str]] | None:
     if not match:
         return None
     raw = re.split(
-        r"\s+(?=(?:제품(?:코드|명)?|품목(?:코드|명)?|제조사|제약사|발주처|"
+        r"\s+(?=(?:제품(?:코드|명)?|품목(?:코드|명)?|제조사|제약사|발주처|대표매입처|매입처|거래처|"
         r"단가적용처|재고적용처|발주담당자|발주\s*(?:조회|계산|내역|현황)|"
         r"안전\s*재고(?:일수)?|적정\s*재고(?:일수)?|(?:결제|결재|마감)\s*일(?:자)?|"
         r"입고\s*예정|조회|검색|보여줘|오늘|어제|이번|지난)\b)",

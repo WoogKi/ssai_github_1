@@ -137,10 +137,14 @@ class IntegratedOrder(unittest.TestCase):
         self.stack.enter_context(patch('app.services.erp_table_query_service.query_scope',return_value=scope))
         self.stack.enter_context(patch.object(change,'_owner',return_value=('U','7','R')))
         result=service.get_order_calculation_result(params,source_loader=lambda q:data)
-        entry=dict(owner=('U','7','R'),created=time.monotonic(),sources=data,allocations=None,selected=(),params=params)
+        entry=dict(owner=('U','7','R'),created=time.monotonic(),sources=data,allocations=None,selected=(),params=params,
+                   query_scope=scope,products=frozenset(result['df']['제품코드']),
+                   allocation_products=frozenset(result['df']['제품코드']))
+        from app.services.order_procurement_policy import VERSION
+        entry['policy_runtime_version'] = VERSION
         state={change.CACHE:{'token':entry}}
         self.stack.enter_context(patch.object(st,'session_state',state))
-        meta={**result['meta'],change.TOKEN:'token','query_scope':scope}
+        meta={**result['meta'],change.TOKEN:'token',change.SCOPE:scope}
         return result['df'],meta,entry
 
     def test_vendor_change_keeps_products_stock_demand_pending_and_revalidates_unit(self):
@@ -184,7 +188,13 @@ class IntegratedOrder(unittest.TestCase):
         with patch('app.services.erp_table_query_service.query_scope',side_effect=PermissionError),self.assertRaises(PermissionError):
             change.recalculate(frame,meta,'제품등록 발주처',confirmed_edits=True)
         with self.assertRaises(PermissionError):
-            change.recalculate(frame,{**meta,'query_scope':None},'제품등록 발주처',confirmed_edits=True)
+            change.recalculate(frame,{**meta,change.SCOPE:None},'제품등록 발주처',confirmed_edits=True)
+
+    def test_reprice_rejects_old_policy_cache_without_weakening_scope(self):
+        frame, meta, entry = self.reprice_state()
+        entry.pop('policy_runtime_version')
+        with self.assertRaisesRegex(ValueError, '업무정책 변경 전'):
+            change.recalculate(frame, meta, '제품등록 발주처', confirmed_edits=True)
 
     def test_hospital_reprice_conserves_budget_and_actual_export_vendor(self):
         from app.services import hospital_order_calculation_service as hospital
@@ -237,7 +247,8 @@ class IntegratedOrder(unittest.TestCase):
         hidden=frame.assign(제품코드='hidden')
         allocation.attrs[hospital.REFERENCE_ATTR]=pd.concat([frame,hidden],ignore_index=True).to_dict('records')
         keys=frozenset(allocation.loc[:,list(hospital.ALLOCATION_KEY)].itertuples(index=False,name=None))
-        entry.update(allocations=data,row_keys=keys | {('hidden-origin-row',)})
+        entry.update(allocations=data,row_keys=keys | {('hidden-origin-row',)},
+                     allocation_products=frozenset(('00001','hidden')))
         updated=change.recalculate(allocation,meta,'제품등록 발주처',confirmed_edits=True)
         self.assertEqual({r['제품코드'] for r in updated['df'].attrs[hospital.REFERENCE_ATTR]},{'00001'})
         self.assertEqual(set(updated['df']['제품코드']),{'00001'})
@@ -263,20 +274,28 @@ class IntegratedOrder(unittest.TestCase):
         self.stack.enter_context(patch.object(change,'_owner',return_value=('U','7','R')))
         self.stack.enter_context(patch('app.ui.ssai_login.get_current_user',return_value=SimpleNamespace(user_id='U')))
         self.stack.enter_context(patch('app.ui.ssai_login.get_selected_company',return_value={'company_id':7}))
-        self.stack.enter_context(patch.object(chat,'_download_source_provenance_matches',return_value=(True,'full')))
-        self.stack.enter_context(patch.object(chat,'push_sims_result_to_chat',side_effect=lambda result,action:posted.append(result) or 'posted'))
+        def publish(result, action):
+            import streamlit as st
+            published = chat.wssz(result, action)
+            if published and published.get('table_key'):
+                posted.append(result)
+                st.session_state['payload'] = {**result, 'meta':published}
+            return published
+        self.stack.enter_context(patch.object(chat,'push_sims_result_to_chat',side_effect=publish))
         script='''
 import streamlit as st
 from tools.check_order_integrated_improvement import sources
 from app.services.order_calculation_service import get_order_calculation_result
-from app.ui.order_calculation_editor import render_actual_quantity_editor
+from app.ui.order_calculation_editor import apply_actual_edits, render_actual_quantity_editor
 st.session_state['current_room']='R'
+st.session_state.setdefault('chat_rooms',[{'id':'R','history':[], 'messages':[]}])
 if 'payload' not in st.session_state:
     params,data=sources()
     result=get_order_calculation_result(params,source_loader=lambda q:data)
     result['meta'].update(table_key='K',query_scope={'company_id':7,'user_id':'U'})
     st.session_state['payload']=result
-    st.session_state['sims_export_tables']={'K':result['df']}
+    edited=apply_actual_edits(result['df'],result['df'].head(1),{0:{'실제 발주수량':1}})
+    st.session_state['sims_export_tables']={'K':edited}
     st.session_state['sims_tables']={'K':result['df_display']}
     st.session_state['__sims_current_table_source_key']='K'
     st.session_state['__sims_export_table_provenance_by_key']={'K':dict(user_id='U',company_id='7',room_id='R',action='발주 계산',table_key='K')}
@@ -285,15 +304,31 @@ render_actual_quantity_editor(result,result['meta'],download_uid='K')
 '''
         app=AppTest.from_string(script,default_timeout=30).run()
         self.assertFalse(list(app.exception))
+        self.assertEqual(app.session_state['sims_export_tables']['K'].iloc[0]['실제 발주수량'],1)
         app.radio[0].set_value('제품등록 발주처')
         app.button[0].click().run()
         self.assertFalse(posted)
+        self.assertEqual(app.session_state['sims_export_tables']['K'].iloc[0]['실제 발주수량'],1)
         app.checkbox[0].check()
         app.button[0].click().run()
         self.assertFalse(list(app.exception))
         self.assertEqual(len(posted),1)
         self.assertEqual(posted[0]['df'].iloc[0]['발주단위'],50)
         self.assertEqual(posted[0]['meta']['source_call_count'],0)
+        first_key = app.session_state['__sims_current_table_source_key']
+        self.assertNotEqual(first_key, 'K')
+        self.assertEqual(app.session_state['sims_export_tables'][first_key].iloc[0]['발주처코드'], '00101')
+        app.radio[0].set_value('대표매입처')
+        self.assertFalse(list(app.checkbox))
+        app.button(key='order_vendor_cancel::'+first_key).click().run()
+        self.assertFalse(list(app.exception))
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(app.radio[0].value, '제품등록 발주처')
+        app.radio[0].set_value('대표매입처')
+        app.button(key='order_vendor_apply::'+first_key).click().run()
+        self.assertFalse(list(app.exception))
+        self.assertEqual(len(posted), 2)
+        self.assertEqual(posted[-1]['meta']['actual_vendor_basis'], '대표매입처')
 
     def test_display_max_two_decimals_null_codes_percent_and_precision(self):
         source=pd.DataFrame({'제품코드':['00001','00002','00003'],'적용 필요예정수량':[D('620.8335030300946'),D(0),None],
@@ -303,7 +338,7 @@ render_actual_quantity_editor(result,result['meta'],download_uid='K')
             view,config,_=_order_table_display_config(source,editing=editing)
             self.assertEqual(view['적용 필요예정수량'].tolist(),['620.83','0',''])
             self.assertEqual(view['월 기준 예상수량'].tolist(),['12.35','-2',''])
-            self.assertEqual(view['추세증감률'].tolist(),['12.35%','0%',''])
+            self.assertEqual(view['추세증감률'].tolist(),['12.35%','0.00%',''])
             self.assertEqual(config['적용 필요예정수량']['label'],'적정재고 수량')
             self.assertEqual(config['월 기준 예상수량']['label'],'월 매출예상수량')
             self.assertEqual(config['월 기준 예상수량']['alignment'],'right')

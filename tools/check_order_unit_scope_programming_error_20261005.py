@@ -154,7 +154,16 @@ def check_failure_and_duplicate() -> None:
         else:
             raise AssertionError("partial source escaped")
         assert query.call_count == 1
-    assert recommend_quantity(Decimal("0.7"), None, increasing=False, default_unit_allowed=True) == 10
+    # The 2026-12-05 pending closeout retains the approved unconfirmed-small-quantity <=5 hold.
+    # Check both sides of that boundary, not just the old single 0.7 example.
+    from app.services.order_calculation_contract import quantity_adjustment
+    for raw in ('0.7', '5'):
+        for increasing in (False, True):
+            held = quantity_adjustment(Decimal(raw), None, increasing=increasing)
+            assert held['추천 발주수량'] == 0 and held['수량조정정책'] == '미확정 소량 발주 보류'
+            assert held['수량조정단위'] is None
+    for increasing in (False, True):
+        assert recommend_quantity(Decimal('5.000001'), None, increasing=increasing) == 10
     assert recommend_quantity(Decimal("0.7"), None, increasing=False, default_unit_allowed=False) == 0
     assert recommend_quantity(Decimal("0.16"), Decimal(100), increasing=True,
                               default_unit_allowed=True, price=Decimal(1000000)) == 1

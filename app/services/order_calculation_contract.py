@@ -6,7 +6,7 @@ from calendar import monthrange
 from dataclasses import dataclass
 from collections import Counter
 from datetime import date
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, localcontext
 from typing import Mapping, Sequence
 
 
@@ -75,7 +75,8 @@ def demand_for_dates(
 
 def quantity_adjustment(raw: Decimal, unit: Decimal | None, *, increasing: bool,
                         price: Decimal | None = None,
-                        default_unit_allowed: bool = True) -> dict:
+                        default_unit_allowed: bool = True,
+                        safety_stock_covered: bool = False) -> dict:
     """Choose one applied adjustment policy after the final unit price is known."""
     unused = {"추천 발주수량": Decimal(0), "수량조정정책": "미적용",
               "수량조정단위": None, "최소수량 적용": False,
@@ -97,17 +98,18 @@ def quantity_adjustment(raw: Decimal, unit: Decimal | None, *, increasing: bool,
         adjustment_unit, policy = Decimal(10), "기본 조정단위10"
     else:
         adjustment_unit, policy = Decimal(1), "이력 완전성 확인"
+    defer_subunit = safety_stock_covered and raw < adjustment_unit
     rounded = (raw / adjustment_unit).to_integral_value(
         rounding=ROUND_CEILING if increasing else ROUND_FLOOR
     ) * adjustment_unit
-    minimum_applied = not increasing and rounded == 0 and policy != "이력 완전성 확인"
-    recommended = adjustment_unit if minimum_applied else rounded
+    minimum_applied = not defer_subunit and not increasing and rounded == 0 and policy != "이력 완전성 확인"
+    recommended = Decimal(0) if defer_subunit else adjustment_unit if minimum_applied else rounded
     return {"추천 발주수량": recommended, "수량조정정책": policy,
             "수량조정단위": adjustment_unit if policy != "이력 완전성 확인" else None,
             "최소수량 적용": minimum_applied,
             "기본 조정단위 적용": policy == "기본 조정단위10",
             "고가 조정단위 적용": policy == "고가 조정단위1",
-            "수량정수화": "올림" if increasing else "내림"}
+            "수량정수화": "단위 미만 보류" if defer_subunit else "올림" if increasing else "내림"}
 
 
 def recommend_quantity(raw: Decimal, unit: Decimal | None, *, increasing: bool,
@@ -115,6 +117,46 @@ def recommend_quantity(raw: Decimal, unit: Decimal | None, *, increasing: bool,
                        price: Decimal | None = None) -> Decimal:
     return quantity_adjustment(raw, unit, increasing=increasing, price=price,
                                default_unit_allowed=default_unit_allowed)["추천 발주수량"]
+
+
+def order_unit_observations(history: Sequence[Mapping], *, complete_history: Sequence[Mapping] = ()) -> list[Mapping]:
+    """Combine detail allocations at the supplier order/product grain, not by day."""
+    def document(row):
+        keys = tuple(row.get(k) for k in ('발주일자', '발주거래처코드', '발주순번', '제품코드'))
+        return keys if all(value is not None and value != '' for value in keys) else None
+
+    groups = {}
+    for row in complete_history:
+        key = document(row)
+        if key is not None:
+            groups.setdefault(key, []).append(row)
+    scoped = {}
+    output = []
+    for row in history:
+        key = document(row)
+        if key is None or row.get('상세순번') is None:
+            output.append(row)
+        else:
+            scoped.setdefault(key, []).append(row)
+    for key, rows in scoped.items():
+        complete = groups.get(key, ())
+        scope_ids = {r['상세순번'] for r in rows}
+        full_ids = {r.get('상세순번') for r in complete}
+        if (complete and None not in full_ids and len(scope_ids) == len(rows)
+                and len(full_ids) == len(complete) and scope_ids <= full_ids):
+            rows = complete
+        if len(rows) == 1:
+            output.append(rows[0])
+            continue
+        try:
+            quantities = [Decimal(str(row['발주수량'])) for row in rows]
+            if (len({row['상세순번'] for row in rows}) != len(rows)
+                    or any(not q.is_finite() or q <= 0 or q != q.to_integral_value() for q in quantities)):
+                raise ValueError
+            output.append({**rows[0], '발주수량': sum(quantities, Decimal(0))})
+        except (InvalidOperation, ValueError, KeyError):
+            output.append({**rows[0], '발주수량': None})
+    return output
 
 
 def infer_order_unit(history: Sequence[Mapping], *, period_label: str = "최근1개월") -> tuple[Decimal | None, str]:
@@ -137,36 +179,108 @@ def infer_order_unit(history: Sequence[Mapping], *, period_label: str = "최근1
     return candidate, f"{period_label} 3개 이상 발주일/최소수량 반복/정수배 일관"
 
 
-def amounts(actual: Decimal, unit_price: Decimal | None) -> dict:
+def order_stock_risk(row: Mapping, quantity) -> tuple[bool, str]:
+    """Display-only risk at the product order grain."""
+    def number(key):
+        try:
+            value = Decimal(str(row.get(key)))
+            return value if value.is_finite() else None
+        except (InvalidOperation, ValueError):
+            return None
+
+    raw = number('계산 발주수량')
+    adjustment = number('수량조정단위')
+    try:
+        actual = Decimal(str(quantity))
+    except (InvalidOperation, ValueError):
+        return False, ''
+    if raw is None or raw <= 0 or adjustment is None or adjustment <= 0 or not actual.is_finite() or actual <= raw:
+        return False, ''
+    monthly = number('월 기준 예상수량')
+    if monthly is None or monthly < 0:
+        return False, '월소요량 미확정: 단위 조정 후 재고위험 확인 필요'
+    if monthly == 0:
+        return False, '월소요량 0: 단위 조정 후 재고위험 별도 확인'
+    if actual > monthly:
+        return True, '수량 증가: 발주수량이 월소요량 초과'
+    stock, pending = number('재고수량'), number('입고예정수량')
+    if stock is None or pending is None:
+        return False, '재고 또는 입고예정 미확정: 발주 후 예상재고 확인 필요'
+    if stock + pending + actual > monthly:
+        return True, '수량 증가: 발주 후 예상재고가 월소요량 초과'
+    return False, ''
+
+
+def amounts(actual: Decimal, unit_price: Decimal | None, *, price_basis='exclusive',
+            tax_mode='taxable', settlement='exact') -> dict:
     if not actual.is_finite() or actual < 0 or actual != actual.to_integral_value():
         raise ValueError("실제 발주수량은 유한한 0 이상의 정수여야 합니다.")
-    if unit_price is None:
+    if unit_price is None or price_basis == 'unknown' or tax_mode == 'unknown':
         return {"발주공급가액": None, "발주세액": None, "발주금액(부가세포함)": None}
     if not unit_price.is_finite() or unit_price < 0:
         raise ValueError("발주단가를 확인하세요.")
-    supply = actual * unit_price
-    tax = supply * Decimal("0.10")
-    # Preserve exact amounts; no unapproved settlement rounding policy.
-    return {"발주공급가액": supply, "발주세액": tax, "발주금액(부가세포함)": supply + tax}
+    if price_basis not in ('inclusive', 'exclusive') or tax_mode not in ('taxable', 'exempt', 'zero') or settlement not in ('exact', 'won'):
+        raise ValueError('단가의 세금 및 금액 정산 기준을 확인하세요.')
+    with localcontext() as context:
+        context.prec = 50
+        value = actual * unit_price
+        if price_basis == 'inclusive':
+            total = value.quantize(Decimal(1), rounding=ROUND_HALF_UP) if settlement == 'won' else value
+            supply = total / Decimal('1.1') if tax_mode == 'taxable' else total
+            if settlement == 'won':
+                supply = supply.quantize(Decimal(1), rounding=ROUND_HALF_UP)
+            tax = total - supply
+        else:
+            supply = value
+            tax = supply * Decimal('0.10') if tax_mode == 'taxable' else Decimal(0)
+            total = supply + tax
+    return {"발주공급가액": supply, "발주세액": tax, "발주금액(부가세포함)": total}
 
 
-def calculate_quantities(*, stock: Decimal, pending: Decimal | None,
+def amounts_for_row(actual: Decimal, row: Mapping) -> dict:
+    value = row.get('발주단가')
+    price = None if value is None else Decimal(str(value))
+    if price is not None and price.is_nan():
+        price = None
+    basis = {'포함':'inclusive', '별도':'exclusive', '미확정':'unknown'}.get(row.get('단가금액계약'), 'exclusive')
+    mode = {'과세':'taxable', '면세':'exempt', '영세':'zero', '미확정':'unknown'}.get(row.get('과세구분'), 'taxable')
+    if row.get('단가출처') == '정상입고 확정단가':
+        basis = 'inclusive'
+        if not row.get('과세구분'):
+            mode = 'unknown'
+    return amounts(actual, price, price_basis=basis, tax_mode=mode,
+                   settlement='won' if basis == 'inclusive' else 'exact')
+
+
+def high_price_value(price: Decimal | None, evidence: Mapping) -> Decimal | None:
+    if price is None:
+        return None
+    if evidence.get('단가금액계약') == '포함' and evidence.get('과세구분') == '과세':
+        with localcontext() as context:
+            context.prec = 50
+            return price / Decimal('1.1')
+    return price
+
+
+def calculate_quantities(*, stock: Decimal | None, pending: Decimal | None,
                          safety_demand: Decimal | None, horizon_demand: Decimal | None,
                          unit: Decimal | None = None, increasing: bool = False,
                          default_unit_allowed: bool = True,
                          price: Decimal | None = None) -> dict:
-    trigger = None if safety_demand is None else stock <= safety_demand
-    raw = None if horizon_demand is None or pending is None else horizon_demand - stock - pending
+    available = None if stock is None or pending is None else stock + pending
+    trigger = None if safety_demand is None or available is None else available <= safety_demand
+    raw = None if horizon_demand is None or available is None else horizon_demand - available
     if trigger is None or raw is None:
-        return {"발주trigger": trigger, "계산 발주수량": raw,
+        return {"발주trigger": trigger, "가용예정재고": available, "계산 발주수량": raw,
                 "추천 발주수량": None, "실제 발주수량": None,
                 "수량조정정책": "미적용", "수량조정단위": None,
                 "최소수량 적용": False, "기본 조정단위 적용": False,
                 "고가 조정단위 적용": False, "수량정수화": "미적용"}
     adjustment = quantity_adjustment(raw if trigger else Decimal(0), unit,
                                      increasing=increasing, price=price,
-                                     default_unit_allowed=default_unit_allowed)
-    return {"발주trigger": trigger, "계산 발주수량": raw,
+                                     default_unit_allowed=default_unit_allowed,
+                                     safety_stock_covered=available >= safety_demand)
+    return {"발주trigger": trigger, "가용예정재고": available, "계산 발주수량": raw,
             **adjustment, "실제 발주수량": adjustment["추천 발주수량"]}
 
 

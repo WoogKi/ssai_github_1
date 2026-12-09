@@ -263,14 +263,13 @@ def _scope_authority_sql(
                 predicates.append(expression + (' = ' if key.endswith('_cd') else ' LIKE ') + '%(' + key + ')s')
         purchase_expression = 'CASE WHEN ' + ' AND '.join(predicates) + ' THEN 1 ELSE 0 END'
     has_purchase = 'purchase_from' in binds
-    purchase_value = 'COALESCE(M.purchase_vendor_match, 0)' if has_purchase else '0'
+    purchase_value = 'COALESCE(R.purchase_vendor_match, 0)' if has_purchase else '0'
     order_columns = (', U.master_order_vendor_code, U.master_order_vendor_name, '
                      'U.master_order_staff_code, U.master_order_staff_name, '
                      + purchase_value + ' AS purchase_vendor_match') if order_selection else ''
     purchase_aggregate = ', MAX(' + purchase_expression + ') AS purchase_vendor_match' if has_purchase else ''
-    purchase_cte = (', PurchaseMatch AS (SELECT product_code, MAX(purchase_vendor_match) AS purchase_vendor_match '
-                    'FROM VendorAggregate GROUP BY product_code)') if has_purchase else ''
-    purchase_match_join = 'LEFT JOIN PurchaseMatch AS M ON M.product_code = U.product_code' if has_purchase else ''
+    purchase_window = (', MAX(purchase_vendor_match) OVER (PARTITION BY product_code) AS purchase_vendor_match'
+                       if has_purchase else '')
     purchase_join = ('LEFT JOIN dbo.Rddbc030 AS PurchaseVendor WITH (NOLOCK) '
                      'ON PurchaseVendor.Rd03_Ven_Cd = I.Rd11_Ven_Cd') if 'purchase_vendor_nm' in binds else ''
     product_filters: list[str] = []
@@ -282,6 +281,9 @@ def _scope_authority_sql(
     _add_pair_filter(product_filters, binds, gcode_column="P.Rd04_Physic_Group_Gcode", tcode_column="P.Rd04_Physic_Group", bind_key="scope_product_group", values=params.get("dashboard_product_group_list") or params.get("product_group_list"), expected_gcode="0013")
     _add_pair_filter(product_filters, binds, gcode_column="P.Rd04_Physic_Di_Gcode", tcode_column="P.Rd04_Physic_Di", bind_key="scope_product_di", values=params.get("dashboard_product_di_list") or params.get("product_di_list"), expected_gcode="0004")
     _add_pair_filter(product_filters, binds, gcode_column="P.Rd04_Physic_Tax_Gcode", tcode_column="P.Rd04_Physic_Tax", bind_key="scope_product_class", values=params.get("dashboard_product_class_list") or params.get("product_class_list"), expected_gcode="0031")
+    order_products = sorted(set(_codes(params.get('inbound_product_code_list')))) if order_selection else []
+    if 0 < len(order_products) <= MAX_PRODUCT_SCOPE_BINDS:
+        _add_in(product_filters, binds, 'P.Rd04_Physic_Cd', 'scope_order_product', order_products)
 
     normal_inbound_clause = (
         bind_io_codes("I.Rd11_Io_Gu", io_scope.normal_inbound_codes, binds, prefix="scope_inbound_io", style="pyformat")
@@ -354,48 +356,42 @@ WITH ProductUniverse AS (
     GROUP BY U.product_code, LTRIM(RTRIM(I.Rd11_Ven_Cd))
 ), RankedVendor AS (
     SELECT
-        product_code, vendor_code, vendor_quantity, vendor_supply_price, vendor_last_date,
+        product_code, vendor_code, vendor_event_count,
         ROW_NUMBER() OVER (
             PARTITION BY product_code
-            ORDER BY vendor_quantity DESC, vendor_supply_price DESC,
+            ORDER BY CASE WHEN vendor_event_count > 0 THEN 0 ELSE 1 END,
+                     vendor_quantity DESC, vendor_supply_price DESC,
                      vendor_last_date DESC, vendor_code ASC
-        ) AS vendor_rank
+        ) AS vendor_rank,
+        SUM(CASE WHEN vendor_count_90_event_count > 0 THEN 1 ELSE 0 END)
+            OVER (PARTITION BY product_code) AS recent_inbound_vendor_count_90
+        {purchase_window}
     FROM VendorAggregate
-    WHERE vendor_event_count > 0
-), VendorCount90 AS (
-    SELECT
-        product_code,
-        SUM(CASE WHEN vendor_count_90_event_count > 0 THEN 1 ELSE 0 END) AS recent_inbound_vendor_count_90
-    FROM VendorAggregate
-    GROUP BY product_code
-){purchase_cte}
+)
 SELECT
     U.product_code,
-    CASE WHEN R.vendor_code IS NOT NULL THEN R.vendor_code
+    CASE WHEN R.vendor_event_count > 0 THEN R.vendor_code
          ELSE COALESCE(U.master_order_vendor_code, '') END AS recent_inbound_vendor_code,
-    CASE WHEN R.vendor_code IS NOT NULL THEN COALESCE(LTRIM(RTRIM(InboundVendor.Rd03_Ven_Nm)), '')
+    CASE WHEN R.vendor_event_count > 0 THEN COALESCE(LTRIM(RTRIM(InboundVendor.Rd03_Ven_Nm)), '')
          ELSE COALESCE(U.master_order_vendor_name, '') END AS recent_inbound_vendor_name,
-    CASE WHEN R.vendor_code IS NOT NULL THEN COALESCE(LTRIM(RTRIM(InboundVendor.Rd03_Sales_Man)), '')
+    CASE WHEN R.vendor_event_count > 0 THEN COALESCE(LTRIM(RTRIM(InboundVendor.Rd03_Sales_Man)), '')
          ELSE COALESCE(U.master_order_staff_code, '') END AS recent_inbound_vendor_staff_code,
-    CASE WHEN R.vendor_code IS NOT NULL THEN COALESCE(LTRIM(RTRIM(InboundStaff.Rd06_User_Nm)), '')
+    CASE WHEN R.vendor_event_count > 0 THEN COALESCE(LTRIM(RTRIM(InboundStaff.Rd06_User_Nm)), '')
          ELSE COALESCE(U.master_order_staff_name, '') END AS recent_inbound_vendor_staff_name,
     U.manufacturer_vendor_code,
     U.manufacturer_vendor_name,
     U.manufacturer_staff_code,
     U.manufacturer_staff_name,
-    COALESCE(C.recent_inbound_vendor_count_90, 0) AS recent_inbound_vendor_count_90,
-    CASE WHEN R.vendor_code IS NOT NULL THEN 'actual_inbound'
+    COALESCE(R.recent_inbound_vendor_count_90, 0) AS recent_inbound_vendor_count_90,
+    CASE WHEN R.vendor_event_count > 0 THEN 'actual_inbound'
          WHEN NULLIF(U.master_order_vendor_code, '') IS NOT NULL THEN 'master_order_vendor'
          ELSE 'none' END AS recent_inbound_vendor_source
     {order_columns}
 FROM ProductUniverse AS U
 LEFT JOIN RankedVendor AS R
     ON R.product_code = U.product_code AND R.vendor_rank = 1
-LEFT JOIN VendorCount90 AS C
-    ON C.product_code = U.product_code
-{purchase_match_join}
 LEFT JOIN dbo.Rddbc030 AS InboundVendor WITH (NOLOCK)
-    ON InboundVendor.Rd03_Ven_Cd = R.vendor_code
+    ON InboundVendor.Rd03_Ven_Cd = R.vendor_code AND R.vendor_event_count > 0
 LEFT JOIN dbo.Rddbc060 AS InboundStaff WITH (NOLOCK)
     ON InboundStaff.Rd06_User_Cd = InboundVendor.Rd03_Sales_Man
 """, binds
@@ -435,8 +431,11 @@ def get_dashboard_inbound_scope_authority(
     authority.attrs["inbound_source_rows"] = source_rows
     authority.attrs["inbound_query_elapsed_ms"] = query_elapsed_ms
     authority.attrs["inbound_query_count"] = 1
-    authority.attrs["inbound_product_scope_sql_mode"] = "profile_compact_authority"
-    authority.attrs["inbound_product_scope_bind_count"] = 0
+    products = sorted(set(_codes((params or {}).get('inbound_product_code_list')))) if (params or {}).get('_order_selection_contract') else []
+    bounded = 0 < len(products) <= MAX_PRODUCT_SCOPE_BINDS
+    authority.attrs["inbound_product_scope_sql_mode"] = "bounded_order_compact_authority" if bounded else "profile_compact_authority"
+    authority.attrs["inbound_product_scope_bind_count"] = len(products) if bounded else 0
+    authority.attrs["inbound_product_scope_count"] = len(products)
     return authority
 
 

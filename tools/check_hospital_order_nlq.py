@@ -200,7 +200,8 @@ class HospitalNlqTests(unittest.TestCase):
         self.scope.side_effect = lambda q, **kw: resolve_order_stock_scope(
             q, default_codes=['00001', '00901'],
             registered_names={'00001': '본사창고', '00901': '오토창고'}, saved_only=True)
-        def parent(q, *, source_loader):
+        def parent(q, *, source_loader, parent_references):
+            self.assertEqual(parent_references, {})
             source_loader(q)
             return {'df': parents(), 'params': q, 'meta': {'result_status': 'success',
                 'order_header_metrics': {'effective_business_date': '2026-11-16'},
@@ -213,7 +214,7 @@ class HospitalNlqTests(unittest.TestCase):
         self.assertEqual(result['params'][h.SELECTION], ['70001', '70002'])
         self.assertEqual(self.parent.call_args.args[0]['stock_cd_list'], ['00001', '00901'])
         display = result['meta']['order_display_conditions']
-        self.assertEqual(display['stock_location'], '2개 선택')
+        self.assertEqual(display['stock_location'], '본사창고·오토창고')
         self.assertEqual(display['stock_location_details'], '본사창고 (00001), 오토창고 (00901)')
         self.assertEqual(display['stock_application'], '2개 선택')
         self.assertEqual((self.parent.call_count, self.allocation.call_count, self.allocate.call_count), (1, 1, 1))
@@ -346,6 +347,33 @@ class HospitalNlqTests(unittest.TestCase):
         self.assertEqual(result['meta']['result_status'], 'success')
         self.assertEqual((self.parent.call_count, self.allocation.call_count), (1, 1))
 
+    def test_outer_router_preserves_authorized_zero_allocations(self):
+        source = self.parent.return_value
+        source['df']['실제 발주수량'] = None
+        source['df']['계산상태'] = '수요/재고 사용자확인'
+        source['meta'].update(order_query_scope={'company_id': 3, 'user_id': '42', 'epoch': 7},
+                              source_room_id='fixture')
+        with patch('app.services.order_vendor_recalculation.verify_query_scope'):
+            result = self.route('병원발주계산', outer=True)
+        self.assertEqual(result['type'], 'text')
+        self.assertEqual(result['meta']['result_status'], 'no_data')
+        self.assertEqual(result['meta']['order_query_scope'], source['meta']['order_query_scope'])
+        self.assertEqual(result['meta']['source_room_id'], 'fixture')
+        self.assertEqual(result['meta']['parent_review_count'], len(source['df']))
+        self.assertIn('실제 배분 0행', result['message'])
+
+    def test_outer_router_hospital_typo_and_uncertain_order_type(self):
+        result = self.route('병워발주계산 재고적용처 70001', outer=True)
+        self.assertEqual(result['action'], h.ACTION)
+        self.assertEqual(result['meta']['result_status'], 'success')
+        self.parent.reset_mock()
+        self.allocation.reset_mock()
+        self.allocate.reset_mock()
+        notice = self.route('병웡발주계산', outer=True)
+        self.assertEqual(notice['meta']['result_status'], 'input_required')
+        self.assertTrue(notice['meta']['service_call_skipped'])
+        self.assert_no_calculation()
+
     def test_real_parent_engine_once_and_same_quantity(self):
         from tools.check_order_calculation_contract import fixture
         q, data = fixture()
@@ -367,8 +395,10 @@ class HospitalNlqTests(unittest.TestCase):
         import streamlit as st
         from app.ui import chat_middleware as chat
         result = self.route('단원병원 병원발주계산')
+        result['meta']['order_query_scope'] = {'company_id':3,'user_id':'fixture','epoch':1}
         state = {'__sims_push_count': 0}
         with patch.object(st, 'session_state', state), \
+             patch('app.services.erp_table_query_service.query_scope', return_value=result['meta']['order_query_scope']), \
              patch.object(chat, 'wire_chat_context'), patch.object(chat, 'drain_inbox_to_chat'), \
              patch.object(chat, '_append_finalized_nlq_case'), \
              patch.object(chat, 'maybe_create_structured_presentation', return_value={'status': 'skipped'}), \

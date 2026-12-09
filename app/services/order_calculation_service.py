@@ -20,8 +20,8 @@ import pandas as pd
 
 from app.db.mssql_client import get_current_company_id, query_to_df, read_only_request
 from app.services.order_calculation_contract import (
-    OrderConditions, amounts, calculate_quantities, closing_day_relation, demand_for_dates, demand_trend_adjustment,
-    horizon_dates, infer_order_unit,
+    OrderConditions, amounts, amounts_for_row, high_price_value, calculate_quantities, closing_day_relation, demand_for_dates, demand_trend_adjustment,
+    horizon_dates, infer_order_unit, order_unit_observations,
 )
 from app.services.saved_io_scope import resolve_saved_io_scope
 
@@ -264,7 +264,9 @@ def _history_index(frame):
     if frame is None or frame.empty:
         return {}
     grouped = {}
-    for row in frame[['제품코드', '발주거래처코드', '발주일자', '발주수량']].to_dict('records'):
+    columns = ['제품코드', '발주거래처코드', '발주일자', '발주수량']
+    columns.extend(c for c in ('발주순번', '상세순번') if c in frame)
+    for row in frame[columns].to_dict('records'):
         key = (str(row['제품코드']).strip(), str(row['발주거래처코드']).strip())
         grouped.setdefault(key, []).append(row)
     return grouped
@@ -425,9 +427,9 @@ def _order_reason(row: Mapping[str, Any], horizon_days: int) -> str:
     unit = decimal_or_none(row.get("발주단위"))
     policy = str(row.get("수량조정정책") or "")
     if trigger is not None and not pd.isna(trigger) and not triggered:
-        parts.append("안전재고 초과—발주 대기")
+        parts.append("가용예정재고가 안전재고 초과—발주 대기")
     elif triggered and recommended is not None:
-        parts.append("안전재고 이하—발주 판단")
+        parts.append("가용예정재고가 안전재고 이하—발주 판단")
     if row["안전재고 기준수량"] is not None:
         parts.append(f"안전기준 {_display_quantity(row['안전재고 기준수량'])}")
     if row["적용 필요예정수량"] is not None:
@@ -449,6 +451,8 @@ def _order_reason(row: Mapping[str, Any], horizon_days: int) -> str:
             rounding = str(row.get("수량정수화") or "")
             if rounding in {"올림", "내림"}:
                 policy_reason += f" / {'증가 추세' if rounding == '올림' else '증가 외'} {rounding}"
+            elif rounding == "단위 미만 보류":
+                policy_reason += " / 가용예정재고가 안전재고를 충족하여 단위 미만 잔량은 발주 보류"
             minimum = row.get("최소수량 적용")
             if minimum is not None and not pd.isna(minimum) and bool(minimum):
                 policy_reason += " / " + ("구색 확보 최소10" if policy == "기본 조정단위10" else "최소 조정단위 1회분")
@@ -484,14 +488,51 @@ def _master(params):
     if params.get("maker_cd"):
         clauses.append("P.Rd04_Ven_Cd = ?")
         binds.append(params["maker_cd"])
+    if params.get("order_vendor_cd"):
+        clauses.append("LTRIM(RTRIM(P.Rd04_Orven_Cd)) = ?")
+        binds.append(str(params["order_vendor_cd"]).strip())
+    if params.get("order_vendor_nm"):
+        clauses.append("CHARINDEX(?, POV.Rd03_Ven_Nm) > 0")
+        binds.append(str(params["order_vendor_nm"]).strip())
+    for field, gcode, column in (
+        ('product_group', '0013', 'Physic_Group'),
+        ('product_di', '0004', 'Physic_Di'),
+        ('product_class', '0031', 'Physic_Tax'),
+    ):
+        selected = params.get('_order_profile_' + field) or []
+        if selected:
+            pairs = [str(value).split(':') for value in selected]
+            if any(len(pair) != 2 or pair[0] != gcode or not pair[1] for pair in pairs):
+                raise ValueError('발주 제품 Profile 범위가 올바르지 않습니다.')
+            clauses.append(f"P.Rd04_{column}_Gcode = ? AND P.Rd04_{column} IN ({','.join('?' for _ in pairs)})")
+            binds.extend([gcode, *(pair[1] for pair in pairs)])
     return query_to_df(f"""SELECT RTRIM(P.Rd04_Physic_Cd) AS [제품코드],
         P.Rd04_Physic_Nm AS [제품명], PV.Rd03_Ven_Nm AS [제약사],
         P.Rd04_Standard AS [규격], P.Rd04_In_Real_Unit_Cost AS [제품등록실단가],
+        RTRIM(P.Rd04_Physic_Tax_Gcode) AS [제품세금분류대분류], RTRIM(P.Rd04_Physic_Tax) AS [제품세금분류코드],
+        TaxClass.Rd01_Hnm AS [제품세금분류],
         P.Rd04_In_Acc_Unit_Cost AS [제품등록장부단가],
         RTRIM(P.Rd04_Orven_Cd) AS [제품등록 발주처코드], POV.Rd03_Ven_Nm AS [제품등록 발주처],
         RTRIM(POV.Rd03_Sales_Man) AS [제품등록 발주담당자코드], POS.Rd06_User_Nm AS [제품등록 발주담당자]
         FROM dbo.Rddbc040 P WITH (NOLOCK) {joins}
+        LEFT JOIN dbo.Rddbc010 TaxClass WITH (NOLOCK) ON TaxClass.Rd01_Gcode=P.Rd04_Physic_Tax_Gcode AND TaxClass.Rd01_Tcode=P.Rd04_Physic_Tax
         WHERE {' AND '.join(clauses) if clauses else '1=1'}""", tuple(binds))
+
+
+def supplement_order_master(snapshot_frame: pd.DataFrame, master: pd.DataFrame) -> pd.DataFrame:
+    """Order eligibility is broader than the approved three-month grade universe."""
+    if master.empty:
+        return snapshot_frame
+    codes = master['제품코드'].fillna('').astype(str).str.strip()
+    if codes.eq('').any() or codes.duplicated().any():
+        raise ValueError('발주 제품마스터의 제품 식별자가 올바르지 않습니다.')
+    present = set(snapshot_frame.get('제품코드', pd.Series(dtype=str)).astype(str).str.strip())
+    extra = master.loc[~codes.isin(present)].copy()
+    if extra.empty:
+        return snapshot_frame
+    extra['출고빈도등급'] = '자료 부족'
+    extra['출고자료상태'] = '승인자료에 제품 없음'
+    return pd.concat([snapshot_frame, extra], ignore_index=True)
 
 
 def build_demand_params(source_params: dict, scope) -> dict:
@@ -565,8 +606,10 @@ def build_order_unit_history_params(source_params: dict, *, reference: date) -> 
 
 
 def _infer_unit_from_windows(history: list[dict], *, recent_start: str, period: list[str],
-                             recent_complete: bool = True, full_complete: bool = True) -> tuple[Decimal | None, str, int]:
+                             recent_complete: bool = True, full_complete: bool = True,
+                             complete_history=()) -> tuple[Decimal | None, str, int]:
     """Keep one-month authority when confirmed; expand only insufficient evidence."""
+    history = order_unit_observations(history, complete_history=complete_history)
     recent = [row for row in history if recent_start <= str(row.get('발주일자') or '').strip() <= period[1]]
     if not recent_complete:
         return None, f"발주이력 완전성 사용자확인 / 기간 {recent_start}~{period[1]}", len(recent)
@@ -630,6 +673,7 @@ def build_order_price_history_window_params(
         "date_from": date_from.strftime("%Y%m%d"),
         "date_to": date_to.strftime("%Y%m%d"),
         "_order_price_history_minimal": True,
+        "_order_price_tax_evidence": True,
     })
     return history
 
@@ -793,6 +837,9 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
         stock_codes = list(scoped["stock_cd_list"])
     if not stock_codes:
         raise ValueError("발주 계산 재고위치가 비어 있습니다.")
+    from app.services.io_nlq import get_current_stock_location_name_map
+    location_names = params.get('_order_stock_display_names') or get_current_stock_location_name_map()
+    params['_order_stock_display_names'] = {code: location_names[code] for code in stock_codes if location_names.get(code)}
     source_params = {**source_request, "evaluation_month": reference.strftime("%Y%m"),
                      "policy_date": reference.strftime("%Y%m%d"), "today": reference.strftime("%Y%m%d"),
                      "date_to": reference.strftime("%Y%m%d"), "stock_cd_list": stock_codes,
@@ -802,14 +849,26 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
     source_params["io_gu_list"] = list(scope.io_gu_codes)
     source_params["stock_cd"] = stock_codes[0] if len(stock_codes) == 1 else ""
     source_params["stock_cds"] = list(stock_codes)
+    # Blank order locations are resolved against the whole verified profile,
+    # even when the request selects only a subset of its warehouses.
+    source_params['_order_saved_stock_cd_list'] = list(scope.stock_codes)
+    source_params['_order_stock_display_names'] = dict(params['_order_stock_display_names'])
+    source_params['_order_stock_scope_source'] = params.get('_order_stock_scope_source', 'company_default')
     source_params.pop("stock_nm", None)
     source_params["_require_company_io"] = True
     inbound_io_scope = resolve_saved_io_scope(scope.io_gu_codes, confirmed_trade_roles=True)
     for field in ("cost_apply", "stock_apply"):
         if source_params.get(field + "_cd"):
             source_params.pop(field + "_nm", None)
+    master_frames = []
     def master(query):
-        return call('master', _master, query)
+        query = {**query, **{
+            '_order_profile_' + key: source_params[key + '_list']
+            for key in ('product_group', 'product_di', 'product_class')
+        }}
+        value = call('master', _master, query)
+        master_frames.append(value)
+        return value
     snapshot_request = {key: value for key, value in source_request.items()
                         if key not in ('date_from', 'date_to', 'month_from', 'month_to')}
     snapshot_request['evaluation_month'] = reference.strftime('%Y%m')
@@ -818,7 +877,15 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
         apply_viewer_projection=False, materialize_presentation=False, input_rows=0)
     if snapshot.get("meta", {}).get("snapshot_status") != "ready":
         return {"snapshot": snapshot}
+    if not master_frames and not any(params.get(key) for key in (
+        'frequency_grade', 'profit_grade', 'contribution_grade', 'lifecycle_status',
+    )):
+        master(snapshot_request)
     frame = snapshot.get("df", pd.DataFrame())
+    if master_frames and not any(params.get(key) for key in (
+        'frequency_grade', 'profit_grade', 'contribution_grade', 'lifecycle_status',
+    )):
+        frame = supplement_order_master(frame, master_frames[0])
     if frame.empty:
         return {"snapshot": snapshot, "base": frame}
     candidate_codes = _normalized_product_codes(frame)
@@ -835,7 +902,7 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
     if order_scope_active(params):
         scope_authority = call(
             'representative_vendor_scope_authority', get_dashboard_inbound_scope_authority,
-            source_params, data_cutoff_date=reference.strftime("%Y%m%d"),
+            {**source_params, 'inbound_product_code_list': candidate_codes}, data_cutoff_date=reference.strftime("%Y%m%d"),
             vendor_lookback_days=vendor_lookback_days, io_scope=inbound_io_scope,
             input_rows=len(candidate_codes),
         )
@@ -938,10 +1005,32 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
         if not current_customer_counts.empty else {}
     )
     timings['current_customer_mapping'] = (time.perf_counter() - processing_started) * 1000
+    pending_params = _without_master_resolved_semantics(
+        build_pending_params(source_params, all_applications=pending_all_applications),
+        enabled=master_semantics_resolved,
+    )
+    pending_params['pending_product_code_list'] = selected_codes
+    pending_params['_capture_erp_order_recheck'] = True
+    pending_observed = time.monotonic()
+    pending_source = call('pending_four_business_days', get_expected_inbound_product_totals,
+                          pending_params, input_rows=len(selected_codes))
+    pending = (_filter_order_price_history_products(pending_source, selected_codes)
+               if master_semantics_resolved else pending_source)
+    stage_evidence['pending_four_business_days'].update({
+        'source_rows': len(pending_source), 'scoped_rows': len(pending),
+    })
+    from app.services.order_procurement_policy import general_sources, load_handling, source_product_scope
+
+    handling = call('warehouse_handling', load_handling, source_params, selected_codes, reference,
+                    input_rows=len(selected_codes))
+    evidence_scope = source_product_scope(source_params, frame, demand, pending, handling)
+    selected_codes = sorted(evidence_scope['history'])
+    history_request = {**source_params, 'order_product_code_list': selected_codes}
+    stage_evidence['warehouse_handling'].update({key + '_count': len(codes) for key, codes in evidence_scope.items()})
     contracts = {}
-    if params.get("cost_apply_cd") or params.get("cost_apply_nm"):
+    if selected_codes and (params.get("cost_apply_cd") or params.get("cost_apply_nm")):
         from app.services.rddbc070_service import get_rddbc070_current_result
-        contracts = call('contract_prices', get_rddbc070_current_result, build_contract_price_params(source_params), input_rows=len(selected_codes))
+        contracts = call('contract_prices', get_rddbc070_current_result, build_contract_price_params(history_request), input_rows=len(selected_codes))
         contract_profile = dict(
             (contracts.get("df").attrs.get("order_contract_price_profile") or {})
             if isinstance(contracts, Mapping) and isinstance(contracts.get("df"), pd.DataFrame) else {}
@@ -978,7 +1067,7 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
     contract_prices = _contract_purchase_price_map(contracts.get("df", pd.DataFrame()))
     cost_apply_code = str(params.get("cost_apply_cd") or "").strip()
     unit_history_params = _without_master_resolved_semantics(
-        build_order_unit_history_params(source_params, reference=reference),
+        build_order_unit_history_params(history_request, reference=reference),
         enabled=master_semantics_resolved,
     )
     unit_history_params['order_unit_product_code_list'] = selected_codes
@@ -987,7 +1076,7 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
     order_history_unit_source = call(
         'order_history_unit_source', get_order_df, unit_history_params,
         mode='order', input_rows=len(selected_codes),
-    )
+    ) if selected_codes else pd.DataFrame()
     order_history_recent_complete, order_history_unit_complete = _unit_history_completeness(
         order_history_unit_source, recent_start=unit_recent_start,
         top=normalize_order_params(unit_history_params, mode='order')['top'],
@@ -997,7 +1086,7 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
         if master_semantics_resolved and not order_history_unit_source.attrs.get('order_unit_scope_applied')
         else order_history_unit_source
     )
-    if isinstance(order_history_unit, pd.DataFrame):
+    if 'order_history_unit_source' in stage_evidence and isinstance(order_history_unit, pd.DataFrame):
         stage_evidence['order_history_unit_source'].update({
             'query_mode': order_history_unit.attrs.get('order_history_query_mode', 'registered_order_display'),
             'dataframe_shape': list(order_history_unit.shape),
@@ -1017,7 +1106,7 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
     )
     three_month_start = (pd.Timestamp(reference) - pd.DateOffset(months=3)).date()
     history_3m_params = build_order_price_history_window_params(
-        source_params,
+        history_request,
         date_from=three_month_start,
         date_to=reference,
     )
@@ -1064,7 +1153,7 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
     history_1y_params = None
     if unresolved_price_codes:
         history_1y_params = build_order_price_history_window_params(
-            source_params,
+            history_request,
             date_from=(pd.Timestamp(reference) - pd.DateOffset(months=12)).date(),
             date_to=three_month_start - timedelta(days=1),
         )
@@ -1108,18 +1197,6 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
     )
     if any(not frame.empty and frame.duplicated(['발주일자', '발주거래처코드', '발주순번', '상세순번']).any() for frame in history_source_frames):
         order_price_history_complete = False
-    pending_params = _without_master_resolved_semantics(
-        build_pending_params(source_params, all_applications=pending_all_applications),
-        enabled=master_semantics_resolved,
-    )
-    pending_params['pending_product_code_list'] = selected_codes
-    pending_source = call('pending_four_business_days', get_expected_inbound_product_totals,
-                          pending_params, input_rows=len(selected_codes))
-    pending = (_filter_order_price_history_products(pending_source, selected_codes)
-               if master_semantics_resolved else pending_source)
-    stage_evidence['pending_four_business_days'].update({
-        'source_rows': len(pending_source), 'scoped_rows': len(pending),
-    })
     log.info(
         '[order_calculation.downstream_scope] company_id=%s selected_products=%s semantic_resolved=%s '
         'customer_scope_mode=%s unit_query_mode=%s raw_source_rows=%s scoped_rows=%s scope_out_rows=%s '
@@ -1132,8 +1209,8 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
         len(order_history_unit), int(order_history_unit_source.attrs.get('order_unit_scope_out_rows', 0)),
         int(order_history_unit_source.attrs.get('order_unit_scope_duplicate_count', 0)),
         order_history_unit_complete,
-        stage_evidence['order_history_unit_source']['source_call_count'],
-        stage_evidence['order_history_unit_source']['elapsed_ms'],
+        stage_evidence.get('order_history_unit_source', {}).get('source_call_count', 0),
+        timings.get('order_history_unit_source', 0),
         len(pending_source), len(pending),
     )
     end = reference + timedelta(days=max(120, int(params["target_days"]) * 4 + 62))
@@ -1148,7 +1225,7 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
             cursor += timedelta(days=1)
     context = business_day_month_context(evaluation_date=reference)
     calendar_status = authority.status if effective_business_day.status == "ready" else "unavailable"
-    return {"snapshot": snapshot, "base": frame, "demand": demand, "erp_order_export_target": erp_target,
+    result = {"snapshot": snapshot, "base": frame, "demand": demand, "erp_order_export_target": erp_target,
             "suppliers": suppliers, "pending": pending, "contracts": contracts,
             "business_dates": business_dates, "calendar_status": calendar_status,
             "elapsed_days": context.elapsed_business_days,
@@ -1179,8 +1256,12 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
             "representative_vendor_period": vendor_period,
             "representative_vendor_days": vendor_lookback_days,
             "diagnostic_candidate_product_codes": candidate_codes,
-            "diagnostic_scoped_product_codes": selected_codes,
+            "diagnostic_scoped_product_codes": sorted(set().union(*evidence_scope.values())),
+            "handling": handling, "procurement_source_scope": evidence_scope,
+            'erp_order_recheck': (pending_observed, pending_params, pending_source.attrs.get('erp_order_open_guard')),
             "diagnostic_stage_evidence": stage_evidence}
+    result.update(call('procurement_policy', general_sources, source_params, result, reference))
+    return result
 
 
 def _index(frame: pd.DataFrame, column="제품코드") -> dict:
@@ -1315,7 +1396,7 @@ def order_scope_row_matches(params: Mapping[str, Any], supplier: Mapping[str, An
     return True
 
 
-def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
+def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None, hospital_parent=False) -> pd.DataFrame:
     assembly_started = time.perf_counter()
     timings = sources.setdefault('performance_ms', {})
     input_order_date = str(params["order_date"])
@@ -1341,6 +1422,8 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
     vendors = _index(sources.get("suppliers", pd.DataFrame()), "product_code")
     pending = _index(sources.get("pending", pd.DataFrame()))
     history_groups = _history_index(sources.get('order_history_unit', pd.DataFrame()))
+    policy_book = sources.get('price_book')
+    expanded_units = _history_index(policy_book['unit_history']) if policy_book else {}
     order_price_3m = sources.get('order_price_3m')
     order_price_1y = sources.get('order_price_1y')
     if order_price_3m is None or order_price_1y is None:
@@ -1395,6 +1478,7 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
             demand, reference, recent_3m_avg, previous_3m_avg, completed_months,
         )
         frequency_grade = str(basic.get("출고빈도등급") or demand.get("출고빈도등급") or "").strip().upper()
+        grade_missing = basic.get('출고자료상태') == '승인자료에 제품 없음'
         trend_rate, trend_adjustment, trend_reason = demand_trend_adjustment(
             recent_3m_avg=recent_3m_avg,
             previous_3m_avg=previous_3m_avg,
@@ -1403,13 +1487,16 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
         )
         adjusted_plan = base_plan * (Decimal(1) + trend_adjustment) if base_plan is not None else None
         plans = {}
+        # Missing grade authority must not bypass the existing F/X exclusions.
         forecast_ready = bool(
             adjusted_plan is not None and adjusted_plan > 0 and basis and "부족" not in basis
+            and frequency_grade not in ('UNAVAILABLE', '자료 부족')
         )
         if forecast_ready:
             plans[next_month_key if closing_cycle_next_month_policy else reference.strftime("%Y%m")] = adjusted_plan
         # Explicit future plans may be supplied by an existing adapter; never extend current plan.
-        plans.update(sources.get("future_plans", {}).get(code, {}))
+        if not grade_missing:
+            plans.update(sources.get("future_plans", {}).get(code, {}))
         next_month_plan = decimal_or_none(plans.get(next_month_key))
         next_month_business_days = int(month_day_counts.get(next_month_key, 0))
         next_month_daily = (
@@ -1443,7 +1530,7 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
             else "수요근거 없음"
         )
         fallback_reason = trend_reason
-        if (not closing_cycle_next_month_policy and not plans and sources.get("normal_outbound_verified")
+        if (not grade_missing and not closing_cycle_next_month_policy and not plans and sources.get("normal_outbound_verified")
                 and current_actual is not None and current_actual > 0 and elapsed):
             daily = current_actual / Decimal(elapsed)
             # Actual-pace fallback is allowed only within the known current month.
@@ -1460,10 +1547,15 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
             hd = sd = None
             daily = None
         pending_qty = decimal_or_none(pending.get(code, {}).get("입고예정수량", 0))
+        included, handling_reason, excluded_reason = True, '', ''
+        if sources.get('procurement_policy_version'):
+            from app.services.order_procurement_policy import eligibility
+            included, handling_reason, excluded_reason = eligibility(code, params, sources.get('handling'), stock, pending_qty)
         increasing = trend_adjustment > 0
         demand_ms += (time.perf_counter() - demand_started) * 1000
         unit_started = time.perf_counter()
         selected_history = history_groups.get((code, vendor_code), [])
+        expanded = expanded_units.get((code, vendor_code), [])
         unit_period = sources.get('order_history_unit_period') or []
         recent_period = sources.get('order_history_unit_recent_period') or []
         if vendor_code and len(unit_period) == 2 and len(recent_period) == 2:
@@ -1471,14 +1563,22 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
                 selected_history, recent_start=recent_period[0], period=unit_period,
                 recent_complete=bool(sources.get('order_history_recent_complete', sources.get('order_history_complete', False))),
                 full_complete=bool(sources.get('order_history_complete', False)),
+                complete_history=expanded,
             )
         elif vendor_code:
-            unit, unit_reason = infer_order_unit(selected_history)
-            recent_order_count = len(selected_history)
+            observations = order_unit_observations(selected_history, complete_history=expanded)
+            unit, unit_reason = infer_order_unit(observations)
+            recent_order_count = len(observations)
         else:
             unit, unit_reason, recent_order_count = None, '대표매입처 사용자확인', 0
         if len(unit_period) != 2 and not sources.get('order_history_complete', False):
             unit, unit_reason = None, '발주이력 완전성 사용자확인'
+        if unit is None and included and policy_book and '완전성' not in unit_reason:
+            if expanded:
+                unit, expanded_reason, recent_order_count = _infer_unit_from_windows(
+                    expanded, recent_start=recent_period[0], period=unit_period,
+                    recent_complete=True, full_complete=True)
+                unit_reason = '다른 적용처 포함 / ' + expanded_reason
         unit_ms += (time.perf_counter() - unit_started) * 1000
         price_started = time.perf_counter()
         price = None
@@ -1503,13 +1603,19 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
                     price_source, price_decision = "최근1년발주단가", "확정"
         if price is None:
             price_source, price_decision = "미확정", "REVIEW"
+        price_evidence = {}
+        history_scope = sources.get('procurement_source_scope')
+        history_loaded = history_scope is None or code in history_scope['history']
+        if included and policy_book and history_loaded:
+            from app.services.order_procurement_policy import select_price
+            price, price_source, price_evidence = select_price(policy_book, code, vendor_code, price_key[1])
+            price_decision = '확정' if price is not None else 'REVIEW'
         price_ms += (time.perf_counter() - price_started) * 1000
         quantity_started = time.perf_counter()
         default_unit_allowed = "완전성 사용자확인" not in unit_reason
-        quantity = calculate_quantities(stock=stock if stock is not None else Decimal(0),
-                                       pending=pending_qty, safety_demand=sd if stock is not None else None,
+        quantity = calculate_quantities(stock=stock, pending=pending_qty, safety_demand=sd,
                                        horizon_demand=hd, unit=unit, increasing=increasing,
-                                       default_unit_allowed=default_unit_allowed, price=price)
+                                       default_unit_allowed=default_unit_allowed, price=high_price_value(price, price_evidence))
         current_month_spike = bool(
             not closing_cycle_next_month_policy and forecast_ready
             and sources.get("normal_outbound_verified")
@@ -1517,7 +1623,7 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
             and stock is not None and pending_qty is not None
             and current_actual >= adjusted_plan * Decimal(3)
             and current_actual - adjusted_plan >= Decimal(10)
-            and current_actual > stock + pending_qty
+            and current_actual > quantity["가용예정재고"]
             and quantity["추천 발주수량"] == 0
         )
         quantity_ms += (time.perf_counter() - quantity_started) * 1000
@@ -1571,19 +1677,24 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
         row["이전3개월평균"] = previous_3m_avg
         row["추세증감률"] = trend_rate * 100 if trend_rate is not None else None
         row["수요조정률"] = trend_adjustment * 100
-        row["가용예정재고"] = stock + pending_qty if stock is not None and pending_qty is not None else None
         row["추천대비수정수량"] = Decimal(0) if quantity["추천 발주수량"] is not None else None
         actual = quantity["실제 발주수량"]
-        row.update(amounts(actual if actual is not None else Decimal(0), price) if actual is not None else amounts(Decimal(0), None))
-        small_unit_review = quantity["수량조정정책"] == "미확정 소량 발주 보류" and (
-            stock is not None and (stock <= 0 or quantity["발주trigger"] is True))
+        row.update(amounts_for_row(actual, {**row, **price_evidence}) if actual is not None else amounts(Decimal(0), None))
+        small_unit_review = quantity["수량조정정책"] == "미확정 소량 발주 보류"
         row["계산상태"] = "수요/재고 사용자확인" if actual is None or small_unit_review else (
             "발주해당" if actual > 0 else "발주 필요 없음")
+        if grade_missing:
+            row['조달주의'] = ' / '.join(filter(None, (row['조달주의'], '승인 출고등급 확인 필요')))
         if small_unit_review:
             row["조달주의"] += " / 미확정 단위 소량 발주 보류·재고위험 사용자확인"
         row["발주사유/계산근거"] = _order_reason(row, len(horizon))
         if quantity['수량조정정책'] == '확정 이력단위' and quantity['최소수량 적용']:
-            row['조달주의'] = '최소 발주단위 1회분 적용/원 필요수량보다 큰 추천수량 확인'
+            row['조달주의'] += ' / 최소 발주단위 1회분 적용/원 필요수량보다 큰 추천수량 확인'
+        if stock is not None and sd is not None and stock < sd:
+            covered = quantity["가용예정재고"] is not None and quantity["가용예정재고"] >= sd
+            warning = ("실재고 안전기준 미달·입고 전 긴급재고 확인" if covered
+                       else "실재고 안전기준 미달·긴급재고 확인")
+            row['조달주의'] = ' / '.join(filter(None, (warning, row['조달주의'])))
         if pending_qty is not None and pending_qty > 0 and unit is None:
             row["조달주의"] += " / 입고예정 잔량은 발주단위 근거 아님"
         if current_month_spike:
@@ -1597,6 +1708,14 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
             row["조달주의"] += " / 대표매입처 사용자확인"
         if params.get("stock_apply_nm") and not params.get("stock_apply_cd"):
             row["조달주의"] += " / 재고적용처별 현재고 authority 확인 필요"
+        if sources.get('procurement_policy_version'):
+            row.update({'발주대상': included, '대상선정근거': handling_reason, '제외사유': excluded_reason, **price_evidence})
+            if price is not None and (price_evidence.get('단가금액계약') == '미확정' or price_evidence.get('과세구분') == '미확정'):
+                row['단가판정'] = '단가확정·금액 세금근거 확인 필요'
+            if not included:
+                row['계산상태'] = '발주대상 제외'
+                row['실제 발주수량'] = None
+                row.update(amounts(Decimal(0), None))
         output.append(row)
     build_started = time.perf_counter()
     result = pd.DataFrame(output)
@@ -1611,6 +1730,13 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
     spike_warning = result["조달주의"].fillna("").astype(str).str.contains(
         "당월 출고 급증 사용자확인", regex=False,
     ) if "조달주의" in result else pd.Series(False, index=result.index)
+    receipt_risk = pd.Series(
+        [stock is not None and not pd.isna(stock) and available is not None and not pd.isna(available)
+         and safety is not None and not pd.isna(safety) and stock < safety <= available
+         for stock, available, safety in zip(result.get("재고수량", ()), result.get("가용예정재고", ()),
+                                              result.get("안전재고 기준수량", ()))],
+        index=result.index, dtype=bool,
+    )
     before_rows = len(result)
     filter_diagnostics = {
         "total_product_rows": before_rows,
@@ -1623,6 +1749,8 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
                 <= pd.to_numeric(result["안전재고 기준수량"], errors="coerce")
             ).fillna(False).sum()
         ) if not result.empty and {"재고수량", "안전재고 기준수량"}.issubset(result.columns) else 0,
+        "projected_at_or_below_safety_stock_rows": int(result["발주trigger"].eq(True).sum())
+        if "발주trigger" in result else 0,
         "calculated_order_positive_rows": int((pd.to_numeric(result["계산 발주수량"], errors="coerce") > 0).sum()) if "계산 발주수량" in result else 0,
         "recommended_order_positive_rows": int((pd.to_numeric(result["추천 발주수량"], errors="coerce") > 0).sum()) if "추천 발주수량" in result else 0,
         "expected_inbound_positive_rows": int((pd.to_numeric(result["입고예정수량"], errors="coerce") > 0).sum()) if "입고예정수량" in result else 0,
@@ -1632,10 +1760,34 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
             result["계산상태"].ne("발주해당") & spike_warning
         ).sum()) if "계산상태" in result else 0,
     }
-    if params.get("only_needed") and not result.empty:
-        result = result.loc[result["계산상태"].isin(("발주해당", "수요/재고 사용자확인"))].copy()
-    if params.get("query_mode") == "확인 필요" and not result.empty:
-        result = result.loc[result["계산상태"].str.contains("확인") | result["발주단가"].isna() | result["발주처코드"].eq("") | spike_warning].copy()
+    if sources.get('procurement_policy_version') and params.get('query_mode') != '전체' and not result.empty:
+        excluded = result.loc[~result['발주대상'], ['회사', '제품코드', '제품명', '규격', '제외사유']
+                              if '규격' in result else ['회사', '제품코드', '제품명', '제외사유']]
+        filter_diagnostics['warehouse_excluded_count'] = len(excluded)
+        filter_diagnostics['warehouse_exclusion_reasons'] = excluded['제외사유'].value_counts().to_dict()
+        if references is not None and not excluded.empty:
+            references['excluded'] = excluded
+        result = result.loc[result['발주대상']].copy()
+    if not result.empty:
+        positive = result["추천 발주수량"].gt(0).fillna(False)
+        review = result["계산상태"].str.contains("확인", na=False)
+        needs_check = (review | result["발주단가"].isna() | result["발주처코드"].eq("")
+                       | (positive & (result["발주단위"].isna() | result["발주금액(부가세포함)"].isna()))
+                       | spike_warning.reindex(result.index, fill_value=False)
+                       | receipt_risk.reindex(result.index, fill_value=False))
+        risk_reference = receipt_risk.reindex(result.index, fill_value=False) & ~positive
+        filter_diagnostics.update(positive_count=int(positive.sum()),
+                                  positive_review_count=int((positive & needs_check).sum()),
+                                  positive_unit_missing=int((positive & result["발주단위"].isna()).sum()),
+                                  positive_amount_missing=int((positive & result["발주금액(부가세포함)"].isna()).sum()),
+                                  review_reference_count=int(((review & ~positive) | risk_reference).sum()))
+        if params.get("only_needed"):
+            reference_rows = (review & ~positive) | risk_reference
+            if references is not None and not hospital_parent and reference_rows.any():
+                references['review'] = result.loc[reference_rows].copy()
+            result = result.loc[(positive | review | risk_reference) if hospital_parent else positive].copy()
+        elif params.get("query_mode") == "확인 필요":
+            result = result.loc[needs_check].copy()
     timings['only_needed_filter'] = (time.perf_counter() - filter_started) * 1000
     filter_diagnostics["only_needed_after_rows"] = len(result)
     filter_diagnostics["excluded_by_only_needed_rows"] = before_rows - len(result) if params.get("only_needed") else 0
@@ -1644,6 +1796,8 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
         "no_order_required": int(status_counts.get("발주 필요 없음", 0)),
     }
     result.attrs["order_filter_diagnostics"] = filter_diagnostics
+    if sources.get('procurement_policy_version'):
+        result.attrs['procurement_policy_version'] = sources['procurement_policy_version']
     log.info(
         "[order_calculation.filter_diagnostics] company_id=%s query_mode=%s diagnostics=%s",
         params["company_id"], params.get("query_mode"), filter_diagnostics,
@@ -1657,7 +1811,7 @@ def assemble_result(params: Mapping[str, Any], sources: dict) -> pd.DataFrame:
     return result.reset_index(drop=True)
 
 
-def get_order_calculation_result(params=None, *, source_loader: Callable = load_sources):
+def get_order_calculation_result(params=None, *, source_loader: Callable = load_sources, parent_references=None):
     started = time.perf_counter()
     request_started_at = datetime.now().isoformat(timespec="seconds")
     request_started_monotonic = time.monotonic()
@@ -1684,6 +1838,11 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
     if current is None or (q.get("company_id") is not None and int(q["company_id"]) != int(current)):
         raise ValueError("현재 회사와 발주계산 회사가 일치하지 않습니다.")
     q["company_id"] = int(current)
+    from app.services.order_vendor_recalculation import capture_query_scope, verify_query_scope, _owner
+    bound_scope = capture_query_scope()
+    bound_owner = _owner() if bound_scope is not None else None
+    if bound_scope is not None and int(bound_scope['company_id']) != int(current):
+        raise PermissionError('발주 조회 회사와 권한 범위가 다릅니다.')
     if source_loader is load_sources and not (
         q.get("_order_stock_scope_resolved")
         and q.get("_order_stock_scope_policy") == "saved"
@@ -1755,7 +1914,8 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
             )
             return {**snapshot, "action": ACTION, "title": ACTION, "table": TABLE, "meta": snapshot_meta}
         post_source_started = time.perf_counter()
-        frame = assemble_result(q, sources)
+        references = {} if parent_references is None else parent_references
+        frame = assemble_result(q, sources, references=references, hospital_parent=parent_references is not None)
         order_filter_diagnostics = dict(frame.attrs.get("order_filter_diagnostics") or {})
     timings = sources.setdefault("performance_ms", {})
     primary = ["제품코드", "제품명", "규격", "제품등록 발주처코드", "제품등록 발주처",
@@ -1829,6 +1989,18 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
                      f" | 재고적용처코드 {q.get('stock_apply_cd') or ''}"
                      f" | 재고적용처명 {q.get('stock_apply_nm') or ''}"
                      f" | 안전재고 {conditions.safety_days}일 | 적정재고 {conditions.target_days}일 | {payment}")
+    location_params = {**q, **{k: v for k, v in (sources.get('source_params') or {}).items() if k.startswith('_order_stock') or k == 'stock_cd_list'}}
+    from app.services.order_stock_location_scope import stock_display_conditions
+    stock_display = stock_display_conditions(location_params)
+    query_summary += ' | 재고위치 ' + stock_display['stock_location_details']
+    if stock_display['stock_location_codes']:
+        frame.attrs['order_query_conditions'] = {
+            '입력 발주일': input_order_date, '유효 발주일': effective_order_date,
+            '재고위치코드': stock_display['stock_location_codes'], '재고위치': stock_display['stock_location_details'],
+            '재고위치 조건 출처': stock_display['stock_location_source'],
+            '실제 발주처 적용기준': q.get('actual_vendor_basis', '대표매입처'),
+            '단가적용처코드': q.get('cost_apply_cd') or '', '재고적용처코드': q.get('stock_apply_cd') or '',
+        }
     for field, label in (("physic_cd", "제품코드"),
                          ("physic_nm", "제품명"), ("order_vendor_nm", "발주처"),
                          ("order_staff_nm", "발주담당자"), ("pharma_staff_nm", "제약담당자"),
@@ -1852,6 +2024,8 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
     meta = {**snapshot.get("meta", {}), "company_id": int(current), "result_status": "success", "row_count_total": len(frame),
             "erp_order_export_target": sources.get('erp_order_export_target'),
             "actual_vendor_basis": q.get('actual_vendor_basis', '대표매입처'),
+            "procurement_policy_version": sources.get('procurement_policy_version'),
+            "order_display_conditions": stock_display,
             "row_count": len(display), "full_source_row_count": len(frame), "download_row_count": len(frame),
             "source_call_count": len(measurement["queries"]), "source_queries": measurement["queries"],
             "performance_ms": dict(sources.get('performance_ms', {})),
@@ -1898,6 +2072,7 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
                 "unmatched_user": int((frame.get("발주담당자코드", pd.Series(dtype="object")).fillna("").astype(str).str.strip().ne("") & frame.get("발주담당자", pd.Series(dtype="object")).fillna("").astype(str).str.strip().eq("")).sum()),
             },
              "order_filter_diagnostics": order_filter_diagnostics,
+             "actual_quantity_total": str(frame["실제 발주수량"].sum()),
              "settlement_rounding_status": "정산 반올림 미적용(원 계산 보존)", "full_source_ready": True}
     timings["post_source_result_ready"] = (time.perf_counter() - post_source_started) * 1000
     timings["post_source_total"] = (time.perf_counter() - post_source_started) * 1000
@@ -1927,7 +2102,13 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
     }
     perf_summary = order_calculation_performance_summary(timings)
     artifact_path = write_manual_validation_evidence(q, evidence)
-    meta["manual_validation_evidence"] = evidence
+    # The complete diagnostic stays in its audit file, not in every chat/context copy.
+    meta["manual_validation_evidence"] = {
+        **evidence,
+        "product_sets": {k: {n: v for n, v in info.items() if n != 'codes'}
+                         for k, info in evidence["product_sets"].items()},
+        "canonical_result": {k: v for k, v in evidence["canonical_result"].items() if k != 'rows'},
+    }
     meta["manual_validation_artifact_path"] = artifact_path
     log.info("[order_calculation.query] company_id=%s rows=%s snapshot=%s source_call_count=%s elapsed_ms=%s",
               current, len(frame), meta.get("snapshot_manifest_id"), meta["source_call_count"],
@@ -1949,10 +2130,17 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
     from app.services.snapshot_product_information_service import project_product_information_payload_for_viewer
     viewer_projection_started = time.perf_counter()
     projected_payload = project_product_information_payload_for_viewer(payload)
+    if bound_scope is not None:
+        verify_query_scope(bound_scope)
+        if bound_owner != _owner():
+            raise PermissionError('조회 중 사용자 또는 대화방이 변경되었습니다.')
+        projected_payload['meta']['order_query_scope'] = dict(bound_scope)
+        projected_payload['meta']['source_room_id'] = bound_owner[2]
     timings["viewer_projection"] = (time.perf_counter() - viewer_projection_started) * 1000
     meta["performance_ms"] = dict(timings)
     from app.services.order_vendor_recalculation import remember
-    remember(projected_payload, sources)
+    if parent_references is None:
+        remember(projected_payload, sources, references=references)
     return projected_payload
 
 

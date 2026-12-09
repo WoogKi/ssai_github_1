@@ -267,7 +267,8 @@ def main() -> int:
     )
     assert "ROW_NUMBER() OVER" in authority_sql
     assert "VendorAggregate" in authority_sql
-    assert "VendorCount90" in authority_sql
+    assert authority_sql.count("FROM VendorAggregate") == 1
+    assert "CASE WHEN vendor_event_count > 0 THEN 0 ELSE 1 END" in authority_sql
     assert "recent_inbound_vendor_count_90" in authority_sql
     assert authority_binds["vendor_start"] == "20260528"
     assert authority_binds["vendor_count_start"] == "20260528"

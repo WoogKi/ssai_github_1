@@ -297,6 +297,7 @@ def sanitize_llm_mapping(value: Any, *, profile: dict[str, Any] | None = None, k
         return {
             str(k): sanitize_llm_mapping(v, profile=profile, key=k)
             for k, v in value.items()
+            if k not in ('order_query_scope', 'order_vendor_recalculation_token')
         }
     if isinstance(value, (list, tuple, set)):
         return [sanitize_llm_mapping(v, profile=profile, key=key) for v in value]

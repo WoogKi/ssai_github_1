@@ -1155,8 +1155,8 @@ def compose_verified_analysis_output(table: str, interpretation: str,
 def fit_analysis_context(context: dict, limit: int, *, question: str = "",
                          diagnostics: dict | None = None) -> dict:
     """Fit model evidence without changing the cached source or reconciled totals."""
-    if "query_scope" in context:
-        context = {k: v for k, v in context.items() if k != "query_scope"}
+    if any(key in context for key in ('query_scope', 'order_query_scope')):
+        context = {k: v for k, v in context.items() if k not in ('query_scope', 'order_query_scope')}
     size = lambda value: len(json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":")))
     if diagnostics is not None:
         diagnostics["original_chars"] = size(context)

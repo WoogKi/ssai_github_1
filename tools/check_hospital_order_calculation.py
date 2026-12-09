@@ -111,20 +111,22 @@ class HospitalTests(unittest.TestCase):
             csv, excel = chat._make_table_downloads(frame)
         excel_seconds = time.perf_counter() - started
         workbook = openpyxl.load_workbook(excel)
-        self.assertEqual(workbook.sheetnames, ['실제배분', '참고표_합계제외'])
-        actual, reference = workbook.worksheets
+        self.assertEqual(workbook.sheetnames, ['실제배분', '참고표_합계제외', '내부_실제배분', '내부_참고원본'])
+        actual, reference = workbook.worksheets[:2]
         self.assertEqual(actual.max_row - 1, 1789)
         self.assertEqual(reference.max_row - 1, 1789 + 1115)
-        from app.ui.order_calculation_presentation import LABELS
-        self.assertEqual(list(next(actual.values)), [LABELS.get(c, c) for c in frame.columns])
-        self.assertEqual(list(next(reference.values)), [LABELS.get(c, c) for c in shown.columns])
+        from app.ui.order_calculation_presentation import LABELS, display_columns
+        self.assertEqual(list(next(actual.values))[:4], ['제품코드','제품명','규격','실제 발주처'])
+        self.assertEqual(list(next(reference.values)), [LABELS.get(c, c) for c in display_columns(shown.columns,hospital=True)])
+        self.assertEqual(list(next(workbook['내부_실제배분'].values)), list(frame))
+        self.assertEqual(list(next(workbook['내부_참고원본'].values)), list(shown))
         for sheet in (actual, reference):
             header = list(next(sheet.values))
             cells = [row[header.index('실제 발주수량')] for row in list(sheet.rows)[1:]]
             self.assertEqual(sum(D(str(c.value)) for c in cells if c.data_type == 'n' and c.value is not None), D(178900))
         actual_rows = list(actual.values)
         for column in ('발주단가', '발주금액(부가세포함)'):
-            index = actual_rows[0].index(column)
+            index = actual_rows[0].index(LABELS.get(column,column))
             self.assertEqual(sum(D(str(row[index])) for row in actual_rows[1:]), sum(frame[column]))
         header = list(next(reference.values))
         self.assertIsNone(reference.cell(2, header.index('입고예정수량') + 1).value)
@@ -173,9 +175,11 @@ class HospitalTests(unittest.TestCase):
                                   caption=MagicMock(), button=MagicMock(return_value=True),
                                   rerun=MagicMock(side_effect=Rerun))
         kwargs = dict(key_suffix='fixture', table_key='fixture', download_df=frame,
+                      clicked_meta={'order_query_scope':{'company_id':3,'user_id':'fixture','epoch':1}},
                       csv_name='fixture.csv', xlsx_name='fixture.xlsx', prompt='', clicked_action=h.ACTION,
                       expected_rows=1789, display_rows=300)
         with patch.object(chat, 'st', fake_st), \
+             patch('app.services.erp_table_query_service.query_scope', return_value={'company_id':3,'user_id':'fixture','epoch':1}), \
              patch.object(chat, '_select_sims_analysis_ctx_for_table', return_value=({}, 'fixture')), \
              patch.object(chat, '_get_sims_download_lazy_threshold_rows', return_value=1), \
              patch.object(chat, '_render_sims_result_actions_fragment') as rendered, \
@@ -597,7 +601,7 @@ class HospitalTests(unittest.TestCase):
         self.assertEqual(pd.read_csv(csv)['실제 발주수량'].sum(), 2060)
         self.assertFalse(actual['제품코드'].eq('P1').any())
         self.assertEqual(reference_sheet.loc[reference_sheet['제품코드'].eq('P1'), '실제 발주수량'].iloc[0], '참고: 0')
-        self.assertEqual(actual['발주금액(부가세포함)'].sum(), sum(frame['발주금액(부가세포함)']))
+        self.assertEqual(actual['발주금액'].sum(), sum(frame['발주금액(부가세포함)']))
 
     def test_hospital_analysis_does_not_copy_reference_attrs(self):
         from copy import deepcopy
@@ -659,8 +663,9 @@ class HospitalTests(unittest.TestCase):
         self.assertEqual(display['실제 발주수량'].sum(), D(5200))
         self.assertEqual(result['실제 발주수량'].sum(), D(2600))
         children = display.loc[display['제품코드'].isna()]
-        self.assertTrue(children[display.columns[:display.columns.get_loc('실제 발주수량')]].isna().all().all())
-        self.assertTrue(children.loc[:, '입고예정수량':].isna().all().all())
+        self.assertTrue(children[['제품코드','제품명','규격','재고수량','입고예정수량']].isna().all().all())
+        self.assertEqual(children['현재발주수량'].tolist(), result['현재발주수량'].tolist())
+        self.assertEqual(children['발주단가'].tolist(), result['발주단가'].tolist())
         self.assertTrue(display.columns.is_unique)
         self.assertIn('원계산 재고적용처', display)
         pd.testing.assert_frame_equal(saved, result)
@@ -947,11 +952,14 @@ class HospitalTests(unittest.TestCase):
         params.update(stock_apply_cd='',stock_apply_nm='fixture')
         unresolved = h.base.assemble_result(params, data)
         self.assertGreater(normal.iloc[0]['실제 발주수량'], 0)
-        self.assertGreater(unresolved.iloc[0]['계산 발주수량'], 0)
+        self.assertIsNone(unresolved.iloc[0]['가용예정재고'])
+        self.assertIsNone(unresolved.iloc[0]['계산 발주수량'])
         self.assertIsNone(unresolved.iloc[0]['추천 발주수량'])
         self.assertIsNone(unresolved.iloc[0]['실제 발주수량'])
         needed = h.base.apply_application_defaults({**params,'query_mode':'발주해당자료만'})
-        review = h.base.assemble_result(needed,data)
+        refs = {}
+        self.assertTrue(h.base.assemble_result(needed, data, references=refs).empty)
+        review = refs['review']
         self.assertEqual(len(review), 1)
         self.assertEqual(review.iloc[0]['계산상태'], '수요/재고 사용자확인')
         self.assertIsNone(review.iloc[0]['실제 발주수량'])
@@ -1183,9 +1191,11 @@ render_hospital_order_table({'id': st.session_state.get('message_id', 'message-1
         payload = {'action': h.ACTION, 'title': h.ACTION, 'df': frame, 'df_display': frame.copy(),
                    'params': {'company_id': 3, '_display_context': 'panel'}, 'final': True,
                    'meta': {'hospital_order_calculation': True, 'company_id': 3,
+                            'order_query_scope':{'company_id':3,'user_id':'fixture','epoch':1},
                             'row_count_total': len(frame), 'result_status': 'success', 'allocation_quantity': '2600'}}
         state = {'__sims_push_count': 0}
         with patch.object(st, 'session_state', state), \
+             patch('app.services.erp_table_query_service.query_scope', return_value=payload['meta']['order_query_scope']), \
              patch.object(chat, 'wire_chat_context'), patch.object(chat, 'drain_inbox_to_chat'), \
              patch.object(chat, '_append_finalized_nlq_case'), \
              patch.object(chat, 'maybe_create_structured_presentation', return_value={'status': 'skipped'}), \
@@ -1208,7 +1218,7 @@ render_hospital_order_table({'id': st.session_state.get('message_id', 'message-1
              patch('app.services.snapshot_product_information_service.project_product_information_frame_for_viewer', side_effect=lambda df: df.copy()):
             csv, excel = _make_table_downloads(frame)
         sheets = pd.read_excel(excel, sheet_name=None)
-        self.assertEqual(list(sheets), ['실제배분', '참고표_합계제외'])
+        self.assertEqual(list(sheets), ['실제배분', '참고표_합계제외', '내부_실제배분', '내부_참고원본'])
         for sheet in sheets.values():
             self.assertEqual(pd.to_numeric(sheet['실제 발주수량'], errors='coerce').sum(), 2600)
         reference = sheets['참고표_합계제외']
@@ -1730,7 +1740,8 @@ class MasterPreflightTests(unittest.TestCase):
              patch.object(h, 'query_to_df', side_effect=[totals(),totals()]) as aggregate, \
              patch('app.services.rddbc070_service.get_rddbc070_current_df',return_value=pd.DataFrame()):
             # Mock parent does not invoke capture, so supply the scope at its normal capture boundary.
-            def parent_result(q, *, source_loader):
+            def parent_result(q, *, source_loader, parent_references):
+                self.assertEqual(parent_references, {})
                 source_loader(q)
                 return payload
             parent.side_effect = parent_result

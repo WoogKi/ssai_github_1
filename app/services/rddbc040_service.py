@@ -311,6 +311,7 @@ def search_goods_full(
     insu_cd: str = "",
     barcode: str = "",
     ven_nm_kw: str = "",
+    order_vendor_nm_kw: str = "",
     maker_manager_nm_kw: str = "",
     order_vendor_manager_nm_kw: str = "",
     group_name_kw: str = "",
@@ -353,6 +354,7 @@ def search_goods_full(
     insu_cd = (insu_cd or "").strip()
     barcode = (barcode or "").strip()
     ven_nm_kw = (ven_nm_kw or "").strip()
+    order_vendor_nm_kw = (order_vendor_nm_kw or "").strip()
     maker_manager_nm_kw = (maker_manager_nm_kw or "").strip()
     order_vendor_manager_nm_kw = (order_vendor_manager_nm_kw or "").strip()
     group_name_kw = (group_name_kw or "").strip()
@@ -422,6 +424,10 @@ CROSS APPLY (
 """.strip()
 
     from_join_calc = f"{from_join}\n{calc_apply}"
+
+    if order_vendor_nm_kw:
+        where.append(f"ISNULL({extra['order_vendor_nm']}, '') LIKE ?")
+        params.append(f"%{order_vendor_nm_kw}%")
 
     append_product_master_filter_clauses(
         where,

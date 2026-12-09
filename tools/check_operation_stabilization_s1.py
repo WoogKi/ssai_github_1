@@ -158,6 +158,7 @@ class AuthorityContracts(unittest.TestCase):
         text = " ".join(captured.output)
         self.assertIn("19161.0", text)
         self.assertIn("central_stage=selected_company_permissions", text)
+        self.assertIn("central_error_class=OperationalError", text)
         self.assertIn("outcome=error", text)
         self.assertNotIn("synthetic-private-password", text)
 

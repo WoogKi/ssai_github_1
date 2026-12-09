@@ -50,6 +50,7 @@ class ErpTableFeatureSpec:
     nlq_enabled: bool = True
     scope_bound: bool = False
     result_analysis_enabled: bool = True
+    result_scope_key: str = ''
 
 
 RDDBC070 = ErpTableFeatureSpec(
@@ -295,7 +296,7 @@ ORDER_CALCULATION = ErpTableFeatureSpec(
         export_function="app.services.order_calculation_service.get_order_calculation_export_df",
         view_function="app.sims.views.order_calculation_view.view_order_calculation",
         payload_key="__order_calculation_last_payload",
-    ),), menu_business_group="재고관리", menu_target="발주 계산",
+    ),), menu_business_group="재고관리", menu_target="발주 계산", result_scope_key='order_query_scope',
 )
 
 HOSPITAL_ORDER_CALCULATION = ErpTableFeatureSpec(
@@ -311,7 +312,7 @@ HOSPITAL_ORDER_CALCULATION = ErpTableFeatureSpec(
         export_function="app.services.hospital_order_calculation_service.get_hospital_order_calculation_export_df",
         view_function="app.sims.views.order_calculation_view.view_hospital_order_calculation",
         payload_key="__io_hospital_order_calculation_last_payload", nlq_period_policy="explicit_only",
-    ),), menu_business_group="재고관리", menu_target="병원발주계산",
+    ),), menu_business_group="재고관리", menu_target="병원발주계산", result_scope_key='order_query_scope',
 )
 
 def _payment_features():

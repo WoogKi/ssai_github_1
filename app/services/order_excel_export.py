@@ -66,6 +66,8 @@ def project_orders(frame, *, company_id, hospital=False, target=None):
             raise ValueError('최종 발주수량을 확인하세요.')
         if quantity <= 0:
             continue
+        if row.get('발주대상') is False or row.get('계산상태') == '발주대상 제외':
+            raise ValueError('발주대상 제외 제품의 양수 수량을 ERP에 내보내지 않았습니다.')
         amounts(quantity, None)
         if quantity >= 10**15:
             raise ValueError('수량이 Excel의 정확한 숫자 범위를 초과합니다.')
@@ -125,7 +127,7 @@ def _excel_bytes(frame):
     return content.getvalue()
 
 
-def build_download(projected, *, now=None):
+def build_download(projected, *, hospital=False, now=None):
     if projected.empty or tuple(projected.columns) != COLUMNS:
         raise ValueError('확정 발주수량이 0보다 큰 대상이 없습니다.')
     if now is None:
@@ -134,7 +136,8 @@ def build_download(projected, *, now=None):
     if not isinstance(now, datetime):
         raise ValueError('파일 생성 시각을 확인하세요.')
     stamp = now.strftime('%Y%m%d_%H%M%S_') + f'{now.microsecond//1000:03d}'
-    total_filename = f'발주_전체_{stamp}.xlsx'
+    prefix = '병원발주계산' if hospital else '발주계산'
+    total_filename = f'{prefix}_전체_{stamp}.xlsx'
     files = [(total_filename, _excel_bytes(projected))]
     used = {total_filename.casefold()}
     for code, group in projected.groupby('발주처코드', sort=True, dropna=False):
@@ -142,7 +145,7 @@ def build_download(projected, *, now=None):
         if len(names) > 1:
             raise ValueError('동일 발주처코드의 명칭이 일치하지 않습니다.')
         name = next(iter(names), '')
-        stem = f'발주_{safe_filename_part(name)}_{safe_filename_part(code)}_{stamp}'
+        stem = f'{prefix}_{safe_filename_part(name)}_{safe_filename_part(code)}_{stamp}'
         filename, serial = stem+'.xlsx', 1
         while filename.casefold() in used:
             serial += 1
@@ -153,5 +156,5 @@ def build_download(projected, *, now=None):
     with ZipFile(content, 'w', compression=ZIP_DEFLATED) as archive:
         for filename, data in files:
             archive.writestr(filename, data)
-    return OrderExport(content.getvalue(), f'발주_전체및발주처별_{stamp}.zip', 'application/zip',
+    return OrderExport(content.getvalue(), f'{prefix}_전체및발주처별_{stamp}.zip', 'application/zip',
                        len(projected), len(files) - 1, tuple(n for n, _ in files))

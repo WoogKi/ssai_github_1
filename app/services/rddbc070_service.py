@@ -577,6 +577,14 @@ def normalize_rddbc070_params(
     out["_order_contract_projection_only"] = bool(
         out.get("_order_contract_projection_only")
     )
+    pairs = out.get('_order_contract_pairs')
+    if pairs is not None:
+        if not out['_order_contract_projection_only'] or not isinstance(pairs, (list, tuple)) or not pairs:
+            raise ValueError('발주 계약단가의 제품·적용처 범위를 확인하세요.')
+        if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 or
+               any(not isinstance(v, str) or not v.strip() for v in pair) for pair in pairs):
+            raise ValueError('계약단가 식별 코드는 문자열 쌍이어야 합니다.')
+        out['_order_contract_pairs'] = sorted(set(tuple(v.strip() for v in pair) for pair in pairs))
     limits = registered_query_limits(out)
     out["display_top"] = limits.display_top
     out["source_top"] = limits.source_top
@@ -617,7 +625,7 @@ def _use_order_contract_price_minimal_sql(params: dict[str, Any]) -> bool:
     """Use a join-free R070 path only for the exact order-calculation contract."""
     return bool(
         params.get("_order_contract_projection_only")
-        and _clean(params.get("ven_cd"))
+        and (_clean(params.get("ven_cd")) or params.get('_order_contract_pairs'))
         and not _clean(params.get("ven_nm"))
         and not _clean(params.get("physic_nm"))
     )
@@ -656,9 +664,19 @@ def _order_contract_price_minimal_filters(
     clauses = [
         "C.Rd07_Del_Flag <> 'E'",
         *_GARBAGE_CANDIDATE_SQL,
-        "C.Rd07_Cost_Apply_Cd = ?",
     ]
-    values: list[Any] = [_clean(params["ven_cd"])]
+    if params.get('_order_contract_pairs'):
+        from xml.etree import ElementTree
+        root = ElementTree.Element('pairs')
+        for product, application in params['_order_contract_pairs']:
+            ElementTree.SubElement(root, 'p', product=product, application=application)
+        clauses.append("EXISTS (SELECT 1 FROM (SELECT CAST(? AS xml) payload) S CROSS APPLY S.payload.nodes('/pairs/p') X(P) "
+                       "WHERE X.P.value('@product','varchar(50)')=C.Rd07_Physic_Cd "
+                       "AND X.P.value('@application','varchar(50)')=C.Rd07_Cost_Apply_Cd)")
+        values = [ElementTree.tostring(root, encoding='unicode')]
+    else:
+        clauses.append('C.Rd07_Cost_Apply_Cd = ?')
+        values = [_clean(params['ven_cd'])]
     if apply_product_scope and product_codes:
         clauses.append(
             "C.Rd07_Physic_Cd IN (" + ", ".join("?" for _ in product_codes) + ")"

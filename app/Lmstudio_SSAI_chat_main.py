@@ -813,6 +813,7 @@ def _clear_sims_runtime_for_company_change(reason: str = "company_change") -> No
         #      예: 사용자목록 24건(company_id=1)이 company_id=4 전환 직후 다시 stash되는 문제 차단.
         view_prefixes = (
             '__order_vendor_recalculation',
+            '__order_erp_latest_calculation',
             "__sims_download_bytes::order_erp::",
             "__users_",
             "__codes_",
@@ -9517,6 +9518,21 @@ def _partition_message_payload(message: dict[str, Any]) -> dict[str, Any]:
             meta_out: dict[str, Any] = {}
             # Preserve the original binding, never reconstruct it from the viewer's session.
             scope = value.get("query_scope")
+            order_scope = value.get("order_query_scope")
+            if (value.get("action") in ("발주 계산", "병원발주계산")
+                    and isinstance(order_scope, dict) and order_scope.keys() == {"company_id", "user_id", "epoch"}):
+                meta_out["order_query_scope"] = dict(order_scope)
+                # 재계산 원본과 세션 토큰은 메시지 파일에 저장하지 않는다.
+                for field in ("actual_vendor_basis", "vendor_change_counts", "row_count_total",
+                              "order_calculation_editable", "hospital_order_calculation", "full_source_ready",
+                              "full_source_row_count", "order_reference_counts", "order_display_conditions",
+                              "order_header_metrics", "actual_quantity_total", "order_filter_diagnostics",
+                              "parent_product_count", "parent_review_count", "positive_parent_count",
+                              "positive_allocation_count", "allocation_selected", "allocation_policy",
+                              "allocation_quantity", "unallocated_quantity", "quantity_edit_revision",
+                              "erp_order_export_target", "representative_vendor_period"):
+                    if field in value:
+                        meta_out[field] = _compact_partition_value(value[field])
             if isinstance(scope, dict) and scope.keys() == {"company_id", "user_id", "epoch"}:
                 meta_out["query_scope"] = dict(scope)
                 if value.get("source_room_id"):

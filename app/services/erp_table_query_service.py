@@ -338,6 +338,10 @@ def query_scope(permission, *, expected=None, export=False, fresh=True):
     except PermissionError:
         outcome = "denied"
         raise
+    except Exception as exc:
+        details.setdefault("stage", str(getattr(exc, "authorization_stage", "") or ""))
+        details.setdefault("error_class", str(getattr(exc, "error_class", "") or type(exc).__name__))
+        raise
     finally:
         logger = logging.getLogger("ssai")
         elapsed = perf_counter() - started
@@ -346,9 +350,9 @@ def query_scope(permission, *, expected=None, export=False, fresh=True):
         if logger.isEnabledFor(level):
             logger.log(level,
                 "[erp.authorization] request_id=%s stage=%s reason=%s outcome=%s fresh=%s export=%s "
-                "elapsed_ms=%.1f central_stage=%s central_stages_ms=%s",
+                "elapsed_ms=%.1f central_stage=%s central_error_class=%s central_stages_ms=%s",
                 _query_request_id.get(), stage, reason or details.get("reason") or "verification_error", outcome, fresh, export,
-                elapsed * 1000, details.get("stage", ""), details.get("stages_ms", {}))
+                elapsed * 1000, details.get("stage", ""), details.get("error_class", ""), details.get("stages_ms", {}))
 
 
 def scoped_vendor_options(text, scope, *, code="", vendor_scope="", staff_cd="", staff_name="", unassigned=False,
@@ -386,10 +390,15 @@ def scoped_action(action):
 
 
 def allow_result(action, meta, *, export=False, raise_on_verification_error=False):
+    from app.sims.meta.erp_table_feature_registry import get_action_spec
+    registered = get_action_spec(action)
+    scope_key = registered[0].result_scope_key if registered else ''
     permission = scoped_action(action)
+    if scope_key:
+        permission = registered[0].required_permission
     if not permission:
         return not (meta or {}).get("query_scope")
-    scope = (meta or {}).get("query_scope")
+    scope = (meta or {}).get(scope_key or "query_scope")
     if not scope:
         return False
     if meta.get("source_room_id"):

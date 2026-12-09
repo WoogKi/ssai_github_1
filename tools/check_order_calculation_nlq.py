@@ -37,6 +37,10 @@ def staff_fixture():
     suppliers["recent_inbound_vendor_name"] = ["신민우 발주처", "윤정아 발주처", "담당자없는 발주처", "사용자미매칭 발주처"]
     suppliers["recent_inbound_vendor_staff_code"] = ["U001", "U002", "", "U004"]
     suppliers["recent_inbound_vendor_staff_name"] = ["신민우", "윤정아", "", ""]
+    suppliers['master_order_vendor_code'] = ['V001', 'V002', 'V003', 'V004']
+    suppliers['master_order_vendor_name'] = ['신민우 발주처', '윤정아 발주처', '담당자없는 발주처', '사용자미매칭 발주처']
+    suppliers['master_order_staff_code'] = ['U001', 'U002', '', 'U004']
+    suppliers['master_order_staff_name'] = ['신민우', '윤정아', '', '']
     suppliers["manufacturer_vendor_code"] = ["M001", "M002", "M003", "M004"]
     suppliers["manufacturer_vendor_name"] = ["제약사1", "제약사2", "제약사3", "제약사4"]
     suppliers["manufacturer_staff_code"] = ["P001", "P002", "P003", "P004"]
@@ -46,13 +50,13 @@ def staff_fixture():
 
 
 def _legacy_order_scope_matches(params, supplier):
-    """The pre-early-scope assemble predicate, kept only as a regression oracle."""
-    order_code = str(supplier.get("recent_inbound_vendor_staff_code") or "").strip()
-    order_name = str(supplier.get("recent_inbound_vendor_staff_name") or "").strip()
+    """Independent predicate for the approved registered-vendor staff contract."""
+    order_code = str(supplier.get("master_order_staff_code") or "").strip()
+    order_name = str(supplier.get("master_order_staff_name") or "").strip()
     pharma_code = str(supplier.get("manufacturer_staff_code") or "").strip()
     pharma_name = str(supplier.get("manufacturer_staff_name") or "").strip()
-    vendor_code = str(supplier.get("recent_inbound_vendor_code") or "").strip()
-    vendor_name = str(supplier.get("recent_inbound_vendor_name") or "").strip()
+    vendor_code = str(supplier.get("master_order_vendor_code") or "").strip()
+    vendor_name = str(supplier.get("master_order_vendor_name") or "").strip()
     order_filter = str(params.get("order_staff_nm") or "").strip()
     pharma_filter = str(params.get("pharma_staff_nm") or "").strip()
     return not (
