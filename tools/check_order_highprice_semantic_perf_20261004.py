@@ -33,16 +33,19 @@ def check_quantity_and_revision():
                     row = calculate_quantities(stock=D(0), pending=D(0), safety_demand=D(0),
                                                horizon_demand=raw, unit=unit, increasing=increasing,
                                                price=price)
-                    applies = raw > 0 and high
+                    held = unit is None and 0 < raw <= 5
+                    applies = raw > 0 and high and not held
                     assert row["고가 조정단위 적용"] is applies
-                    assert row["기본 조정단위 적용"] is (raw > 0 and not high and unit is None)
+                    assert row["기본 조정단위 적용"] is (raw > 5 and not high and unit is None)
+                    if held:
+                        assert row["수량조정정책"] == "미확정 소량 발주 보류" and row["추천 발주수량"] == 0
                     if applies:
                         expected = (raw.to_integral_value(rounding="ROUND_CEILING") if increasing else
                                     max(D(1), raw.to_integral_value(rounding="ROUND_FLOOR")))
-                        assert row["추천 발주수량"] == expected
+                        assert row["추천 발주수량"] == (0 if raw < 1 else expected)
                     if raw == 0:
                         assert row["수량조정정책"] == "미적용" and row["추천 발주수량"] == 0
-    for raw, unit, increasing, expected in (("0.18500625", None, False, 1),
+    for raw, unit, increasing, expected in (("0.18500625", None, False, 0),
                                              ("10.9582875", 5, True, 11),
                                              ("19.59825", None, False, 19),
                                              ("0.16", 100, False, 1)):
@@ -100,7 +103,9 @@ def check_quantity_and_revision():
 
 def check_source_scope():
     params = {"company_id": 3, "order_date": "2026-10-06", "target_days": 15,
-              "product_prescription_semantic": "prescription"}
+              "product_prescription_semantic": "prescription", "_order_stock_scope_resolved": True,
+              "_order_stock_scope_policy": "saved", "stock_cd_list": ["S1"],
+              "_order_stock_display_names": {"S1": "시험창고"}}
     master = pd.DataFrame({"제품코드": ["10001", "10002"]})
     supplier = pd.DataFrame({"product_code": ["10001", "10002"]})
     demand = pd.DataFrame({"제품코드": ["10001", "10002"]})
@@ -124,12 +129,16 @@ def check_source_scope():
     def pending(query):
         pending_seen.append(query)
         return pending_source.copy()
-    scope = SimpleNamespace(stock_codes=(), product_group_codes=(), product_di_codes=(),
-                            product_class_codes=(), io_gu_codes=("500",), stock_mode="real")
+    scope = SimpleNamespace(stock_codes=("S1",), product_group_codes=(), product_di_codes=(),
+                            product_class_codes=(), io_gu_codes=("001", "501"), stock_mode="real")
     with ExitStack() as stack:
         # Any missed mock must fail before a physical connection attempt.
         stack.enter_context(patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("DB connection forbidden")))
         stack.enter_context(patch("pyodbc.connect", side_effect=AssertionError("DB connection forbidden")))
+        stack.enter_context(patch.object(order_service, "_master", return_value=master))
+        stack.enter_context(patch("app.services.order_procurement_policy.load_handling", return_value={
+            "complete": True, "records": pd.DataFrame({"product": ["10001", "10002"], "kind": ["입고", "출고"]})}))
+        stack.enter_context(patch("app.services.order_procurement_policy.general_sources", return_value={}))
         stack.enter_context(patch("app.services.business_calendar_service.next_business_day_on_or_after",
                                   return_value=SimpleNamespace(status="ready", effective_date="20261006",
                                                                shifted=False, shift_days=0, authority="fixture")))
@@ -181,7 +190,9 @@ def check_source_scope():
     optimized_clauses, optimized_binds = order_source._filters(optimized, mode="order")
     legacy_clauses, legacy_binds = order_source._filters(legacy, mode="order")
     assert "Rddbc046" not in " ".join(optimized_clauses)
-    assert "Rddbc046" in " ".join(legacy_clauses)
+    assert "P.Rd04_Physic_Di" in " ".join(legacy_clauses)
+    assert "CompanyProductDi" in " ".join(legacy_clauses)
+    assert "P.Rd04_Physic_Di" not in " ".join(optimized_clauses)
     assert optimized_binds[:-1] == legacy_binds
     assert "<codes>" in optimized_binds[-1]
     source_complete = order_service._unit_history_completeness(unit_source.head(2),
@@ -210,11 +221,14 @@ def check_source_scope():
     assert customer_sql[0][1]["order_product_code_list"] == ["10001", "10002"]
     pending_sql = []
     with patch.object(order_source, "execute_bound_select", side_effect=lambda sql, binds: (
-        pending_sql.append((sql, binds)) or pending_source.copy()
+        pending_sql.append((sql, binds)) or pending_source.assign(
+            _전체적용처행수=1, _전체적용처미입고=pending_source["입고예정수량"],
+            _전체적용처위치중복=0, _선택적용처행수=1)
     )), patch.object(order_source, "_expected_business_dates", return_value=(
         "20261001", "20261002", "20261005", "20261006"
     )):
-        order_source.get_expected_inbound_product_totals(pending_seen[0])
+        guarded = order_source.get_expected_inbound_product_totals(pending_seen[0])
+        assert guarded.attrs["erp_order_open_guard"]["10001"] == (1, D(2), 0)
     assert len(pending_sql) == 1 and "PrescriptionStd" not in pending_sql[0][0]
     assert "GROUP BY D.Rd18_Physic_Cd" in pending_sql[0][0]
     assert "D.Rd18_Physic_Cd IN (?,?)" in pending_sql[0][0]

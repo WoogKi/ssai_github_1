@@ -48,7 +48,8 @@ def test_safety_boundary() -> None:
         assert bool(row["발주trigger"]) is trigger, (stock, row["안전재고 기준수량"])
         if stock == "1":
             assert row["적용 필요예정수량"] == 5
-            assert row["계산 발주수량"] == 4 and row["추천 발주수량"] == 10
+            assert row["계산 발주수량"] == 4 and row["추천 발주수량"] == 0
+            assert row["수량조정정책"] == "미확정 소량 발주 보류"
         if not trigger:
             assert row["추천 발주수량"] == 0
             assert "안전재고 초과" in row["발주사유/계산근거"]
@@ -58,7 +59,8 @@ def test_safety_boundary() -> None:
     assert above["계산 발주수량"] == 64 and above["추천 발주수량"] == 0
     small = calculate_quantities(stock=Decimal(0), pending=Decimal(20),
         safety_demand=Decimal("4.05"), horizon_demand=Decimal("20.25"))
-    assert small["계산 발주수량"] == Decimal("0.25") and small["추천 발주수량"] == 10
+    assert small["계산 발주수량"] == Decimal("0.25") and small["추천 발주수량"] == 0
+    assert not small["발주trigger"]
     exact = calculate_quantities(stock=Decimal(0), pending=Decimal(0),
         safety_demand=Decimal("13.2"), horizon_demand=Decimal(88) * 15 / 20,
         increasing=False)
@@ -67,14 +69,17 @@ def test_safety_boundary() -> None:
         safety_demand=Decimal("11.80879120879121"),
         horizon_demand=Decimal("59.04395604395604"), unit=Decimal(10), increasing=True)
     assert repeated["추천 발주수량"] == 60
-    assert "구색 확보 최소10" in _order_reason({
-        **small, "계산상태": "발주해당", "발주단위": None,
+    assert "안전재고 초과" in _order_reason({
+        **small, "계산상태": "발주 필요 없음", "발주단위": None,
         "안전재고 기준수량": Decimal("4.05"), "적용 필요예정수량": Decimal("20.25"),
         "재고수량": Decimal(0), "입고예정수량": Decimal(20), "추세판정": "유지",
     }, 15)
 
 
-def test_period_and_router() -> None:
+@patch('app.services.order_stock_location_scope.prepare_order_stock_scope',
+       side_effect=lambda p, **kw: ({**p, 'stock_cd_list':['001'],
+            '_order_saved_stock_cd_list':['001']}, '', []))
+def test_period_and_router(_saved_scope) -> None:
     today = date(2026, 10, 4)
     cases = (
         ("제품 리포에이 발주조회 2026", "리포에이", "20260101", "20261231"),
@@ -127,6 +132,7 @@ def test_source_scope_and_facts() -> None:
     base = {"policy_date": "20261006", "stock_apply_cd": "50001",
             "cost_apply_cd": "50002", "stock_cd_list": ["001"],
             "order_vendor_cd": "10025", "order_staff_nm": "scope",
+            "_order_saved_stock_cd_list": ["001"],
             "_business_dates": ("20261006", "20261005", "20261002", "20261001")}
     pending = build_pending_params(base)
     unit = build_order_unit_history_params(base, reference=date(2026, 10, 6))

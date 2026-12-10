@@ -69,6 +69,8 @@ class OrderConditionBoundaryTests(unittest.TestCase):
 
     def test_tableless_input_notice_is_rendered_once(self):
         from app.ui import chat_middleware as chat
+        from app.services.erp_table_query_service import allow_result
+        from app.sims.meta.erp_table_feature_registry import get_action_spec
 
         for action in ('발주 계산', '병원발주계산'):
             with self.subTest(action=action):
@@ -78,14 +80,20 @@ class OrderConditionBoundaryTests(unittest.TestCase):
                         'meta': {'result_status': 'input_required',
                                  'service_call_skipped': True}}
                 fake_st = MagicMock()
+                self.assertFalse(allow_result(action, item['meta']))
+                spec = get_action_spec(action)[0]
+                scope = {'company_id': 3, 'user_id': 'fixture', 'epoch': 'fixture'}
+                item['meta'][spec.result_scope_key or 'query_scope'] = scope
                 fake_st.session_state = {}
                 fake_st.chat_message.return_value = nullcontext()
                 with patch.object(chat, 'st', fake_st), \
+                     patch('app.services.erp_table_query_service.query_scope', return_value=scope) as verify, \
                      patch.object(chat, '_get_chat_render_anchor', return_value=None), \
                      patch.object(chat, '_should_render_sims_message_once', return_value=True), \
                      patch.object(chat, '_render_sims_result_header_view'), \
                      patch.object(chat, '_render_structured_presentation_poc'):
                     chat._render_chat_item_body(item)
+                verify.assert_called_once_with(spec.required_permission, expected=scope, export=False)
                 fake_st.info.assert_called_once_with(notice)
                 self.assertFalse(any(notice in str(call.args[0])
                                      for call in fake_st.markdown.call_args_list))

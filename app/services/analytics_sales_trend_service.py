@@ -3706,22 +3706,25 @@ def get_sales_trend_summary_df(
     rest_cols = [c for c in out.columns if c not in front_cols + monthly_cols]
     out = out[front_cols + monthly_cols + rest_cols]
 
+    t_projection = time.perf_counter()
     # 기본 정렬: 총매출액 큰 순
     if "총매출액" in out.columns:
         out = out.sort_values(["총매출액", "제품코드"], ascending=[False, True]).reset_index(drop=True)
     else:
         out = out.sort_values(["제품코드"]).reset_index(drop=True)
 
+    t_sort = time.perf_counter()
     out = _normalize_analytics_numeric_columns(out, copy=False)
     out.attrs.update(getattr(raw, "attrs", {}))
+    t_attributes = time.perf_counter()
     out = _attach_approved_outbound_characteristics(
         out,
         params,
         projection_reader=params.get("_outbound_characteristics_projection_reader"),
     )
-    t_sort = time.perf_counter()
+    t_done = time.perf_counter()
     log.info(
-        "[analytics.sales_trend_summary.perf] raw_rows=%s out_rows=%s months=%s raw=%.3fs group=%.3fs pivot_sales=%.3fs pivot_qty=%.3fs merge=%.3fs calc=%.3fs sort=%.3fs total=%.3fs",
+        "[analytics.sales_trend_summary.perf] raw_rows=%s out_rows=%s months=%s raw=%.3fs group=%.3fs pivot_sales=%.3fs pivot_qty=%.3fs merge=%.3fs calc=%.3fs projection=%.3fs sort=%.3fs numeric=%.3fs attributes=%.3fs total=%.3fs",
         len(raw),
         len(out),
         len(months),
@@ -3731,8 +3734,11 @@ def get_sales_trend_summary_df(
         t_pivot_qty - t_pivot_sales,
         t_merge - t_pivot_qty,
         t_calc - t_merge,
-        t_sort - t_calc,
-        t_sort - t0,
+        t_projection - t_calc,
+        t_sort - t_projection,
+        t_attributes - t_sort,
+        t_done - t_attributes,
+        t_done - t0,
     )
     return out
 

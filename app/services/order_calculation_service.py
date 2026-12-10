@@ -20,8 +20,9 @@ import pandas as pd
 
 from app.db.mssql_client import get_current_company_id, query_to_df, read_only_request
 from app.services.order_calculation_contract import (
-    OrderConditions, amounts, amounts_for_row, high_price_value, calculate_quantities, closing_day_relation, demand_for_dates, demand_trend_adjustment,
-    horizon_dates, infer_order_unit, order_unit_observations,
+    OrderConditions, amounts, amounts_for_row, high_price_value, calculate_quantities, closing_day_relation,
+    demand_for_month_counts, demand_trend_adjustment,
+    horizon_dates, infer_order_unit, missing_grade_review, order_unit_observations, period_forecasts,
 )
 from app.services.saved_io_scope import resolve_saved_io_scope
 
@@ -408,7 +409,10 @@ def _display_quantity(value: Any) -> str:
 def _order_reason(row: Mapping[str, Any], horizon_days: int) -> str:
     missing = []
     if row["계산상태"] == "수요/재고 사용자확인":
-        if row["수요근거"] == "수요근거 없음":
+        if decimal_or_none(row.get("검토용 필요 발주수량")) is not None:
+            missing.append(f"승인 출고빈도등급이 없어 자동 발주추천 제외. {row['예측 산출근거']} 기준 "
+                           f"검토용 필요수량 {_display_quantity(row['검토용 필요 발주수량'])}개(단위 조정 전)")
+        elif row["수요근거"] == "수요근거 없음":
             missing.append("수요근거 없음")
         if row["추세판정"] in {"판정불가(신규품목)", "판정불가(최근출고없음)"}:
             missing.append({"판정불가(신규품목)": "신규품목 출고이력 부족",
@@ -446,6 +450,8 @@ def _order_reason(row: Mapping[str, Any], horizon_days: int) -> str:
                 policy_reason = "기본 조정단위10 적용"
             elif policy == "확정 이력단위":
                 policy_reason = "확정 이력단위 적용"
+            elif policy == "미확정 소량 발주 보류":
+                policy_reason = "발주단위 미확정 및 계산수량 5개 이하로 발주 보류"
             else:
                 policy_reason = "발주이력 완전성 확인 중"
             rounding = str(row.get("수량정수화") or "")
@@ -1417,6 +1423,11 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
     month_day_counts = Counter(d.strftime('%Y%m') for d in set(dates))
     horizon_month_counts = Counter(d.strftime('%Y%m') for d in horizon)
     safety_month_counts = Counter(d.strftime('%Y%m') for d in safety)
+    plan_month = next_month_key if closing_cycle_next_month_policy else reference.strftime("%Y%m")
+    if closing_cycle_next_month_policy:
+        horizon_month_counts = {next_month_key: conditions.target_days}
+        safety_month_counts = {next_month_key: conditions.safety_days}
+    needs_next = next_month_key in horizon_month_counts or next_month_key in safety_month_counts
     mapping_started = time.perf_counter()
     demand_rows = _index(sources.get("demand", pd.DataFrame()))
     vendors = _index(sources.get("suppliers", pd.DataFrame()), "product_code")
@@ -1479,45 +1490,38 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
         )
         frequency_grade = str(basic.get("출고빈도등급") or demand.get("출고빈도등급") or "").strip().upper()
         grade_missing = basic.get('출고자료상태') == '승인자료에 제품 없음'
-        trend_rate, trend_adjustment, trend_reason = demand_trend_adjustment(
+        trend_rate, trend_adjustment, trend_reason = (None, Decimal(0), "승인 출고빈도등급 없음") if grade_missing else demand_trend_adjustment(
             recent_3m_avg=recent_3m_avg,
             previous_3m_avg=previous_3m_avg,
             completed_months=completed_months,
             frequency_grade=frequency_grade,
         )
-        adjusted_plan = base_plan * (Decimal(1) + trend_adjustment) if base_plan is not None else None
-        plans = {}
+        adjusted_plan = base_plan * (Decimal(1) + trend_adjustment) if base_plan is not None and not grade_missing else None
         # Missing grade authority must not bypass the existing F/X exclusions.
         forecast_ready = bool(
             adjusted_plan is not None and adjusted_plan > 0 and basis and "부족" not in basis
-            and frequency_grade not in ('UNAVAILABLE', '자료 부족')
+            and not grade_missing and frequency_grade not in ('UNAVAILABLE', '자료 부족')
         )
-        if forecast_ready:
-            plans[next_month_key if closing_cycle_next_month_policy else reference.strftime("%Y%m")] = adjusted_plan
-        # Explicit future plans may be supplied by an existing adapter; never extend current plan.
+        # A current-month projection or actual pace alone is not evidence for the next month.
+        model_backed = (frequency_grade in {"A", "B", "C", "D", "E", "F", "X"}
+                        and decimal_or_none(demand.get("예상기준월수량")) is not None
+                        and basis in {"최근3개월평균수요수량", "최근6개월평균수요수량", "완료월평균수요수량"})
+        plans = period_forecasts(plan_month, adjusted_plan if forecast_ready else None,
+                                 next_month_key, needs_next, model_backed)
+        # Explicit month-specific evidence takes precedence, including an unavailable forecast.
         if not grade_missing:
             plans.update(sources.get("future_plans", {}).get(code, {}))
         next_month_plan = decimal_or_none(plans.get(next_month_key))
         next_month_business_days = int(month_day_counts.get(next_month_key, 0))
         next_month_daily = (
             next_month_plan / Decimal(next_month_business_days)
-            if closing_cycle_next_month_policy and next_month_plan is not None and next_month_business_days > 0
+            if needs_next and next_month_plan is not None and next_month_business_days > 0
             else None
         )
-        if closing_cycle_next_month_policy:
-            hd = (max(Decimal(0), next_month_plan) * conditions.target_days / next_month_business_days
-                  if next_month_daily is not None else None)
-            sd = (max(Decimal(0), next_month_plan) * conditions.safety_days / next_month_business_days
-                  if next_month_daily is not None else None)
-            missing = () if next_month_daily is not None else (next_month_key,)
-            safety_missing = missing
-        else:
-            hd, missing = demand_for_dates(horizon, reference_date=reference,
-                                          business_dates=dates, monthly_forecast=plans,
-                                          month_day_counts=month_day_counts, date_month_counts=horizon_month_counts)
-            sd, safety_missing = demand_for_dates(safety, reference_date=reference,
-                                                 business_dates=dates, monthly_forecast=plans,
-                                                 month_day_counts=month_day_counts, date_month_counts=safety_month_counts)
+        if needs_next and next_month_key in plans:
+            plans[next_month_key] = next_month_plan
+        hd, missing = demand_for_month_counts(horizon_month_counts, month_day_counts, plans)
+        sd, safety_missing = demand_for_month_counts(safety_month_counts, month_day_counts, plans)
         elapsed = sources.get("elapsed_days")
         daily = (
             next_month_daily if closing_cycle_next_month_policy
@@ -1643,10 +1647,10 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
                "적용 필요 영업일수": len(horizon), "적용 필요예정수량": hd,
                "당월 정상출고수량": current_actual, "수요근거": basis,
                "월 기준 예상수량": adjusted_plan if basis in ("예측기반", "다음달 예측기반") else None,
-               "다음달 예상수요월": next_month_key if closing_cycle_next_month_policy else "",
-               "다음달 예상수요수량": next_month_plan if closing_cycle_next_month_policy else None,
+               "다음달 예상수요월": next_month_key if needs_next else "",
+               "다음달 예상수요수량": next_month_plan if needs_next else None,
                "다음달 예상 일수요": next_month_daily,
-               "다음달 영업일수": next_month_business_days if closing_cycle_next_month_policy else None,
+               "다음달 영업일수": next_month_business_days if needs_next else None,
                "결제일 다음달 수요정책": closing_cycle_next_month_policy,
                "결제일 관계": closing_relation,
                "수요 authority 월": next_month_key if closing_cycle_next_month_policy else reference.strftime("%Y%m"),
@@ -1684,6 +1688,21 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
         row["계산상태"] = "수요/재고 사용자확인" if actual is None or small_unit_review else (
             "발주해당" if actual > 0 else "발주 필요 없음")
         if grade_missing:
+            row.update({'추세': '판정불가(승인등급 없음)', '추세판정': '판정불가(승인등급 없음)',
+                        '수요조정률': None, 'trend_adjustment': None})
+            if not history_loaded and unit is None:
+                row['발주단위 근거'] = '발주단위 이력 조회 대상 아님'
+                row['조달주의'] = '단위·가격 이력 조회 대상 아님' if price is None else row['발주단위 근거']
+                row['최근 발주횟수'] = None
+            if (sources.get('procurement_policy_version') and included and calendar_ready and sources.get('pending') is not None and
+                    len(safety) >= conditions.safety_days):
+                # 정식 계산과 같은 결제 주기의 기초예측만 사용한다. 당월 실적 대체나 추세 적용은 없다.
+                row.update(missing_grade_review(
+                    base_plan=decimal_or_none(demand.get('예상기준월수량')), basis=forecast_basis,
+                    completed_months=completed_months, recent=recent_3m_avg, previous=previous_3m_avg,
+                    available=quantity['가용예정재고'], plan_month=plan_month,
+                    month_days=month_day_counts,
+                    horizon_counts=horizon_month_counts, safety_counts=safety_month_counts, next_month=next_month_key))
             row['조달주의'] = ' / '.join(filter(None, (row['조달주의'], '승인 출고등급 확인 필요')))
         if small_unit_review:
             row["조달주의"] += " / 미확정 단위 소량 발주 보류·재고위험 사용자확인"

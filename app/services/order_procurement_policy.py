@@ -56,6 +56,18 @@ def _supplier_pairs_xml(pairs):
     return ElementTree.tostring(root, encoding='unicode')
 
 
+def _xml_scope(items, encode):
+    # Shred small XML documents in one statement. Leave room under SQL
+    # Server's 2100-parameter limit for dates, IO codes and other predicates.
+    ordered = sorted(set(items))
+    chunk = max(_HANDLING_DIRECT_PRODUCT_LIMIT, (len(ordered) + 999) // 1000)
+    documents = [encode(ordered[i:i + chunk]) for i in range(0, len(ordered), chunk)]
+    if len(documents) == 1:
+        return '(SELECT CAST(? AS xml) payload) S', documents
+    bindings = ','.join('(CAST(? AS nvarchar(max)))' for _ in documents)
+    return f'(VALUES {bindings}) V(txt) CROSS APPLY (SELECT CAST(V.txt AS xml) payload) S', documents
+
+
 def _query(params, sql, values, columns):
     company = params.get("company_id")
     if company is None or int(company) != get_current_company_id():
@@ -123,9 +135,11 @@ def load_handling(params, products, reference):
         "D.Rd18_Quantity+D.Rd18_Oquantity-CASE WHEN D.Rd18_Or_Di='2' THEN D.Rd18_In_Quantity ELSE 0 END>0",
     ]
     planned_values = [end]
-    # A product IN list causes repeated evaluation of the location aggregate
-    # on legacy plans. Reuse the large-scope warehouse aggregate and the exact
-    # product filter below, keeping the same completeness/ambiguity checks.
+    # Resolve remarks only for pending details in the point-query scope.
+    # Broad requests retain the warehouse aggregate to avoid repeated range seeks.
+    if bounded:
+        clauses.append("D.Rd18_Physic_Cd IN (" + ",".join("?" for _ in products) + ")")
+        planned_values.extend(products)
     mapping = f"""SELECT D.Rd18_Stock_Cd,D.remark,
         {order._ORDER_STOCK_CD_SQL} resolved_stock,OrderLocation.match_count ambiguous
         FROM LocationKeys D CROSS APPLY(SELECT D.remark Rd17_Other1) H
@@ -250,6 +264,14 @@ def load_order_rows(params, products, start, end):
     if not products:
         return pd.DataFrame()
     limit = registered_query_limits(params).source_top
+    small = len(products) <= _HANDLING_DIRECT_PRODUCT_LIMIT
+    if small:
+        product_clause = "D.Rd18_Physic_Cd IN (" + ",".join("?" for _ in products) + ")"
+        binds = list(products)
+    else:
+        scope, binds = _xml_scope(products, product_xml)
+        product_clause = ("D.Rd18_Physic_Cd IN (SELECT X.C.value('(text())[1]', 'varchar(50)') "
+                          f"FROM {scope} CROSS APPLY S.payload.nodes('/codes/c') X(C))")
     sql = f"""SELECT TOP {limit + 1} RTRIM(D.Rd18_Physic_Cd) [제품코드],
       RTRIM(D.Rd18_OrVen_Cd) [발주거래처코드],RTRIM(H.Rd17_Or_YyMmDd) [발주일자],
       D.Rd18_Or_Seq [발주순번],D.Rd18_Orsub_Seq [상세순번],
@@ -257,13 +279,13 @@ def load_order_rows(params, products, start, end):
       D.Rd18_Quantity [발주수량],D.Rd18_Supply_Price [단가근거공급가액],D.Rd18_Tax_Price [단가근거세액],RTRIM(D.Rd18_Or_Di) [발주상태코드]
       {order._ORDER_PRICE_HISTORY_MINIMAL_JOINS}
       WHERE H.Rd17_Or_YyMmDd>=? AND H.Rd17_Or_YyMmDd<=?
-       AND {product_filter("D.Rd18_Physic_Cd")}
+       AND {product_clause}
        AND D.Rd18_Or_Di IN ('1','2','3') AND {order._NORMAL_ORDER_PREDICATE}
       ORDER BY H.Rd17_Or_YyMmDd DESC,D.Rd18_OrVen_Cd,D.Rd18_Or_Seq,D.Rd18_Orsub_Seq"""
     frame = _query(
         params,
         sql,
-        [start, end, product_xml(products)],
+        [start, end, *binds],
         (
             "제품코드",
             "발주거래처코드",
@@ -308,35 +330,38 @@ def load_inbound_prices(params, products, reference, *, supplier_pairs=None):
         params["io_gu_list"], confirmed_trade_roles=True
     ).normal_inbound_codes
     limit = registered_query_limits(params).source_top
-    supplier_join = ''
-    supplier_binds = []
-    product_clause = 'AND ' + product_filter('I.Rd11_Physic_Cd')
-    product_binds = [product_xml(products)]
+    fields = """RTRIM(I.Rd11_Physic_Cd) product,RTRIM(I.Rd11_Ven_Cd) vendor,
+      I.Rd11_Fin_Unit_Cost price,RTRIM(I.Rd11_In_YyMmDd) day,I.Rd11_In_Seq seq,
+      RTRIM(I.Rd11_Cost_Apply_Cd) application,I.Rd11_Fixed_Flag closing_flag"""
+    filters = f"""I.Rd11_In_YyMmDd<=? AND I.Rd11_Io_Gu_Gcode='0012'
+      AND I.Rd11_Io_Gu IN ({",".join("?" for _ in codes)})
+      AND I.Rd11_Quantity>0 AND I.Rd11_Fin_Unit_Cost>0"""
+    latest = 'I.Rd11_In_YyMmDd DESC,I.Rd11_In_Seq DESC'
+    date_io = [reference.strftime("%Y%m%d"), *codes]
     if supplier_pairs is not None:
         pairs = set(supplier_pairs)
         product_scope = set(products)
         if not pairs or any(p not in product_scope or not isinstance(v, str) for p, v in pairs):
             raise ValueError('입고 확정단가의 제품·발주처 범위가 올바르지 않습니다.')
-        supplier_join = """INNER JOIN (
+        scope, binds = _xml_scope(pairs, _supplier_pairs_xml)
+        sql = f"""SELECT TOP {limit + 1} R.*,CONVERT(bigint,1) rn FROM (
           SELECT DISTINCT X.P.value('@c', 'varchar(50)') product,
                           X.P.value('@v', 'varchar(50)') vendor
-          FROM (SELECT CAST(? AS xml) payload) S CROSS APPLY S.payload.nodes('/pairs/p') X(P)
-        ) PairScope ON PairScope.product=I.Rd11_Physic_Cd AND PairScope.vendor=I.Rd11_Ven_Cd"""
-        supplier_binds = [_supplier_pairs_xml(pairs)]
-        product_clause, product_binds = '', []
-    sql = f"""WITH R AS (SELECT RTRIM(I.Rd11_Physic_Cd) product,RTRIM(I.Rd11_Ven_Cd) vendor,
-      I.Rd11_Fin_Unit_Cost price,RTRIM(I.Rd11_In_YyMmDd) day,I.Rd11_In_Seq seq,
-      RTRIM(I.Rd11_Cost_Apply_Cd) application,I.Rd11_Fixed_Flag closing_flag,
-      ROW_NUMBER() OVER(PARTITION BY I.Rd11_Physic_Cd,I.Rd11_Ven_Cd
-       ORDER BY I.Rd11_In_YyMmDd DESC,I.Rd11_In_Seq DESC) rn
-      FROM dbo.Rddbc110 I {supplier_join} WHERE I.Rd11_In_YyMmDd<=? AND I.Rd11_Io_Gu_Gcode='0012'
-       AND I.Rd11_Io_Gu IN ({",".join("?" for _ in codes)})
-       AND I.Rd11_Quantity>0 AND I.Rd11_Fin_Unit_Cost>0 {product_clause})
-      SELECT TOP {limit + 1} * FROM R WHERE rn=1 ORDER BY product,vendor"""
+          FROM {scope} CROSS APPLY S.payload.nodes('/pairs/p') X(P)
+        ) PairScope CROSS APPLY (SELECT TOP (1) {fields} FROM dbo.Rddbc110 I
+          WHERE PairScope.product=I.Rd11_Physic_Cd AND PairScope.vendor=I.Rd11_Ven_Cd
+          AND {filters} ORDER BY {latest}) R ORDER BY R.product,R.vendor"""
+        values = [*binds, *date_io]
+    else:
+        sql = f"""WITH R AS (SELECT {fields},
+          ROW_NUMBER() OVER(PARTITION BY I.Rd11_Physic_Cd,I.Rd11_Ven_Cd ORDER BY {latest}) rn
+          FROM dbo.Rddbc110 I WHERE {filters} AND {product_filter('I.Rd11_Physic_Cd')})
+          SELECT TOP {limit + 1} * FROM R WHERE rn=1 ORDER BY product,vendor"""
+        values = [*date_io, product_xml(products)]
     frame = _query(
         params,
         sql,
-        [*supplier_binds, reference.strftime("%Y%m%d"), *codes, *product_binds],
+        values,
         ("product", "vendor", "price", "day", "seq", "application"),
     )
     if frame.duplicated(["product", "vendor"]).any():
@@ -656,10 +681,9 @@ def general_sources(params, sources, reference):
             and (product, application) not in book["app_year"]
         ):
             prices.add(product)
-        for registered in (False, True):
-            vendor, _ = base.vendor_identity(
+        for vendor in dict.fromkeys(base.vendor_identity(
                 row, suppliers.get(product, {}), registered=registered
-            )
+        )[0] for registered in (False, True)):
             vendors.add((product, vendor))
             unit, _, _ = base._infer_unit_from_windows(
                 groups.get((product, vendor), []), recent_start=start, period=period

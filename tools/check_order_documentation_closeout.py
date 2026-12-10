@@ -35,8 +35,10 @@ def main():
             destination = (path.parent / relative).resolve() if relative else path
             assert destination.exists(), (name, target)
             if anchor and destination.suffix == '.md':
-                headings = re.findall(r'^#+\s+(.+)$', destination.read_text(encoding='utf-8-sig'), re.M)
+                contents = destination.read_text(encoding='utf-8-sig')
+                headings = re.findall(r'^#+\s+(.+)$', contents, re.M)
                 slugs = [re.sub(r'[^\w -]', '', h.lower()).replace(' ', '-') for h in headings]
+                slugs.extend(re.findall(r'<a\s+(?:id|name)="([^"]+)"\s*></a>', contents))
                 assert anchor in slugs, (name, target)
             checked += 1
     plan_path = ROOT / 'docs/03_runbook/ORDER_CALCULATION_PHASE1.knowledge.json'

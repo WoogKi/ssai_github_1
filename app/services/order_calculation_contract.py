@@ -58,13 +58,18 @@ def demand_for_dates(
     date_month_counts: Mapping[str, int] | None = None,
 ) -> tuple[Decimal | None, tuple[str, ...]]:
     """Allocate the unchanged monthly forecast over that month's full calendar."""
+    counts = date_month_counts if date_month_counts is not None else Counter(day.strftime("%Y%m") for day in dates)
+    denominators = month_day_counts if month_day_counts is not None else Counter(
+        day.strftime("%Y%m") for day in set(business_dates))
+    return demand_for_month_counts(counts, denominators, monthly_forecast)
+
+
+def demand_for_month_counts(counts, denominators, monthly_forecast):
     total = Decimal(0)
     missing = set()
-    counts = date_month_counts if date_month_counts is not None else Counter(day.strftime("%Y%m") for day in dates)
     for month, count in sorted(counts.items()):
         plan = monthly_forecast.get(month)
-        denominator = (month_day_counts.get(month, 0) if month_day_counts is not None else
-                       len({value for value in business_dates if value.strftime("%Y%m") == month}))
+        denominator = denominators.get(month, 0)
         if plan is None or denominator <= 0:
             missing.add(month)
         else:
@@ -262,6 +267,39 @@ def high_price_value(price: Decimal | None, evidence: Mapping) -> Decimal | None
     return price
 
 
+def net_requirement(horizon_demand, available):
+    return None if horizon_demand is None or available is None else horizon_demand - available
+
+
+def period_forecasts(plan_month, monthly_plan, next_month, needs_next, model_backed):
+    """기초 월예측은 당월·바로 다음 결제 주기에만 사용한다. 일수요는 월별로 따로 계산한다."""
+    if monthly_plan is None:
+        return {}
+    plans = {plan_month: monthly_plan}
+    if needs_next and model_backed:
+        plans[next_month] = monthly_plan
+    return plans
+
+
+def missing_grade_review(*, base_plan, basis, completed_months, recent, previous,
+                         available, plan_month, month_days, horizon_counts, safety_counts, next_month=None):
+    """승인 등급이 없는 취급 제품의 검토 자료. 정식 발주 판단·수량 필드는 반환하지 않는다."""
+    if (completed_months < 6 or recent is None or previous is None or max(recent, previous) <= 0
+            or basis not in {"최근3개월평균수요수량", "최근6개월평균수요수량"}
+            or base_plan is None or base_plan <= 0 or available is None
+            or not month_days.get(plan_month) or not horizon_counts):
+        return {}
+    plans = period_forecasts(plan_month, base_plan, next_month,
+                             next_month in safety_counts or next_month in horizon_counts, True)
+    target, missing = demand_for_month_counts(horizon_counts, month_days, plans)
+    safety, safety_missing = demand_for_month_counts(safety_counts, month_days, plans)
+    if missing or safety_missing:
+        return {}
+    return {"검토용 월 예상수요": base_plan, "검토용 일평균 예상수요": base_plan / month_days[plan_month],
+            "검토용 안전재고수량": safety, "검토용 목표재고수량": target,
+            "검토용 필요 발주수량": net_requirement(target, available)}
+
+
 def calculate_quantities(*, stock: Decimal | None, pending: Decimal | None,
                          safety_demand: Decimal | None, horizon_demand: Decimal | None,
                          unit: Decimal | None = None, increasing: bool = False,
@@ -269,7 +307,7 @@ def calculate_quantities(*, stock: Decimal | None, pending: Decimal | None,
                          price: Decimal | None = None) -> dict:
     available = None if stock is None or pending is None else stock + pending
     trigger = None if safety_demand is None or available is None else available <= safety_demand
-    raw = None if horizon_demand is None or available is None else horizon_demand - available
+    raw = net_requirement(horizon_demand, available)
     if trigger is None or raw is None:
         return {"발주trigger": trigger, "가용예정재고": available, "계산 발주수량": raw,
                 "추천 발주수량": None, "실제 발주수량": None,

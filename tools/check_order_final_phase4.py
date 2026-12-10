@@ -238,15 +238,16 @@ class Phase4(unittest.TestCase):
         sql, values = captured[0]
         self.assertEqual(values[:2], ["20251208", "20261208"])
         self.assertEqual(sql.count("?"), len(values))
-        self.assertEqual(sum(v.count("P") for _, v in captured), 2)
-        self.assertNotIn('D.Rd18_Physic_Cd IN (', captured[1][0])
-        self.assertEqual(captured[1][1], ["20261208", "S1", "S2", "S3", "S1", "S2"])
+        self.assertEqual(sum(v.count("P") for _, v in captured), 3)
+        self.assertIn('D.Rd18_Physic_Cd IN (?)', captured[1][0].split('GROUP BY')[0])
+        self.assertEqual(captured[1][1], ["20261208", "P", "S1", "S2", "S3", "S1", "S2"])
         for sql, values in captured:
             self.assertEqual(sql.count("?"), len(values))
         with patch.object(p, "_query", side_effect=query):
             p.load_handling(params, [f"P{i}" for i in range(452)], date(2026, 12, 8))
         self.assertNotIn('Rd11_Physic_Cd IN (', captured[-2][0])
         self.assertNotIn('Rd12_Physic_Cd IN (', captured[-2][0])
+        self.assertNotIn('D.Rd18_Physic_Cd IN (', captured[-1][0])
         self.assertNotIn(".nodes(", captured[-1][0])
 
 

@@ -57,7 +57,7 @@ def main():
             raise AssertionError('전체 저장 위치 없이 취급 예정 위치 해석')
     assert len(queries) == 2
     assert 'PolicyPending' in queries[1]
-    assert 'D.Rd18_Physic_Cd IN (' not in queries[1]
+    assert 'D.Rd18_Physic_Cd IN (?)' in queries[1].split('GROUP BY')[0]
     from tools.check_order_calculation_contract import fixture
     params, sources = fixture()
     sources['base']['출고빈도등급'] = '자료 부족'
