@@ -206,7 +206,7 @@ def eligibility(product, params, handling, stock, pending):
     if not handling or not handling.get("complete"):
         raise ValueError("취급 근거를 확보하지 못해 발주대상을 제외하지 않았습니다.")
     reasons = []
-    if any(
+    if product in (params.get("exact_product_codes") or ()) or any(
         params.get(k)
         for k in ("physic_cd", "physic_nm", "product_keyword", "insu_cd", "barcode")
     ):

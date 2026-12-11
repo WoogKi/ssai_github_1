@@ -6,10 +6,35 @@ import time
 
 import pandas as pd
 import streamlit as st
+from streamlit.runtime.scriptrunner_utils.exceptions import ScriptControlException
 
 from app.services import order_excel_export as export
 from app.services.erp_table_query_service import query_scope
-from app.services.order_vendor_recalculation import TOKEN, erp_export_source, verify_erp_open_orders
+from app.services.order_vendor_recalculation import (
+    TOKEN, OpenOrdersChanged, erp_export_source, verify_erp_open_orders,
+)
+
+
+def _binding():
+    from app.ui.ssai_login import get_current_user, get_selected_company
+
+    user, company = get_current_user(), get_selected_company()
+    return (str(getattr(user, 'user_id', '') or ''), str((company or {}).get('company_id') or ''),
+            str(st.session_state.get('current_room') or ''))
+
+
+def _source_frame(state, table_key):
+    for store in ('sims_export_tables', '__sims_export_tables_by_key'):
+        full = (state.get(store) or {}).get(table_key)
+        if isinstance(full, pd.DataFrame):
+            return full
+    return None
+
+
+def revoke_prepared_orders(state):
+    for key in list(state):
+        if str(key).startswith('__sims_download_bytes::order_erp::'):
+            state.pop(key, None)
 
 
 def render_order_erp_export(frame, meta, *, action, table_key, key_suffix, source_status):
@@ -17,20 +42,23 @@ def render_order_erp_export(frame, meta, *, action, table_key, key_suffix, sourc
         return
     ss = st.session_state
     cache_key = f'__sims_download_bytes::order_erp::{key_suffix}'
+    if meta.get('hospital_parent_only'):
+        ss.pop(cache_key, None)
+        st.caption('ERP 발주등록 대상 0건 · 실제 배분 없음')
+        return
     if (source_status not in {'full', 'complete_display'} or not isinstance(frame, pd.DataFrame)
             or len(frame) != meta.get('row_count_total')):
         ss.pop(cache_key, None)
         st.caption('ERP 발주등록: 전체 원본을 확인한 뒤 다시 준비하세요.')
         return
     from app.ui.chat_middleware import _download_source_provenance_matches
-    from app.ui.ssai_login import get_current_user, get_selected_company
-    user, company = get_current_user(), get_selected_company()
-    room = str(ss.get('current_room') or '')
-    context = dict(user_id=str(getattr(user, 'user_id', '') or ''),
-                   company_id=str((company or {}).get('company_id') or ''), room_id=room,
+    binding = _binding()
+    context = dict(zip(('user_id', 'company_id', 'room_id'), binding),
                    action=action, table_key=table_key)
     provenance = ss.get('__sims_export_table_provenance_by_key', {}).get(table_key)
+    original = _source_frame(ss, table_key)
     if (not all(context.values()) or not isinstance(provenance, dict) or
+            original is not frame or
             any(str(provenance.get(k) or '') != v for k, v in context.items()) or
             provenance.get('rows') != len(frame) or
             tuple(provenance.get('columns') or ()) != tuple(str(c) for c in frame) or
@@ -56,41 +84,73 @@ def render_order_erp_export(frame, meta, *, action, table_key, key_suffix, sourc
         ss.pop(cache_key, None)
         st.caption(str(exc))
         return
-    signature = hashlib.sha256(json.dumps([export.EXPORT_FORMAT, context, meta.get(TOKEN), projected.to_dict('records')],
+    expected_scope = dict(meta.get('order_query_scope') or {})
+    token = meta.get(TOKEN)
+    revision = meta.get('quantity_edit_revision', 0)
+    basis = meta.get('actual_vendor_basis')
+    signature = hashlib.sha256(json.dumps([export.EXPORT_FORMAT, context, expected_scope, token,
+        revision, basis, projected.to_dict('records')],
         ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     cached = ss.get(cache_key)
     if (not isinstance(cached, dict) or cached.get('signature') != signature
+            or cached.get('scope') != expected_scope
             or time.monotonic() - cached.get('prepared_at', 0) > 60):
         ss.pop(cache_key, None)
         cached = None
     st.caption('전체 파일과 발주처별 파일은 같은 주문입니다. 둘 중 한 방식으로 한 번만 등록하세요.')
     if cached is None and not st.button('미입고 확인 및 ERP 등록자료 준비', key=f'order_erp_prepare::{key_suffix}'):
         return
-    try:
-        scope = query_scope('IO_READ', expected=meta['order_query_scope'], export=True)
-        if str(scope['company_id']) != context['company_id'] or str(scope['user_id']) != context['user_id']:
+
+    def check_current():
+        if _binding() != binding:
             raise PermissionError
+        if (_source_frame(ss, table_key) is not original
+                or ss.get('__sims_export_table_provenance_by_key', {}).get(table_key) is not provenance
+                or meta.get('quantity_edit_revision', 0) != revision or meta.get('actual_vendor_basis') != basis
+                or meta.get(TOKEN) != token or meta.get('order_query_scope') != expected_scope):
+            raise ValueError('발주 원본 또는 수정수량이 변경되었습니다. 현재 자료로 다시 준비하세요.')
+        erp_export_source(meta)
+
+    try:
+        scope = query_scope('IO_READ', expected=expected_scope, export=True)
+        if scope != expected_scope or str(scope['company_id']) != context['company_id'] or str(scope['user_id']) != context['user_id']:
+            raise PermissionError
+        check_current()
         if cached is None:
             verify_erp_open_orders(meta, projected)
+            check_current()
             artifact = export.build_download(projected, hospital=action == '병원발주계산')
-            query_scope('IO_READ', expected=scope, export=True)
-            erp_export_source(meta)
-            if str(ss.get('current_room') or '') != room:
+            if query_scope('IO_READ', expected=scope, export=True) != scope:
                 raise PermissionError
+            check_current()
             cached = dict(signature=signature, scope=scope, artifact=artifact, prepared_at=time.monotonic())
-            ss[cache_key] = cached
-        if str(ss.get('current_room') or '') != room:
-            raise PermissionError
         artifact = cached['artifact']
         st.download_button('ERP 발주등록 Excel 다운로드', data=artifact.data,
             file_name=artifact.filename, mime=artifact.mime, key=f'order_erp_file::{key_suffix}',
             on_click=lambda: ss.pop(cache_key, None))
+        ss[cache_key] = cached
     except PermissionError:
         ss.pop(cache_key, None)
         st.warning('현재 회사·사용자·다운로드 권한을 확인하세요.')
+    except OpenOrdersChanged as exc:
+        ss.pop(cache_key, None)
+        try:
+            if query_scope('IO_READ', expected=expected_scope, export=True) != expected_scope:
+                raise PermissionError
+            check_current()
+        except Exception:
+            st.warning('현재 원본 또는 권한을 확인할 수 없어 등록자료를 제공하지 않습니다.')
+            return
+        st.warning(str(exc))
+        st.dataframe(exc.products[:50], hide_index=True)
+        if len(exc.products) > 50:
+            st.caption('변경 제품 중 처음 50개를 표시합니다.')
     except ValueError as exc:
         ss.pop(cache_key, None)
         st.warning(str(exc))
+    except ScriptControlException:
+        ss.pop(cache_key, None)
+        raise
     except Exception as exc:
         ss.pop(cache_key, None)
         logging.getLogger('ssai').error('[order.erp_export] preparation_failed error_class=%s', type(exc).__name__)

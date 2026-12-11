@@ -11,6 +11,7 @@ from app.services.order_calculation_service import ROW_KEY
 from app.services.order_calculation_contract import amounts_for_row
 from app.ui.order_calculation_editor import (
     _PAGE_SIZE, _order_table_display_config, _select_order_page, _style_order_table, order_stock_risks,
+    authorize_order_edit, sync_order_edit_history,
 )
 
 
@@ -208,6 +209,22 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
     records = (full.attrs.get(service.REFERENCE_ATTR) or []) if isinstance(full, pd.DataFrame) else []
     full = pd.DataFrame(full, copy=False) if isinstance(full, pd.DataFrame) else full
     company = get_current_company_id()
+    if meta.get('hospital_parent_only'):
+        if (company is None or not isinstance(full, pd.DataFrame) or full.empty or
+                '회사' not in full or not full['회사'].eq(company).all()):
+            st.warning('현재 회사의 병원발주 계산 원본이 없습니다. 다시 조회하세요.')
+            return True
+        from app.ui.order_calculation_presentation import render_order_toolbar
+        page_key = f'hospital_parent::{company}::{key}'
+        page, pages = render_order_toolbar(item, meta, full, len(full), page_key, vendor_controls=False)
+        source = project_product_information_frame_for_viewer(full.iloc[(page - 1) * _PAGE_SIZE : page * _PAGE_SIZE])
+        view, config, height = _order_table_display_config(source, editing=False, business_view=True,
+                                                          hospital=True, meta=meta)
+        st.dataframe(_style_order_table(view, editing=False), column_config=config, height=height,
+                     hide_index=True, width='stretch')
+        st.caption(f'{page} / {pages}페이지 · 부모 계산 {len(full):,}개 · 실제 배분 0행')
+        render_bound_references(full, page_key, meta)
+        return True
     if (company is None or not isinstance(full, pd.DataFrame) or not records or
             '회사' not in full or not full['회사'].eq(company).all()
             or any(row.get('회사') != company for row in records)):
@@ -218,29 +235,46 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
     room = str(meta.get('room_id') or item.get('room_id') or '')
     message = str(item.get('id') or meta.get('message_id') or '')
     page_key = f'hospital_page::{company}::{room}::{key}::{message}'
-    page, page_count = render_order_toolbar(item, meta, original, len(full), page_key)
-    visible = full.iloc[(page - 1) * _PAGE_SIZE:page * _PAGE_SIZE]
+    allocated_codes = set(full['제품코드'])
+    standalone = [r for r in records if r['제품코드'] not in allocated_codes
+                  and r.get('발주대상') is not False and
+                  (r.get('계산상태') in ('수요/재고 사용자확인', '실제수량 확인') or
+                   (r.get('계산상태') == '발주해당' and
+                    (service.base.decimal_or_none(r.get('추천 발주수량')) or 0) > 0))]
+    page, page_count = render_order_toolbar(item, meta, original, len(full) + len(standalone), page_key)
+    start, stop = (page - 1) * _PAGE_SIZE, page * _PAGE_SIZE
+    visible = full.iloc[start:stop]
     visible_codes = set(visible['제품코드'])
+    standalone_page = standalone[max(0, start-len(full)):max(0, stop-len(full))]
+    page_records = [r for r in records if r['제품코드'] in visible_codes] + standalone_page
     parents = project_product_information_frame_for_viewer(
-        pd.DataFrame.from_records([r for r in records if r['제품코드'] in visible_codes], columns=list(records[0])))
+        pd.DataFrame.from_records(page_records, columns=None if page_records else list(records[0])))
     actual_totals = full.loc[full['제품코드'].isin(visible_codes)].groupby(
         list(ROW_KEY), sort=False, dropna=False)['실제 발주수량'].sum().to_dict()
     source, row_keys = build_display(parents, visible, max_rows=len(parents) + len(visible),
-                                     with_mapping=True, actual_totals=actual_totals)
+                                     with_mapping=True, actual_totals=actual_totals, include_unallocated=True)
     reference_rows = pd.Series([key is None for key in row_keys], index=source.index)
-    for column in ('실제 발주수량', '발주공급가액', '발주세액', '발주금액(부가세포함)'):
+    allocated_refs = reference_rows & source['제품코드'].isin(visible_codes)
+    for idx, row in source.loc[allocated_refs].iterrows():
+        source.at[idx, '실제 발주수량'] = actual_totals.get(tuple(row[k] for k in ROW_KEY), Decimal(0))
+    for column in ('발주공급가액', '발주세액', '발주금액(부가세포함)'):
         if column in source:
             source.loc[reference_rows, column] = None
     source.loc[reference_rows, '제품명'] = source.loc[reference_rows, '제품명'].map(lambda name: '[참고] ' + str(name))
     is_current = ss.get('__sims_current_table_source_key') == key
     view, config, height = _order_table_display_config(source, editing=is_current, business_view=True, hospital=True, meta=meta)
+    # Use live parent totals for the warning, but never show them as a second editable allocation.
+    view.loc[allocated_refs, '실제 발주수량'] = None
+    source.loc[allocated_refs, '실제 발주수량'] = None
     prepared = time.perf_counter()
     log.info('[hospital.table] prepared allocation_rows=%s page=%s page_count=%s page_allocations=%s display_rows=%s seconds=%.3f',
              len(full), page, page_count, len(visible), len(view), prepared - started)
     if is_current:
         view['실제 발주수량'] = pd.array([
-            None if value is None or pd.isna(value) else int(value)
-            for value in source['실제 발주수량']], dtype='Int64')
+            0 if key_ref is None and status in ('수요/재고 사용자확인', '실제수량 확인')
+            else None if value is None or pd.isna(value) else int(value)
+            for key_ref, status, value in zip(row_keys, source.get('계산상태', [''] * len(source)),
+                                               source['실제 발주수량'])], dtype='Int64')
         actual_config = config.get('실제 발주수량') or {}
         config['실제 발주수량'] = st.column_config.NumberColumn(
             '실제 발주수량', min_value=0, step=1, format='%,.0f',
@@ -259,7 +293,9 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
                 updated = apply_allocation_edits(
                     current, row_keys, ss.get(widget_key, {}).get('edited_rows', {}),
                     selected=bool(meta.get('allocation_selected')))
-            except (ValueError, service.AllocationError) as exc:
+                if updated is not current:
+                    authorize_order_edit(service.ACTION, meta)
+            except (ValueError, PermissionError, service.AllocationError) as exc:
                 ss[f'hospital_edit_error::{key}'] = str(exc)
                 meta['editor_widget_revision'] = int(meta.get('editor_widget_revision', 0)) + 1
                 item['meta'] = meta
@@ -291,6 +327,7 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
                                   f'미배분수량 {unallocated:,}. ERP에 등록되지 않았습니다.')
             meta['llm_summary_md'] = meta['summary_md']
             item.update(meta=meta, data=meta['summary_md'], message=meta['summary_md'])
+            sync_order_edit_history(item, meta)
             from app.ui.chat_middleware import _build_sims_context_from_result
             _build_sims_context_from_result({**item, 'df': plain}, service.ACTION,
                                             dict(item.get('params') or {}), plain)
@@ -324,8 +361,8 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
     for row in records:
         if row.get('발주대상') is False:
             groups['excluded'].append(row)
-        elif row.get('계산상태') == '수요/재고 사용자확인':
-            groups['review'].append(row)
+        elif row.get('계산상태') in ('수요/재고 사용자확인', '실제수량 확인'):
+            continue
         elif row.get('실제 발주수량') == 0:
             groups['no_order'].append(row)
     for name, label in (('review', '사용자 확인 제품'), ('no_order', '발주 불필요 제품'), ('excluded', '발주대상 제외 제품')):

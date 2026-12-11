@@ -25,6 +25,7 @@ from app.services.order_calculation_contract import (
     horizon_dates, infer_order_unit, missing_grade_review, order_unit_observations, period_forecasts,
 )
 from app.services.saved_io_scope import resolve_saved_io_scope
+from app.services.order_short_term_demand import decide as short_term_decision
 
 ACTION = "발주 계산"
 TABLE = "order_calculation"
@@ -406,7 +407,7 @@ def _display_quantity(value: Any) -> str:
     return f'{number:,.2f}'.rstrip('0').rstrip('.') if number is not None else '자료 없음'
 
 
-def _order_reason(row: Mapping[str, Any], horizon_days: int) -> str:
+def _order_reason(row: Mapping[str, Any], horizon_days: int, *, user_edit=False) -> str:
     missing = []
     if row["계산상태"] == "수요/재고 사용자확인":
         if decimal_or_none(row.get("검토용 필요 발주수량")) is not None:
@@ -464,11 +465,15 @@ def _order_reason(row: Mapping[str, Any], horizon_days: int) -> str:
                 policy_reason += " / " + ("구색 확보 최소10" if policy == "기본 조정단위10" else "최소 조정단위 1회분")
             parts.append(f"{policy_reason} / 발주단위 {_display_quantity(unit) if unit is not None else '미확정'}")
         parts.append(f"추천 {_display_quantity(recommended)}")
-        parts.append(f"사용자 입력 {_display_quantity(row.get('실제 발주수량'))}")
+        label = "사용자 입력" if user_edit else "실제 발주수량"
+        parts.append(f"{label} {_display_quantity(row.get('실제 발주수량'))}")
         difference = decimal_or_none(row.get("추천대비수정수량"))
         if difference is not None:
             parts.append(f"추천대비 수정차이 {_display_quantity(difference)}")
         parts.append("ERP 미등록")
+    reason = row.get("단기수요 판단근거")
+    if isinstance(reason, str) and reason:
+        parts.append(reason)
     return " / ".join(parts)
 
 
@@ -483,6 +488,8 @@ def _master(params):
     clauses, binds = [], []
     master_params = {k: v for k, v in params.items() if k not in ('order_vendor_cd', 'order_vendor_nm')}
     append_product_master_filter_clauses(clauses, binds, master_params, expressions=expressions)
+    from app.services.exact_product_selection import master_filter
+    master_filter(params, clauses, binds)
     add_named_management_only_exclusion(
         clauses,
         product_code_expression="P.Rd04_Physic_Cd",
@@ -759,7 +766,7 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
         get_dashboard_inbound_facts, get_dashboard_inbound_scope_authority,
     )
     from app.services.rddbc170_rddbc180_order_service import get_expected_inbound_product_totals
-    from app.services.business_calendar_service import business_day_month_context, next_business_day_on_or_after
+    from app.services.business_calendar_service import business_day_month_context, next_business_day_on_or_after, kst_today
     from app.services.ssai_business_calendar_repository import load_official_holidays
     from app.services.ssai_analysis_profile_service import load_dashboard_profile_checked, normalize_company_default_conditions
 
@@ -982,7 +989,7 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
         })
     if order_scope_active(params) and _normalized_product_codes(suppliers, "product_code") != selected_codes:
         raise ValueError("대표매입처 compact authority와 선택 제품 집합이 일치하지 않습니다.")
-    if order_scope_active(params):
+    if order_scope_active(params) or params.get("exact_product_codes"):
         source_params["order_product_code_list"] = selected_codes
     timings['representative_vendor_scope_product_count'] = len(selected_codes)
     # No new forecast model; the existing service supplies stock and quantity forecast together.
@@ -1003,6 +1010,10 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
         'date_from': reference.replace(day=1).strftime('%Y%m%d'),
         'date_to': reference.strftime('%Y%m%d')}, enabled=master_semantics_resolved)
     customer_params['order_product_code_list'] = selected_codes
+    today = kst_today()
+    completed_through = reference if reference < today else reference - timedelta(days=1)
+    customer_params.update(_order_capture_paid_sales=reference <= min(input_reference, today),
+                           completed_through=completed_through.strftime('%Y%m%d'))
     current_customer_counts = call('current_customer_source', get_outbound_customer_counts_df,
                                    customer_params, input_rows=len(selected_codes))
     processing_started = time.perf_counter()
@@ -1243,6 +1254,9 @@ def load_sources(params: dict, *, pending_all_applications: bool = False) -> dic
             "business_date_authority": effective_business_day.authority,
             "normal_outbound_verified": True,
             "source_params": source_params, "current_customer_counts": customer_counts,
+            "paid_sales": (_index(current_customer_counts)
+                           if current_customer_counts.attrs.get('paid_sales_complete') else None),
+            "paid_completed_through": completed_through,
             "order_history": order_history, "order_history_3m": order_history_3m,
             "order_history_1y": order_history_1y,
             "order_history_unit": order_history_unit,
@@ -1448,6 +1462,11 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
         contract_purchase_prices = _contract_purchase_price_map(sources.get('contracts', {}).get('df', pd.DataFrame()))
     timings['merge_mapping'] = (time.perf_counter() - mapping_started) * 1000
     month_days = len({d for d in dates if (d.year, d.month) == (reference.year, reference.month)})
+    current_month = reference.strftime('%Y%m')
+    monthly_dates = {d for d in dates if (d.year, d.month) == (reference.year, reference.month)}
+    cutoff = sources.get("paid_completed_through")
+    complete_days = sum(d <= cutoff for d in monthly_dates) if cutoff else 0
+    business_day = sum(d <= reference for d in monthly_dates)
     unit_ms = 0
     demand_ms = price_ms = quantity_ms = 0
     output = []
@@ -1509,8 +1528,9 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
         plans = period_forecasts(plan_month, adjusted_plan if forecast_ready else None,
                                  next_month_key, needs_next, model_backed)
         # Explicit month-specific evidence takes precedence, including an unavailable forecast.
+        explicit_plans = sources.get("future_plans", {}).get(code, {})
         if not grade_missing:
-            plans.update(sources.get("future_plans", {}).get(code, {}))
+            plans.update(explicit_plans)
         next_month_plan = decimal_or_none(plans.get(next_month_key))
         next_month_business_days = int(month_day_counts.get(next_month_key, 0))
         next_month_daily = (
@@ -1652,6 +1672,10 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
                "다음달 예상 일수요": next_month_daily,
                "다음달 영업일수": next_month_business_days if needs_next else None,
                "결제일 다음달 수요정책": closing_cycle_next_month_policy,
+               "다음달 예상수요 원천": (
+                   "별도 월별 계획" if next_month_key in explicit_plans else
+                   "완료월 예측 이월" if needs_next and next_month_key in plans else None
+               ),
                "결제일 관계": closing_relation,
                "수요 authority 월": next_month_key if closing_cycle_next_month_policy else reference.strftime("%Y%m"),
                "예측 산출근거": forecast_basis,
@@ -1681,12 +1705,57 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
         row["이전3개월평균"] = previous_3m_avg
         row["추세증감률"] = trend_rate * 100 if trend_rate is not None else None
         row["수요조정률"] = trend_adjustment * 100
-        row["추천대비수정수량"] = Decimal(0) if quantity["추천 발주수량"] is not None else None
         actual = quantity["실제 발주수량"]
-        row.update(amounts_for_row(actual, {**row, **price_evidence}) if actual is not None else amounts(Decimal(0), None))
         small_unit_review = quantity["수량조정정책"] == "미확정 소량 발주 보류"
+        sales = sources.get("paid_sales")
+        if (sales is not None and included and forecast_ready and calendar_ready and actual is not None
+                and not small_unit_review and not grade_missing and completed_months and cutoff):
+            event = sales.get(code, {})
+            zero = Decimal(0)
+            paid = decimal_or_none(event.get("당월 유상수량", zero))
+            paid_flag = decimal_or_none(event.get("당월 유상발생", zero))
+            closed = decimal_or_none(event.get("완료일 유상수량", zero))
+            if event.get("유상수량 결측건수", 0) != 0:
+                paid = closed = None
+                if not paid_flag:
+                    paid_flag = None
+            decision = short_term_decision(previous_paid=decimal_or_none(demand.get("전월 유상발생")),
+                                         current_paid=paid_flag, comparable_qty=paid, complete_qty=closed,
+                                         forecast=adjusted_plan, completed_days=complete_days,
+                                         business_day=business_day, total_days=month_days)
+            if decision.reason:
+                note = decision.reason
+                if decision.hold:
+                    actual = zero
+                elif decision.multiplier != 1:
+                    adjustable = {current_month}
+                    if needs_next and model_backed:
+                        adjustable.add(next_month_key)
+                    adjusted_months = adjustable.intersection(plans).difference(explicit_plans)
+                    short_plans = {month: qty * decision.multiplier if month in adjusted_months else qty
+                                   for month, qty in plans.items()}
+                    short_sd, _ = demand_for_month_counts(safety_month_counts, month_day_counts, short_plans)
+                    short_hd, _ = demand_for_month_counts(horizon_month_counts, month_day_counts, short_plans)
+                    adjusted = calculate_quantities(stock=stock, pending=pending_qty, safety_demand=short_sd,
+                                                    horizon_demand=short_hd, unit=unit, increasing=increasing,
+                                                    default_unit_allowed=default_unit_allowed,
+                                                    price=high_price_value(price, price_evidence))
+                    actual = adjusted["실제 발주수량"]
+                    row.update({"단기 안전재고": short_sd, "단기 목표재고": short_hd,
+                                "단기수요 보정월": ", ".join(sorted(adjusted_months))})
+                    note += f" (차이 {decision.rate:.1%}, 반영계수 {decision.weight})"
+                    if next_month_key in adjusted_months:
+                        note += " / 완료월 예측 이월 차월 보정"
+                    elif next_month_key in explicit_plans:
+                        note += " / 별도 차월 수요계획 유지"
+                row.update({"단기수요 판단근거": note, "단기수요 배율": decision.multiplier,
+                            "단기수요 초기수량": actual, "실제 발주수량": actual})
+                row["조달주의"] = " / ".join(filter(None, (row["조달주의"], "단기수요 확인: " + note)))
+        recommended = quantity["추천 발주수량"]
+        row["추천대비수정수량"] = actual - recommended if actual is not None and recommended is not None else None
+        row.update(amounts_for_row(actual, {**row, **price_evidence}) if actual is not None else amounts(Decimal(0), None))
         row["계산상태"] = "수요/재고 사용자확인" if actual is None or small_unit_review else (
-            "발주해당" if actual > 0 else "발주 필요 없음")
+            "발주해당" if actual > 0 else "실제수량 확인" if quantity["추천 발주수량"] > 0 else "발주 필요 없음")
         if grade_missing:
             row.update({'추세': '판정불가(승인등급 없음)', '추세판정': '판정불가(승인등급 없음)',
                         '수요조정률': None, 'trend_adjustment': None})
@@ -1734,6 +1803,7 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
             if not included:
                 row['계산상태'] = '발주대상 제외'
                 row['실제 발주수량'] = None
+                row['추천대비수정수량'] = None
                 row.update(amounts(Decimal(0), None))
         output.append(row)
     build_started = time.perf_counter()
@@ -1801,10 +1871,13 @@ def assemble_result(params: Mapping[str, Any], sources: dict, *, references=None
                                   positive_amount_missing=int((positive & result["발주금액(부가세포함)"].isna()).sum()),
                                   review_reference_count=int(((review & ~positive) | risk_reference).sum()))
         if params.get("only_needed"):
-            reference_rows = (review & ~positive) | risk_reference
-            if references is not None and not hospital_parent and reference_rows.any():
-                references['review'] = result.loc[reference_rows].copy()
-            result = result.loc[(positive | review | risk_reference) if hospital_parent else positive].copy()
+            actual_positive = result["실제 발주수량"].gt(0).fillna(False)
+            separate = risk_reference & ~review & ~actual_positive
+            if not hospital_parent and references is not None and separate.any():
+                references['review'] = result.loc[separate].copy()
+            result = result.loc[actual_positive | positive | review | (separate & hospital_parent)].copy()
+            priority = actual_positive.loc[result.index].astype(int)*2 + positive.loc[result.index].astype(int)
+            result = result.loc[priority.sort_values(ascending=False, kind="stable").index]
         elif params.get("query_mode") == "확인 필요":
             result = result.loc[needs_check].copy()
     timings['only_needed_filter'] = (time.perf_counter() - filter_started) * 1000
@@ -2012,6 +2085,15 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
     from app.services.order_stock_location_scope import stock_display_conditions
     stock_display = stock_display_conditions(location_params)
     query_summary += ' | 재고위치 ' + stock_display['stock_location_details']
+    product_selection_note = ""
+    if q.get("exact_product_codes"):
+        from app.services.exact_product_selection import selection_note
+        candidate = sources.get("diagnostic_candidate_product_codes")
+        product_selection_note = selection_note(q["exact_product_codes"], set(
+            candidate if candidate is not None else _normalized_product_codes(sources.get("base"))))
+        query_summary += ' | ' + product_selection_note
+        if frame.empty:
+            summary += '\n' + product_selection_note
     if stock_display['stock_location_codes']:
         frame.attrs['order_query_conditions'] = {
             '입력 발주일': input_order_date, '유효 발주일': effective_order_date,
@@ -2064,6 +2146,7 @@ def get_order_calculation_result(params=None, *, source_loader: Callable = load_
             "order_demand_trend_contract": "completed_recent3_vs_previous3_deadband10_half_cap30_before_stock_pending_unit_v1",
             "summary_md": summary, "llm_summary_md": summary + "\n계산/추천/실제수량은 독립입니다. 단가와 수요 확인 필요 상태를 정상값으로 해석하지 마세요. ERP 발주 확정 또는 회계 확정손익이 아닙니다.",
             "order_calculation_editable": True, "query_summary": query_summary,
+            "product_selection_note": product_selection_note,
             "calculation_basis": calculation_basis + " | 입고예정 최근 4영업일",
             "order_header_metrics": {"needed_days": needed_days if calendar_ready else None,
                                      "query_mode": mode, "inbound_business_days": 4,

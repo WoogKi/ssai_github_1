@@ -42,9 +42,12 @@ class Review(unittest.TestCase):
             self.assertTrue(pd.isna(row[field]))
         self.assertIn('검토용 필요수량',row['발주사유/계산근거'])
         refs = {}
-        self.assertTrue(assemble_result({**params,'only_needed':True,'query_mode':'발주해당자료만'},
-                                        sources,references=refs).empty)
-        self.assertEqual(refs['review'].iloc[0]['검토용 필요 발주수량'],row['검토용 필요 발주수량'])
+        unified = assemble_result({**params,'only_needed':True,'query_mode':'발주해당자료만'},
+                                  sources,references=refs)
+        self.assertEqual(len(unified), 1)
+        self.assertEqual(unified.iloc[0]['검토용 필요 발주수량'],row['검토용 필요 발주수량'])
+        self.assertIsNone(unified.iloc[0]['추천 발주수량'])
+        self.assertTrue(project_orders(unified,company_id=3).empty)
         self.assertTrue(allocate(full, company=3,master=master(),sales=totals(),orders=totals(),contracts={},price_book={}).empty)
         self.assertTrue(project_orders(full,company_id=3).empty)
 

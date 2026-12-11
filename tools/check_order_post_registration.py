@@ -57,7 +57,7 @@ class PostRegistration(TestCase):
         self.assertEqual(result['제품코드'].tolist(), ['00001'])
         self.assertEqual(result.attrs['erp_order_open_guard'], {'00001': (1,8,0)})
 
-    def test_hospital_zero_saved_message_does_not_replace_current_table(self):
+    def test_hospital_zero_saved_message_restores_parent_only_table(self):
         script = '''
 import json
 import streamlit as st
@@ -71,9 +71,9 @@ if 'restored' not in st.session_state:
     for row in rows:
         row['실제 발주수량']=None
         row['계산상태']='수요/재고 사용자확인'
-    payload=hospital._no_allocations({'company_id':3}, {'meta':{'query_summary':'시험',
+    import pandas as pd
+    payload=hospital._no_allocations({'company_id':3}, {'df':pd.DataFrame(rows), 'meta':{'query_summary':'시험',
         'order_query_scope':{'company_id':3,'user_id':'42','epoch':7}, 'source_room_id':'fixture'}}, {}, {}, rows, ())
-    payload.pop('df',None)
     chat.wire_chat_context({'room_id':'fixture','messages':[]})
     chat.push_sims_result_to_chat(payload,hospital.ACTION)
     message=st.session_state['__chat_history'][-1]
@@ -84,14 +84,15 @@ chat.render_sims_chat_item(st.session_state['restored'])
         scope = {'company_id':3,'user_id':'42','epoch':7}
         with patch('app.ui.ssai_login.get_current_user', return_value=SimpleNamespace(user_id=42)), \
              patch('app.ui.ssai_login.get_selected_company', return_value={'company_id':3}), \
+             patch('app.db.mssql_client.get_current_company_id', return_value=3), \
              patch('app.services.erp_table_query_service.query_scope', return_value=scope):
             app = AppTest.from_string(script, default_timeout=20).run().run()
         self.assertFalse(list(app.exception), list(app.exception))
-        self.assertEqual(app.session_state['__sims_current_table_source_key'], 'previous')
-        self.assertEqual(app.session_state['restored']['meta']['result_status'], 'no_data')
-        self.assertTrue(any('실제 배분 0행' in info.value for info in app.info), str(app))
-        self.assertTrue(any('병원발주 참고표' in expander.label for expander in app.expander))
-        self.assertFalse(app.get('download_button'))
+        self.assertEqual(app.session_state['restored']['meta']['result_status'], 'success')
+        self.assertTrue(app.session_state['restored']['meta']['hospital_parent_only'])
+        self.assertTrue(any('실제 배분 0행' in c.value for c in app.caption), str(app))
+        self.assertTrue(app.dataframe)
+        self.assertFalse(any('ERP 발주등록' in b.label for b in app.get('download_button')))
 
     def test_missing_erp_evidence_not_treated_as_zero(self):
         with patch.object(orders, 'execute_bound_select', return_value=pd.DataFrame()):

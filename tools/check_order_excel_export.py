@@ -240,6 +240,7 @@ class OrderExcel(TestCase):
     def render(self, frame, *, state=None, meta=None, company=3,user=42,action='발주 계산',scope=None,source_status='full'):
         state=state if state is not None else {}
         state.setdefault('current_room','room')
+        state['sims_export_tables']={'table':frame}
         state.setdefault('__sims_export_table_provenance_by_key',{'table':dict(user_id='42',company_id='3',
             room_id='room',action=action,table_key='table',rows=len(frame),columns=list(frame))})
         st=MagicMock()

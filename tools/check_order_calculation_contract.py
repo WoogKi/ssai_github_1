@@ -895,7 +895,9 @@ def test_editor_callback_ownership_and_cache():
         expander=lambda *a, **kw: nullcontext(),
         data_editor=editor, error=lambda *a: None,
         column_config=SimpleNamespace(TextColumn=lambda *a, **kw: None, NumberColumn=lambda *a, **kw: None))
-    with patch.object(ui, "st", fake), patch("app.ui.chat_middleware._build_sims_context_from_result") as context, patch("app.db.mssql_client.get_current_company_id", return_value=7) as company:
+    with patch.object(ui, "st", fake), patch("app.ui.chat_middleware._build_sims_context_from_result") as context, \
+         patch("app.services.erp_table_query_service.allow_result", return_value=True), \
+         patch("app.db.mssql_client.get_current_company_id", return_value=7) as company:
         ui.render_actual_quantity_editor(item, meta, download_uid="uid")
         assert "실제 발주수량" not in captured["disabled"]
         assert "계산 발주수량" in captured["disabled"] and "추천 발주수량" in captured["disabled"]
@@ -907,6 +909,8 @@ def test_editor_callback_ownership_and_cache():
         captured["on_change"]()
         assert state["sims_export_tables"]["fixture-key"].iloc[0]["실제 발주수량"] == 30
         company.return_value = 7
+        ui.render_actual_quantity_editor(item, meta, download_uid="uid")
+        state[captured["key"]] = {"edited_rows": {0: {"실제 발주수량": "55"}}}
         captured["on_change"]()
         assert state["sims_export_tables"]["fixture-key"].iloc[0]["실제 발주수량"] == 55
         assert state["__sims_export_tables_by_key"]["fixture-key"].iloc[0]["발주금액(부가세포함)"] == 6050
@@ -1340,6 +1344,7 @@ if __name__ == "__main__":
                                data_editor=lambda df, **kw: edits.append((df.data.copy(), kw, df)),
                                error=lambda *a: None)
         with patch.object(ui, 'st', fake), patch('app.db.mssql_client.get_current_company_id', return_value=7), \
+             patch('app.services.erp_table_query_service.allow_result', return_value=True), \
              patch('app.ui.chat_middleware._build_sims_context_from_result') as context, \
              patch('app.services.order_calculation_service.get_order_calculation_result') as source_query:
             for count in (15, 284, 290, 300):
@@ -1560,7 +1565,9 @@ if __name__ == "__main__":
             all_rows = get_order_calculation_result({**params, 'query_mode': '전체'}, source_loader=lambda q: no_demand)
             confirm_rows = get_order_calculation_result({**params, 'query_mode': '확인 필요'}, source_loader=lambda q: no_demand)
             needed_rows = get_order_calculation_result({**params, 'query_mode': '발주해당자료만'}, source_loader=lambda q: no_demand)
-        assert (len(all_rows['df']), len(confirm_rows['df']), len(needed_rows['df'])) == (1, 1, 0)
+        assert (len(all_rows['df']), len(confirm_rows['df']), len(needed_rows['df'])) == (1, 1, 1)
+        assert needed_rows['df']['실제 발주수량'].isna().all()
+        assert needed_rows['df']['계산상태'].eq('수요/재고 사용자확인').all()
         assert confirm_rows['df']['제품코드'].tolist() == all_rows['df']['제품코드'].tolist()
         assert result['df_display']['규격'].iloc[0] == ''
         for required_column in ('제품명', '제약사', '출고빈도등급'):

@@ -48,6 +48,8 @@ def load_product_information_master(params: Mapping[str, Any]) -> pd.DataFrame:
     clauses: list[str] = []
     values: list[Any] = []
     append_product_master_filter_clauses(clauses, values, params, expressions=expressions)
+    from app.services.exact_product_selection import master_filter
+    master_filter(params, clauses, values)
     unlabeled_name = _clean(params.get("_product_information_unlabeled_name"))
     if unlabeled_name:
         clauses.append(
@@ -367,6 +369,8 @@ def _get_snapshot_product_information_result(
             snapshot_read_call_count=0,
         )
     evaluation_month = _evaluation_month(qparams)
+    from app.services.exact_product_selection import requested_codes, selection_note
+    requested = requested_codes(qparams)
     snapshot_started = time.perf_counter()
     try:
         scope = profile_resolver(company_id=company_id)
@@ -378,7 +382,7 @@ def _get_snapshot_product_information_result(
             product_di_codes=list(scope.product_di_codes),
             product_class_codes=list(scope.product_class_codes),
             stock_mode=scope.stock_mode,
-            product_codes=[qparams["physic_cd"]] if qparams["physic_cd"] else None,
+            product_codes=list(requested) or ([qparams["physic_cd"]] if qparams["physic_cd"] else None),
             frequency_grade=qparams["frequency_grade"],
         )
     except Exception as exc:
@@ -411,10 +415,10 @@ def _get_snapshot_product_information_result(
     snapshot_columns = [column for column in _COLUMN_LABELS if projection.rows and column in projection.rows[0]]
     frame = pd.DataFrame.from_records(projection.rows, columns=snapshot_columns)
     performance_ms["snapshot_projection"] = (time.perf_counter() - materialize_started) * 1000
-    master_read = not frame.empty
+    master_read = not frame.empty or bool(requested)
     master_started = time.perf_counter()
     try:
-        master = master_loader(qparams) if not frame.empty else pd.DataFrame()
+        master = master_loader(qparams) if master_read else pd.DataFrame()
     except Exception:
         return _empty_or_error_payload(
             params=qparams, status="query_error", reason="product_master_unavailable",
@@ -490,6 +494,9 @@ def _get_snapshot_product_information_result(
         if qparams[key]:
             filters.append(f"{label} {STATUS_LABELS.get(qparams[key], qparams[key])}")
     condition = " / ".join(filters) if filters else "전체"
+    if requested:
+        note = selection_note(requested, set(master.get("제품코드", ())))
+        condition = (" / ".join(filters) + " / " if filters else "") + note
     if frame.empty:
         payload = _empty_or_error_payload(
             params=qparams,

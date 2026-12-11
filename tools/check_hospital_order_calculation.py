@@ -425,6 +425,7 @@ class HospitalTests(unittest.TestCase):
         item = {'id': 'message', 'room_id': 'room', 'params': {}, 'meta': meta}
         with patch.object(st, 'session_state', state), \
              patch.object(st, 'data_editor') as editor, \
+             patch('app.services.erp_table_query_service.allow_result', return_value=True) as authority, \
              patch.object(st, 'caption'), patch.object(st, 'error'), \
              patch('app.db.mssql_client.get_current_company_id', return_value=3), \
              patch.object(h, 'get_current_company_id', return_value=3), \
@@ -453,6 +454,7 @@ class HospitalTests(unittest.TestCase):
             self.assertIs(state['sims_export_tables']['fixture'], changed)
             self.assertIn('__sims_download_ready::fixture-uid', state)
             self.assertEqual(meta['quantity_edit_revision'], 1)
+            authority.assert_called_once_with(h.ACTION, meta)
             csv, excel = chat._make_table_downloads(changed)
         self.assertEqual(pd.read_csv(csv)['실제 발주수량'].sum(), 2600)
         self.assertEqual(pd.read_excel(excel, sheet_name='실제배분')['실제 발주수량'].sum(), 2600)
@@ -769,8 +771,15 @@ class HospitalTests(unittest.TestCase):
                 self.assertNotIn(h.SELECTION, q)
                 return dict(master=master(), sales=totals([
                     (p.iloc[0]['제품코드'], '70001', 1)]), orders=totals(), contracts={})
-            actual = h.get_hospital_order_calculation_result({**params, h.SELECTION: ['70001']},
-                source_loader=parent_load, allocation_loader=allocation_load)
+            measured_parent = []
+            get_parent = h.base.get_order_calculation_result
+            def timed_parent(*args, **kwargs):
+                payload = get_parent(*args, **kwargs)
+                measured_parent.append(payload['meta']['elapsed_ms'])
+                return payload
+            with patch.object(h.base, 'get_order_calculation_result', side_effect=timed_parent):
+                actual = h.get_hospital_order_calculation_result({**params, h.SELECTION: ['70001']},
+                    source_loader=parent_load, allocation_loader=allocation_load)
             after = h.base.get_order_calculation_result(params, source_loader=lambda q: base_sources)
         self.assertEqual(len(calls), 1)
         self.assertEqual(actual['meta']['result_status'], 'success')
@@ -779,7 +788,8 @@ class HospitalTests(unittest.TestCase):
         self.assertEqual(actual['meta']['order_header_metrics'], before['meta']['order_header_metrics'])
         self.assertEqual(actual['meta']['order_display_conditions']['stock_application'], 'group A')
         self.assertIn('재고적용처 group A', actual['meta']['summary_md'])
-        self.assertGreaterEqual(actual['meta']['elapsed_ms'], before['meta']['elapsed_ms'])
+        self.assertEqual(len(measured_parent), 1)
+        self.assertGreaterEqual(actual['meta']['elapsed_ms'], measured_parent[0])
         self.assertNotIn('_hospital_reference_records', actual['meta'])
         self.assertEqual(len(actual['df'].attrs[h.REFERENCE_ATTR]), 1)
         pd.testing.assert_frame_equal(before['df'], after['df'])
@@ -958,8 +968,8 @@ class HospitalTests(unittest.TestCase):
         self.assertIsNone(unresolved.iloc[0]['실제 발주수량'])
         needed = h.base.apply_application_defaults({**params,'query_mode':'발주해당자료만'})
         refs = {}
-        self.assertTrue(h.base.assemble_result(needed, data, references=refs).empty)
-        review = refs['review']
+        review = h.base.assemble_result(needed, data, references=refs)
+        self.assertNotIn('review', refs)
         self.assertEqual(len(review), 1)
         self.assertEqual(review.iloc[0]['계산상태'], '수요/재고 사용자확인')
         self.assertIsNone(review.iloc[0]['실제 발주수량'])

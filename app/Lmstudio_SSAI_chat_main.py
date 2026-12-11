@@ -1468,6 +1468,20 @@ def _restore_current_table_source_for_room(room_id: str) -> None:
                     has_payload = True
                     break
 
+            if has_payload and action in {"발주 계산", "병원발주계산"}:
+                from app.services.erp_table_query_service import allow_result
+                order_meta = next((
+                    m["meta"] for channel in ("history", "messages", "sims_messages")
+                    for m in reversed(room.get(channel) or [])
+                    if isinstance(m, dict) and isinstance(m.get("meta"), dict)
+                    and m["meta"].get("table_key") == table_key
+                ), {})
+                provenance = (ss.get("__sims_export_table_provenance_by_key") or {}).get(table_key) or {}
+                has_payload = bool(
+                    str(order_meta.get("source_room_id") or provenance.get("room_id") or "") == str(room_id)
+                    and allow_result(action, order_meta)
+                )
+
             if has_payload:
                 ss["__sims_current_table_source_key"] = table_key
                 ss["__sims_current_table_source_action"] = action
@@ -9525,6 +9539,7 @@ def _partition_message_payload(message: dict[str, Any]) -> dict[str, Any]:
                 # 재계산 원본과 세션 토큰은 메시지 파일에 저장하지 않는다.
                 for field in ("actual_vendor_basis", "vendor_change_counts", "row_count_total",
                               "order_calculation_editable", "hospital_order_calculation", "full_source_ready",
+                              "hospital_parent_only", "product_selection_note", "source_room_id",
                               "full_source_row_count", "order_reference_counts", "order_display_conditions",
                               "order_header_metrics", "actual_quantity_total", "order_filter_diagnostics",
                               "parent_product_count", "parent_review_count", "positive_parent_count",
@@ -13368,19 +13383,23 @@ if user_input and user_input.strip():
         implicit_analytics=is_implicit_analytics_current_followup,
     )
 
-    def _latest_executed_sims_route() -> dict[str, str]:
+    def _latest_executed_sims_route(previous_message_id) -> dict[str, str]:
         """Read the just-delivered deterministic result, never its route hint."""
+        message_id = st.session_state.get("__sims_last_msg_id")
+        if not message_id or message_id == previous_message_id:
+            return {}
         for channel in ("messages", "history", "sims_messages", "gen_messages"):
             items = current_room.get(channel) or []
             if not isinstance(items, list):
                 continue
             for item in reversed(items):
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or item.get("id") != message_id:
                     continue
                 meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
                 if not bool(meta.get("nlq")):
                     continue
-                action = str(item.get("action") or meta.get("canonical_action") or meta.get("action") or "").strip()
+                action = str(meta.get("parsed_action") or item.get("action") or
+                             meta.get("canonical_action") or meta.get("action") or "").strip()
                 if not action:
                     continue
                 route = str(meta.get("route") or ("master" if meta.get("master_nlq") else "")).strip()
@@ -13541,6 +13560,7 @@ if user_input and user_input.strip():
             if nlq_input != user_input:
                 log.info("[chat] normalize doc nlq: %r -> %r", user_input, nlq_input)
 
+            previous_message_id = st.session_state.get("__sims_last_msg_id")
             handled = try_handle_nlq(
                 nlq_input,
                 room=current_room,
@@ -13550,12 +13570,12 @@ if user_input and user_input.strip():
                 logger=log,
             )
             if is_new_sims_nlq and handled:
-                executed_route = _latest_executed_sims_route()
+                executed_route = _latest_executed_sims_route(previous_message_id)
                 log.info(
                     "[chat.route.decision] route=%s reason=executed_handler resolved_action=%s result_status=%s current_table_present=%s",
                     executed_route.get("route") or new_sims_route or "new_sims_nlq",
                     executed_route.get("action") or new_sims_action,
-                    executed_route.get("result_status") or "success",
+                    executed_route.get("result_status") or "not_delivered",
                     _has_current_table_source_df(),
                 )
             if is_new_sims_nlq and not handled:

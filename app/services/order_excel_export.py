@@ -66,6 +66,8 @@ def project_orders(frame, *, company_id, hospital=False, target=None):
             raise ValueError('최종 발주수량을 확인하세요.')
         if quantity <= 0:
             continue
+        if row.get('계산상태') == '수요/재고 사용자확인' and decimal_or_none(row.get('추천 발주수량')) is None:
+            raise ValueError('수요·재고 미확정 제품은 등록할 수 없습니다.')
         if row.get('발주대상') is False or row.get('계산상태') == '발주대상 제외':
             raise ValueError('발주대상 제외 제품의 양수 수량을 ERP에 내보내지 않았습니다.')
         amounts(quantity, None)

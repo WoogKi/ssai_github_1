@@ -263,6 +263,7 @@ def load_current_api_session(*, diagnostics=None, raise_on_verification_error=Fa
     def step(name):
         nonlocal stage
         stage = name
+        details["stage"] = name
         before = perf_counter()
         try:
             yield
@@ -312,6 +313,7 @@ def load_current_api_session(*, diagnostics=None, raise_on_verification_error=Fa
                 permissions = frozenset(get_user_permissions(db, user_id=uid, company_id=cid))
         # Never attach an old DB response to a newly selected user/company.
         stage = "session_binding"
+        details["stage"] = stage
         if marker(state) != generation or identity() != initial:
             return deny("session_changed")
         epoch = bind_verified(state, generation, initial, permissions)

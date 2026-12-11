@@ -19,6 +19,7 @@ _GUIDANCE_STATUSES = frozenset({
     "validation_error",
     "routing_error",
     "query_error",
+    "permission_denied",
     "timeout",
     "error",
 })

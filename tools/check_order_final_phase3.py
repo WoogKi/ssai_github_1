@@ -65,15 +65,17 @@ render_hospital_order_table({'id':'M','room_id':'R'}, {'table_key':'fixture'})
             app = AppTest.from_string(script).run(timeout=60)
             self.assertFalse(app.exception)
             self.assertEqual(len(app.dataframe), 1)
-            app.session_state[key + '::review'] = True
+            app.selectbox(key=key).set_value(2)
             app.run(timeout=60)
             self.assertFalse(app.exception)
             self.assertEqual(len(app.dataframe[-1].value), 300)
-            app.selectbox(key=key + '::review::page').set_value(28)
-            app.session_state[key + '::review'] = True
+            allocations = len(app.session_state['sims_export_tables']['fixture'])
+            last_page = (allocations + 8321 + 299) // 300
+            app.selectbox(key=key).set_value(last_page)
             app.run(timeout=60)
             self.assertFalse(app.exception)
-            self.assertEqual(len(app.dataframe[-1].value), 221)
+            self.assertEqual(len(app.dataframe[-1].value), (allocations + 8321 - 1) % 300 + 1)
+            self.assertIn('R08320', app.dataframe[-1].value['제품코드'].tolist())
             app.session_state[key + '::no_order'] = True
             app.run(timeout=60)
             app.selectbox(key=key + '::no_order::page').set_value(4)

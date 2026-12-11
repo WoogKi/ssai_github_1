@@ -642,25 +642,33 @@ def _no_allocations(q, parent_payload, parent_sources, references, parent_rows, 
     review = sum(row.get('계산상태') == '수요/재고 사용자확인' for row in parent_rows)
     message = '계산이 완료되었습니다. 추가 발주 대상 0건 · 실제 배분 0행.'
     if review:
-        message += f' 사용자 확인 제품 {review:,}개는 참고표에 보존했습니다.'
+        message += f' 사용자 확인 제품 {review:,}개는 작업표에 보존했습니다.'
     if unallocated:
         message += f' 미배분수량 {unallocated:,}.'
     result = _notice({**q, SELECTION: list(selected)}, message)
     parent_meta = parent_payload['meta']
-    result['type'] = 'text'
-    result['df'] = pd.DataFrame(columns=ALLOCATION_KEY)
-    result['df'].attrs[REFERENCE_ATTR] = parent_rows
-    result['meta'].update(result_status='no_data', hospital_reference_only=True,
+    result['type'] = 'table' if parent_rows else 'text'
+    result['meta'].update(result_status='success' if parent_rows else 'no_data',
+                          hospital_parent_only=bool(parent_rows),
+                          hospital_order_calculation=bool(parent_rows),
                           parent_review_count=review, parent_product_count=len(parent_rows),
                           query_summary=parent_meta.get('query_summary'), company_id=q['company_id'],
+                          product_selection_note=parent_meta.get('product_selection_note'),
+                          order_header_metrics=dict(parent_meta.get('order_header_metrics') or {}),
+                          order_display_conditions=dict(parent_meta.get('order_display_conditions') or {}),
+                          summary_md=message, allocation_quantity='0', positive_allocation_count=0,
                           order_query_scope=parent_meta.get('order_query_scope'),
                           source_room_id=parent_meta.get('source_room_id'))
     from app.services.order_vendor_recalculation import remember, verify_query_scope
     verify_query_scope(result['meta']['order_query_scope'])
-    remember(result, parent_sources, allocations={}, selected=selected,
-             references={'hospital_zero': pd.DataFrame.from_records(parent_rows), **references})
-    if not parent_rows:
-        result.pop('df')
+    if parent_rows:
+        frame = pd.DataFrame.from_records(parent_rows)
+        frame.attrs['order_calculation_presentation'] = True
+        frame.attrs['order_query_conditions'] = dict(parent_payload['df'].attrs.get('order_query_conditions') or {})
+        result.update(df=frame, df_display=frame.head(300).copy())
+        result['meta'].update(row_count=len(result['df_display']), row_count_total=len(frame),
+                              full_source_ready=True, full_source_row_count=len(frame), download_row_count=len(frame))
+        remember(result, parent_sources, selected=selected, references=references)
     return result
 
 
@@ -854,6 +862,7 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
     meta = {"result_status": "success", "row_count_total": len(frame), "row_count": len(display),
             "order_query_scope": parent_payload['meta'].get('order_query_scope'),
             "source_room_id": parent_payload['meta'].get('source_room_id'),
+            "product_selection_note": parent_payload['meta'].get('product_selection_note'),
             "full_source_row_count": len(frame), "download_row_count": len(frame),
             "full_source_ready": True, "hospital_order_calculation": True,
             "order_calculation_editable": False,

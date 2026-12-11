@@ -139,6 +139,12 @@ def erp_export_source(meta):
     return evidence
 
 
+class OpenOrdersChanged(ValueError):
+    def __init__(self, products):
+        super().__init__(f'계산 이후 ERP 미입고가 달라진 제품 {len(products):,}개가 있습니다. 다시 계산하세요.')
+        self.products = products
+
+
 def verify_erp_open_orders(meta, projected):
     from app.db.mssql_client import get_current_company_id, read_only_request
     from app.services.rddbc170_rddbc180_order_service import get_expected_inbound_product_totals
@@ -158,9 +164,18 @@ def verify_erp_open_orders(meta, projected):
     empty = (0, 0, 0)
     if any(old.get(product, empty)[2] or current.get(product, empty)[2] for product in products):
         raise ValueError('미입고 전표의 재고위치가 모호합니다. 등록용 파일을 제공하지 않습니다.')
-    changed = sum(old.get(product, empty) != current.get(product, empty) for product in products)
+    changed = [product for product in products if old.get(product, empty) != current.get(product, empty)]
     if changed:
-        raise ValueError(f'계산 이후 ERP 미입고가 달라진 제품 {changed:,}개가 있습니다. 다시 계산하세요.')
+        details = []
+        for product, rows in projected.loc[projected['제품코드'].isin(changed)].groupby('제품코드', sort=True):
+            before, after = old.get(product, empty), current.get(product, empty)
+            details.append({
+                '제품코드': product, '제품명': rows['제품명'].iloc[0] if '제품명' in rows else '',
+                '기존 미입고(전체 적용처)': before[1], '최신 미입고(전체 적용처)': after[1],
+                '실제 발주수량': int(rows['수량'].sum()) if '수량' in rows else None,
+                '확인 사유': '정상 미입고수량 변경' if before[1] != after[1] else '정상 미입고 전표행수 변경',
+            })
+        raise OpenOrdersChanged(details)
 
 
 def hospital_zero_references(meta, window, *, name='hospital_zero'):

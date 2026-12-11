@@ -3777,6 +3777,8 @@ def resolve_io_nlq(text: str, *, today: date | None = None) -> Optional[Dict[str
         params = _apply_date_params_for_io_detail(params, raw)
 
     if _has_any(raw, _PRODUCT_INFORMATION_WORDS):
+        from app.services.exact_product_selection import extract_list
+        raw, exact_products = extract_list(raw)
         # Consume the registered action aliases before the common entity extractor.
         manager_filters, manager_residual = extract_product_manager_filters(raw)
         entity_text = manager_residual
@@ -3871,6 +3873,9 @@ def resolve_io_nlq(text: str, *, today: date | None = None) -> Optional[Dict[str
             params["lifecycle_status"] = "established_product"
         elif "최초 입고정보 없음" in raw:
             params["lifecycle_status"] = "unknown_lifecycle"
+        if exact_products:
+            params.pop("physic_cd", None)
+            params["exact_product_codes"] = list(exact_products)
         return _result("제품정보 조회", params)
 
     # A terminal generic stock request asks for the current stock view unless a

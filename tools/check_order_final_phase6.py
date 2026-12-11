@@ -25,12 +25,12 @@ def main():
         all_rows = assemble_result({**params, 'query_mode': '전체'}, sources)
         needed = {**params, 'query_mode': '발주해당자료만', 'only_needed': True}
         main_rows = assemble_result(needed, sources, references=refs)
-        assert list(main_rows['제품코드']) == ['00001']
-        assert list(refs['review']['제품코드']) == ['00002']
+        assert list(main_rows['제품코드']) == ['00001', '00002']
+        assert 'review' not in refs and pd.isna(main_rows.iloc[1]['실제 발주수량'])
         assert main_rows.iloc[0]['발주단위'] is None or pd.isna(main_rows.iloc[0]['발주단위'])
-        pd.testing.assert_frame_equal(main_rows, all_rows.iloc[:1].reset_index(drop=True))
+        pd.testing.assert_frame_equal(main_rows, all_rows)
         edited = apply_actual_edits(main_rows, main_rows, {0: {'실제 발주수량': 0}})
-        assert len(edited) == 1 and edited.iloc[0]['추천 발주수량'] > 0 and edited.iloc[0]['실제 발주수량'] == 0
+        assert len(edited) == 2 and edited.iloc[0]['추천 발주수량'] > 0 and edited.iloc[0]['실제 발주수량'] == 0
         review = assemble_result({**params, 'query_mode': '확인 필요'}, sources)
         assert set(review['제품코드']) == {'00001', '00002'}
         parents = assemble_result(needed, sources, hospital_parent=True)

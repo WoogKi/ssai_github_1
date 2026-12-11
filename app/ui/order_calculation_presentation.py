@@ -219,7 +219,7 @@ def render_help(meta=None, columns=None, *, hospital=False):
             st.markdown('**' + LABELS.get(key, key) + '**  \n' + field_help(key, meta))
 
 
-def render_order_toolbar(item, meta, frame, rows, page_key):
+def render_order_toolbar(item, meta, frame, rows, page_key, *, vendor_controls=True):
     import streamlit as st
     from app.ui.order_calculation_editor import _select_order_page
     from app.ui.chat_middleware import _build_sims_result_header_view
@@ -234,7 +234,8 @@ def render_order_toolbar(item, meta, frame, rows, page_key):
         render_help(meta, columns, hospital=bool(meta.get('hospital_order_calculation')))
         with st.popover('설명'):
             st.markdown(str(meta.get('summary_md') or item.get('message') or ''))
-        render_vendor_controls(item, meta, frame)
+        if vendor_controls:
+            render_vendor_controls(item, meta, frame)
         return _select_order_page(rows, page_key)
 
 

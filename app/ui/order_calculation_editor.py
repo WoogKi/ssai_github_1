@@ -130,6 +130,19 @@ def _order_table_display_config(source: pd.DataFrame, *, editing: bool, business
     view.attrs['_order_negative_rows'] = {c: [number is not None and number < 0
         for number in source[c].map(decimal_or_none)] for c in view.attrs['_order_numeric_columns']}
     view.attrs['_order_stock_risks'] = risk_rows or ()
+    if '계산상태' in original:
+        review = original['계산상태'].eq('수요/재고 사용자확인')
+        for column in ('추천 발주수량', '실제 발주수량'):
+            if column in view:
+                view.loc[review & original[column].isna(), column] = (
+                    '0' if isinstance(view[column].dtype, pd.StringDtype) else 0)
+    if {'추천 발주수량', '실제 발주수량'}.issubset(original):
+        recommended = pd.to_numeric(original['추천 발주수량'], errors='coerce')
+        actual = pd.to_numeric(original['실제 발주수량'], errors='coerce')
+        warning = recommended.notna() & actual.notna() & recommended.ne(actual)
+        if '단기수요 판단근거' in original:
+            warning |= original['단기수요 판단근거'].fillna('').ne('')
+        view.attrs['_order_demand_warning'] = warning.fillna(False).tolist()
     if '발주처' in view and '발주처코드' in original and '제품등록 발주처코드' in original:
         actual = original['발주처코드'].fillna('').astype(str).str.strip()
         registered = original['제품등록 발주처코드'].fillna('').astype(str).str.strip()
@@ -179,6 +192,10 @@ def _order_readonly_styles(view: pd.DataFrame, *, editing: bool) -> pd.DataFrame
         ):
             if column in styles:
                 styles.loc[mask, column] += "background-color:#fed7aa;"
+    if '_order_demand_warning' in view.attrs:
+        for column in ('추천 발주수량', '조달주의'):
+            if column in styles:
+                styles.loc[view.attrs['_order_demand_warning'], column] += "background-color:#fff1a8;"
     for column in readonly:
         if column in view.attrs.get('_order_numeric_columns', ()) or is_sims_numeric_display_col(view, column):
             negative = pd.to_numeric(view[column].astype('string').str.replace(',', '').str.rstrip('%'), errors="coerce").lt(0).fillna(False)
@@ -213,8 +230,7 @@ def _log_order_table_render(*, path: str, mode: str, renderer: str, page: int, p
 def apply_actual_edits(full: pd.DataFrame, visible: pd.DataFrame, changes: dict) -> pd.DataFrame:
     if not changes:
         return full
-    result = full.copy()
-    changed = False
+    result = full
     if result.duplicated(list(ROW_KEY)).any():
         raise ValueError("수정행 식별 key가 중복됩니다.")
     for position, change in changes.items():
@@ -239,16 +255,44 @@ def apply_actual_edits(full: pd.DataFrame, visible: pd.DataFrame, changes: dict)
         if decimal_or_none(result.loc[mask, "실제 발주수량"].iloc[0]) == value:
             continue
         calculated = amounts_for_row(value, source)
-        changed = True
+        if result is full:
+            result = full.copy()
         result.loc[mask, "실제 발주수량"] = value
         result.loc[mask, "추천대비수정수량"] = value - decimal_or_none(source["추천 발주수량"])
         for column, amount in calculated.items():
             result.loc[mask, column] = amount
         edited = result.loc[mask].iloc[0]
         result.loc[mask, "발주사유/계산근거"] = _order_reason(
-            edited, int(edited.get("적용 horizon 영업일수") or 0),
+            edited, int(edited.get("적용 horizon 영업일수") or 0), user_edit=True,
         )
-    return result if changed else full
+    return result
+
+
+def authorize_order_edit(action, meta):
+    from app.services.erp_table_query_service import allow_result
+
+    if not allow_result(action, meta):
+        raise PermissionError("현재 회사·사용자 및 발주 수량 수정 권한을 확인할 수 없어 적용하지 않았습니다.")
+
+
+def sync_order_edit_history(item, meta):
+    """Update the bound room's copies, not a transient renderer copy or another room."""
+    from app.ui.chat_middleware import _get_current_room_from_session
+
+    room = _get_current_room_from_session()
+    message_id = item.get("id")
+    if not message_id or not isinstance(room, dict) or str(room.get("id") or "") != meta.get("source_room_id"):
+        return
+    state = st.session_state
+    channels = [room.get(key, ()) for key in ("messages", "history", "sims_messages", "gen_messages")]
+    channels.extend(state.get(key, ()) for key in ("__chat_history", "__chat_pending_items"))
+    for channel in channels:
+        for entry in channel or ():
+            previous = entry.get("meta") or {} if isinstance(entry, dict) else {}
+            if (isinstance(entry, dict) and entry.get("id") == message_id
+                    and previous.get("order_query_scope") == meta.get("order_query_scope")
+                    and previous.get("table_key") == meta.get("table_key")):
+                entry["meta"] = dict(meta)
 
 
 def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
@@ -277,7 +321,8 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
     visible = full.iloc[(page - 1) * _PAGE_SIZE:page * _PAGE_SIZE].copy()
     existing_display = ss.get("sims_tables", {}).get(key)
     display_columns = list(existing_display.columns) if isinstance(existing_display, pd.DataFrame) else list(full.columns)
-    widget_key = f"order_actual::{key}::{page}"
+    widget_reset_key = f"order_edit_reset::{key}::{page}"
+    widget_key = f"order_actual::{key}::{page}::{ss.get(widget_reset_key, 0)}"
     display_source = visible.copy()
     raw = pd.to_numeric(display_source['계산 발주수량'], errors='coerce')
     display_source.loc[raw.le(0), '계산 발주수량'] = None
@@ -293,7 +338,9 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
         return True
     editor, column_config, height = _order_table_display_config(display_source, editing=True, business_view=True, meta=meta)
     editor["실제 발주수량"] = pd.array([
-        None if v is None or pd.isna(v) else int(v) for v in visible["실제 발주수량"]], dtype="Int64")
+        0 if (v is None or pd.isna(v)) and status == '수요/재고 사용자확인'
+        else None if v is None or pd.isna(v) else int(v)
+        for v, status in zip(visible["실제 발주수량"], visible.get("계산상태", ['']*len(visible)))], dtype="Int64")
     actual_config = column_config.get("실제 발주수량") or {}
     column_config["실제 발주수량"] = st.column_config.NumberColumn(
         "실제 발주수량", min_value=0, step=1, format="%,.0f",
@@ -309,8 +356,11 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
             if not isinstance(current, pd.DataFrame) or not current["회사"].eq(get_current_company_id()).all():
                 raise ValueError("현재 회사의 발주계산 원본을 확인할 수 없습니다.")
             updated = apply_actual_edits(current, visible, state.get("edited_rows", {}))
-        except ValueError as exc:
+            if updated is not current:
+                authorize_order_edit("발주 계산", meta)
+        except (ValueError, PermissionError) as exc:
             ss[f"order_edit_error::{key}"] = str(exc)
+            ss[widget_reset_key] = int(ss.get(widget_reset_key, 0)) + 1
             return
         ss.pop(f"order_edit_error::{key}", None)
         if updated is current:
@@ -325,6 +375,7 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
         meta["quantity_edit_revision"] = int(meta.get("quantity_edit_revision", 0)) + 1
         meta['actual_quantity_total'] = str(updated['실제 발주수량'].sum())
         item["meta"] = meta
+        sync_order_edit_history(item, meta)
         from app.ui.chat_middleware import _build_sims_context_from_result
         _build_sims_context_from_result(item, "발주 계산", dict(item.get("params") or {}), updated)
         for cache_key in list(ss.get("__sims_table_render_cache", {})):

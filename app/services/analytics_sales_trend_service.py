@@ -3173,11 +3173,20 @@ def get_outbound_customer_counts_df(params: Optional[Dict[str, Any]] = None) -> 
     if full_authority_post_filter:
         query_params["order_product_code_list"] = []
     where_sql = _build_filters(query_params)
+    capture = bool(params.get("_order_capture_paid_sales"))
+    # The dimension joins are filters; they must not multiply transaction quantities.
+    extra = "" if not capture else """,
+    SUM(Out_Put.Rd12_Quantity) AS [당월 유상수량],
+    MAX(CASE WHEN Out_Put.Rd12_Quantity > 0 THEN 1 ELSE 0 END) AS [당월 유상발생],
+    SUM(CASE WHEN Out_Put.Rd12_Out_YyMmDd <= %(completed_through)s
+             THEN Out_Put.Rd12_Quantity ELSE 0 END) AS [완료일 유상수량],
+    COUNT_BIG(*) - COUNT_BIG(Out_Put.Rd12_Quantity) AS [유상수량 결측건수]"""
     sql = f"""
 SELECT
     LTRIM(RTRIM(Out_Put.Rd12_Physic_Cd)) AS [제품코드],
-    COUNT(DISTINCT NULLIF(LTRIM(RTRIM(Out_Put.Rd12_Ven_Cd)), '')) AS [거래처수]
+    COUNT(DISTINCT NULLIF(LTRIM(RTRIM(Out_Put.Rd12_Ven_Cd)), '')) AS [거래처수]{extra}
 FROM dbo.Rddbc120 AS Out_Put WITH (NOLOCK)
+WHERE EXISTS (SELECT 1 FROM (VALUES (1)) AS scope_row(n)
 LEFT JOIN dbo.Rddbc030 AS Ven_Cd WITH (NOLOCK)
     ON Out_Put.Rd12_Ven_Cd = Ven_Cd.Rd03_Ven_Cd
 LEFT JOIN dbo.Rddbc030 AS In_Ven_Cd WITH (NOLOCK)
@@ -3207,12 +3216,15 @@ LEFT JOIN dbo.Rddbc021 AS Road1 WITH (NOLOCK)
    AND LTRIM(RTRIM(Road1.Rd021_DongSeq)) = LTRIM(RTRIM(Ven_Cd.Rd03_DongSeq))
 WHERE 1 = 1
 {where_sql}
+)
 GROUP BY LTRIM(RTRIM(Out_Put.Rd12_Physic_Cd))
 """
     result = query_to_df(sql, query_params)
-    if result is None or result.empty:
+    if result is None:
         return pd.DataFrame(columns=["제품코드", "거래처수"])
-    result = result.reindex(columns=["제품코드", "거래처수"]).copy()
+    extra_cols = ["당월 유상수량", "당월 유상발생", "완료일 유상수량", "유상수량 결측건수"]
+    verified = capture and set(extra_cols).issubset(result.columns)
+    result = result.reindex(columns=["제품코드", "거래처수"] + (extra_cols if verified else [])).copy()
     result["제품코드"] = result["제품코드"].fillna("").astype(str).str.strip()
     result["거래처수"] = pd.to_numeric(result["거래처수"], errors="coerce").fillna(0).astype(int)
     if full_authority_post_filter:
@@ -3222,6 +3234,7 @@ GROUP BY LTRIM(RTRIM(Out_Put.Rd12_Physic_Cd))
         if requested_codes else "full_authority"
     )
     result.attrs["order_product_scope_count"] = len(requested_codes)
+    result.attrs["paid_sales_complete"] = verified
     return result
 
 
@@ -6454,6 +6467,15 @@ def get_stock_shortage_df(
 
     risk_base_started = time.perf_counter()
     out = _finalize_stock_shortage_public_df(out)
+    if (params.get("_order_product_month_forecast") and isinstance(forecast_raw, pd.DataFrame)
+            and {"기준월", "제품코드", "유상발생", "유상완전성"}.issubset(forecast_raw)):
+        month = pd.Period(params["evaluation_month"], freq="M") - 1
+        previous = month.strftime("%Y%m")
+        bounds = forecast_raw.attrs.get("paid_month_scope", ())
+        if len(bounds) == 2 and all(bounds) and bounds[0] <= previous <= bounds[1]:
+            evidence = forecast_raw.loc[forecast_raw["기준월"].astype(str).eq(previous)].set_index("제품코드")
+            presence = evidence["유상발생"].where(evidence["유상발생"].eq(1) | evidence["유상완전성"].ge(0))
+            out["전월 유상발생"] = out["제품코드"].map(presence).where(out["제품코드"].isin(presence.index), 0)
     _record_stock_phase("stock_risk_base_prepare", risk_base_started, input_df=base, result_df=out)
 
     out.attrs["stock_source_table"] = stock_spec.get("source_table")

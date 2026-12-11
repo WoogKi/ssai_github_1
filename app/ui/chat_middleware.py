@@ -6348,7 +6348,11 @@ def _render_sims_result_actions_lazy(
     - [Excel 다운로드 준비]를 누른 뒤에만 CSV/XLSX bytes 생성
     """
     from app.services.erp_table_query_service import allow_result, scoped_action
+    order_action = str(clicked_action or '').strip() in {'발주 계산', '병원발주계산'}
     if not allow_result(clicked_action, clicked_meta):
+        if order_action:
+            from app.ui.order_excel_export import revoke_prepared_orders
+            revoke_prepared_orders(st.session_state)
         st.caption("조회 당시의 회사·권한을 확인해 주세요.")
         return
     if scoped_action(clicked_action):
@@ -6356,6 +6360,9 @@ def _render_sims_result_actions_lazy(
             st.caption("전체 조회자료가 만료되었습니다. 다시 조회해 주세요.")
             return
         if not allow_result(clicked_action, clicked_meta, export=True):
+            if order_action:
+                from app.ui.order_excel_export import revoke_prepared_orders
+                revoke_prepared_orders(st.session_state)
             st.caption("다운로드에는 EXPORT_EXCEL 권한이 필요합니다.")
             if _result_analysis_enabled(clicked_action) and st.button("LLM 분석", key="sims_analysis_only_"+key_suffix):
                 ctx, source = _select_sims_analysis_ctx_for_table(table_key=table_key, action=clicked_action,
@@ -6370,7 +6377,7 @@ def _render_sims_result_actions_lazy(
         )
 
         download_df = project_product_information_frame_for_viewer(download_df)
-    if str(clicked_action or '').strip() in {'발주 계산', '병원발주계산'}:
+    if order_action:
         from app.ui.order_excel_export import render_order_erp_export
         render_order_erp_export(download_df, clicked_meta or {}, action=clicked_action,
             table_key=table_key, key_suffix=key_suffix, source_status=source_status)
@@ -6431,6 +6438,12 @@ def _render_sims_result_actions_lazy(
     # expected_rows가 9,615건이면 대형표로 판단해야 한다.
     lazy_basis_rows = max(row_count, expected_rows_int)
     lazy_basis_cells = max(row_count, expected_rows_int) * max(1, col_count)
+    if clicked_action == '병원발주계산':
+        from app.services.hospital_order_calculation_service import REFERENCE_ATTR
+        parents = download_df.attrs.get(REFERENCE_ATTR) or ()
+        if parents:
+            lazy_basis_rows += len(parents)
+            lazy_basis_cells += len(parents) * len(parents[0])
     eager_max_cells = _get_sims_excel_eager_max_cells()
 
     supplier_detail_key = str(getattr(download_df, "attrs", {}).get("supplier_detail_key") or "").strip()
@@ -7763,6 +7776,37 @@ def render_pending_chat_items(area, room: Optional[Dict[str, Any]] = None) -> No
                 else:
                     ss["__sims_table_render_path"] = previous_render_path
 
+_UNSCOPED_QUERY_NOTICES = {
+    "input_required": "조회 조건을 확인해 주세요. 지원하지 않는 조건이나 서로 맞지 않는 조건은 실행하지 않았습니다.",
+    "permission_denied": "이 조회를 실행할 권한이 없습니다.",
+    "query_error": "조회를 완료하지 못했습니다. 다시 시도해 주세요.",
+}
+
+
+def _source_free_query_notice(payload, meta, action):
+    """Return only fixed public guidance, never fields from a refused result."""
+    from app.sims.meta.erp_table_feature_registry import get_action_spec
+
+    registered = get_action_spec(action)
+    scope_key = registered[0].result_scope_key if registered else ""
+    if (not meta.get("nlq") or not meta.get("tableless_result") or
+            payload.get("type") != "text" or any(
+                payload.get(key) is not None for key in ("df", "df_display", "records")
+            ) or meta.get("query_scope") or (scope_key and meta.get(scope_key))):
+        return None
+    status = meta.get("result_status")
+    message = _UNSCOPED_QUERY_NOTICES.get(status)
+    if not message:
+        return None
+    return {
+        "type": "text", "title": f"{action} 안내", "action": "조회 안내",
+        "data": message, "message": message, "content": message, "final": True,
+        "meta": {"nlq": True, "parsed_action": action, "route": meta.get("route"),
+                 "result_status": status, "tableless_result": True,
+                 "service_call_skipped": bool(meta.get("service_call_skipped")), "_force_push": True},
+    }
+
+
 def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
          raise_on_verification_error=False) -> Dict[str, Any] | None:
     """
@@ -7809,7 +7853,13 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
         payload.pop("_turnover_detail_source", None)
     from app.services.erp_table_query_service import allow_result
     if not allow_result(action_name, meta, raise_on_verification_error=raise_on_verification_error):
-        return None
+        # A rejected result is never delivered. A public notice is a new, text-only item.
+        notice = _source_free_query_notice(payload, meta, action_name) if detail_source is None else None
+        if notice is None:
+            return None
+        payload = notice
+        action_name = notice["action"]
+        meta = notice["meta"]
     if detail_source is not None:
         origin = detail_source["meta"]
         if (not meta.get("query_scope") or meta["query_scope"] != origin.get("query_scope")
@@ -10478,6 +10528,9 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
 
     from app.services.erp_table_query_service import allow_result
     if not allow_result(item.get("action") or meta.get("action") or title, meta):
+        if (item.get("action") or meta.get("action") or title) in {"발주 계산", "병원발주계산"}:
+            from app.ui.order_excel_export import revoke_prepared_orders
+            revoke_prepared_orders(st.session_state)
         st.caption("금융 조회 권한 또는 조회 당시 회사·세션이 다릅니다. 다시 조회해 주세요.")
         return
 
@@ -10561,6 +10614,8 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
             header_title = action_name_for_header or str(title or "결과").strip() or "결과"
             is_current_followup = bool(meta.get("current_table_followup"))
             st.markdown(f"---\n##### {header_title}")
+            if meta.get("product_selection_note") and header_title in {"발주 계산", "병원발주계산"}:
+                st.caption(str(meta["product_selection_note"]))
 
             try:
                 db_total_rows = _safe_int_for_download(

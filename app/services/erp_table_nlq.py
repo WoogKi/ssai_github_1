@@ -625,6 +625,7 @@ def _unconsumed_calculation_action_tail(text: str) -> str:
 
 def _resolve_hospital_calculation_nlq(text: str, *, today: date | None) -> dict[str, Any]:
     """Split allocation selectors before delegating all parent conditions."""
+    from app.services.exact_product_selection import consume_list
     from app.sims.meta.erp_table_feature_registry import ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION
 
     raw = _clean(text)
@@ -673,7 +674,8 @@ def _resolve_hospital_calculation_nlq(text: str, *, today: date | None) -> dict[
                 continue
             (codes if re.fullmatch(r"\d{1,6}", part) else names).append(part)
     # Prove consumption against the parent's parsed values, not just a recognized first label.
-    remaining = _ORDER_CALCULATION_INTENT.sub(" ", raw)
+    remaining = consume_list(raw, params.get("exact_product_codes", ()))
+    remaining = _ORDER_CALCULATION_INTENT.sub(" ", remaining)
     remaining = _ORDER_CALCULATION_QUERY_MODE.sub(" ", remaining)
     for _, label in _ORDER_CALCULATION_DAY_FILTERS:
         remaining = re.sub(label + r"\s*[:=]?\s*\d+\s*(?:영업일|일)?", " ", remaining)
@@ -849,6 +851,8 @@ def resolve_registered_erp_table_nlq(
         return result
 
     if is_order_calculation_request(text):
+        from app.services.exact_product_selection import extract_list
+        text, exact_products = extract_list(text)
         from app.sims.meta.erp_table_feature_registry import ORDER_CALCULATION
         action_spec = ORDER_CALCULATION.actions[0]
         condition_text = _clean(text)
@@ -875,6 +879,9 @@ def resolve_registered_erp_table_nlq(
         )
         resolved = _resolve_order_nlq(condition_text, ORDER_CALCULATION, action_spec, today=today or kst_today())
         params = resolved["params"]
+        if exact_products:
+            params.pop("physic_cd", None)
+            params["exact_product_codes"] = list(exact_products)
         if params.get('purchase_vendor_cd') or params.get('purchase_vendor_nm'):
             for field in ('date_from', 'date_to'):
                 if params.get(field):

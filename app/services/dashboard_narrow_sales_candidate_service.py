@@ -227,6 +227,7 @@ def _sales_cte(params: Dict[str, Any]) -> tuple[str, Dict[str, Any], dict[str, A
         f"""NumericSales AS (
     SELECT 기준월, {_trim('제품코드')} AS 제품코드, {_trim('매입처코드')} AS 매입처코드,
            COALESCE({p}_Out_Quantity, 0) AS 출고수량,
+           CASE WHEN {p}_Out_Quantity > 0 THEN 1 WHEN {p}_Out_Quantity IS NULL THEN -1 ELSE 0 END AS paid_flag,
            COALESCE({p}_Out_Oquantity, 0) AS 출고할증수량,
            COALESCE({p}_Out_Supply_Price, 0) AS 매출공급가액,
            COALESCE({p}_Out_Tax_Price, 0) AS 매출세액,
@@ -293,9 +294,11 @@ def _queries(params: Dict[str, Any]) -> tuple[dict[str, tuple[str, Dict[str, Any
         _trim("P.Rd04_Physic_Tax_Gcode"), _trim("P.Rd04_Physic_Tax"), _trim("Physic_Tax_Nm.Rd01_Hnm"),
     ]
     identity = _identity_key(fields)
-    product_month = cte + """
+    paid_evidence = (", MAX(paid_flag) AS 유상발생, MIN(paid_flag) AS 유상완전성"
+                     if params.get("_order_product_month_forecast") else "")
+    product_month = cte + f"""
 SELECT 기준월, 제품코드, SUM(출고수량) AS 출고수량, SUM(출고할증수량) AS 출고할증수량,
-       SUM(매출공급가액) AS 매출공급가액, SUM(매출세액) AS 매출세액, SUM(매출합계) AS 매출합계,
+       SUM(매출공급가액) AS 매출공급가액, SUM(매출세액) AS 매출세액, SUM(매출합계) AS 매출합계{paid_evidence},
        SUM(매출반품금액) AS 매출반품금액, COUNT(*) AS 집계건수
 FROM NumericSales GROUP BY 기준월, 제품코드 OPTION (RECOMPILE)
 """
@@ -514,6 +517,8 @@ def load_order_product_month_sales(params: Dict[str, Any]) -> pd.DataFrame:
         normalized_codes = frame["제품코드"].fillna("").astype(str).str.strip()
         frame = frame.loc[normalized_codes.isin(set(requested_codes))].copy()
     frame.attrs.update({
+        "paid_month_scope": (str(meta["prepared"].get("month_from") or ""),
+                             str(meta["prepared"].get("month_to") or "")) if meta["source_mode"] == "monthly_real" else (),
         "forecast_source_rows": int(len(frame)),
         "forecast_source_sql_ms": int((time.perf_counter() - started) * 1000),
         "forecast_source_query_count": 1,

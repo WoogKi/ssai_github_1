@@ -298,8 +298,8 @@ def calendar_month_period(today=None, *, forward=False):
 def query_scope(permission, *, expected=None, export=False, fresh=True):
     from app.ui import ssai_login as login
     from app.services.external_api_session import marker
+    from streamlit.runtime.scriptrunner_utils.exceptions import ScriptControlException
 
-    user, company = login.get_current_user(), login.get_selected_company()
     needed = {permission, "EXPORT_EXCEL"} if export else {permission}
     denied = "조회 권한 또는 회사·사용자 세션이 변경되었습니다."
     started = perf_counter()
@@ -314,6 +314,7 @@ def query_scope(permission, *, expected=None, export=False, fresh=True):
         raise exc
 
     try:
+        user, company = login.get_current_user(), login.get_selected_company()
         if not user or not company or login.st.session_state.get(login.SESSION_COMPANY_PICK_MODE):
             reject("login_or_company_missing")
         if not needed.issubset(login.get_current_permissions()):
@@ -335,8 +336,14 @@ def query_scope(permission, *, expected=None, export=False, fresh=True):
                 reject("binding_changed")
         outcome, reason = "allowed", "verified"
         return scope
-    except PermissionError:
+    except ScriptControlException as exc:
+        # A new widget event can interrupt a Streamlit state access after the DB reads.
+        outcome, reason = "interrupted", "streamlit_script_control"
+        details["error_class"] = type(exc).__name__
+        raise
+    except PermissionError as exc:
         outcome = "denied"
+        details.setdefault("error_class", type(exc).__name__)
         raise
     except Exception as exc:
         details.setdefault("stage", str(getattr(exc, "authorization_stage", "") or ""))
@@ -345,14 +352,14 @@ def query_scope(permission, *, expected=None, export=False, fresh=True):
     finally:
         logger = logging.getLogger("ssai")
         elapsed = perf_counter() - started
-        level = (logging.ERROR if outcome == "error" else logging.WARNING
-                 if outcome == "denied" or elapsed >= SLOW_OPERATION_SECONDS else logging.DEBUG)
+        level = (logging.ERROR if outcome == "error" else logging.INFO if outcome == "interrupted"
+                 else logging.WARNING if outcome == "denied" or elapsed >= SLOW_OPERATION_SECONDS else logging.DEBUG)
         if logger.isEnabledFor(level):
             logger.log(level,
                 "[erp.authorization] request_id=%s stage=%s reason=%s outcome=%s fresh=%s export=%s "
                 "elapsed_ms=%.1f central_stage=%s central_error_class=%s central_stages_ms=%s",
                 _query_request_id.get(), stage, reason or details.get("reason") or "verification_error", outcome, fresh, export,
-                elapsed * 1000, details.get("stage", ""), details.get("error_class", ""), details.get("stages_ms", {}))
+                elapsed * 1000, details.get("stage") or stage, details.get("error_class", ""), details.get("stages_ms", {}))
 
 
 def scoped_vendor_options(text, scope, *, code="", vendor_scope="", staff_cd="", staff_name="", unassigned=False,

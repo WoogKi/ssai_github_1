@@ -48,6 +48,7 @@ def check_editor_revision() -> None:
         stack.enter_context(patch("pyodbc.connect", side_effect=AssertionError("DB forbidden")))
         stack.enter_context(patch.object(editor, "st", fake))
         stack.enter_context(patch("app.db.mssql_client.get_current_company_id", return_value=7))
+        stack.enter_context(patch("app.services.erp_table_query_service.allow_result", return_value=True))
         context = stack.enter_context(patch("app.ui.chat_middleware._build_sims_context_from_result"))
 
         def render_and_commit(changes: dict | None) -> None:

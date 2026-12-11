@@ -347,6 +347,46 @@ class HospitalNlqTests(unittest.TestCase):
         self.assertEqual(result['meta']['result_status'], 'success')
         self.assertEqual((self.parent.call_count, self.allocation.call_count), (1, 1))
 
+    def test_product_list_reaches_handler_with_payment_conditions(self):
+        question = '병원발주계산 제품 10409, 39871, 39584, 40572, 33286, 39651'
+        for suffix, closing in (('', 25), (' 결제일자 5일', 5)):
+            result = self.route(question + suffix, outer=True)
+            self.assertEqual(result['action'], h.ACTION)
+            self.assertEqual(result['meta']['result_status'], 'success')
+            q = self.parent.call_args.args[0]
+            self.assertEqual(q['closing_day'], closing)
+            self.assertEqual(q['exact_product_codes'], '10409 39871 39584 40572 33286 39651'.split())
+        self.assertEqual(self.parent.call_count, 2)
+        self.assertTrue(parsed(question + ' 미지원조건')['params']['_hospital_nlq_error'])
+
+    def test_tableless_guidance_survives_chat_storage_boundary(self):
+        import streamlit as st
+        from app.ui import chat_middleware as chat
+
+        result = self.route('병원발주계산 제품 10409, 39871 미지원조건', outer=True)
+        self.assert_no_calculation()
+        result['message'] = result['data'] = 'SOURCE_VALUE_MUST_NOT_LEAK'
+        state = {'__sims_push_count': 0, '__chat_pending_items': [], '__chat_history': []}
+        room = {'messages': [], 'history': []}
+        with patch.object(st, 'session_state', state), \
+             patch.object(chat, 'wire_chat_context'), \
+             patch.object(chat, '_get_current_room_from_session', return_value=room), \
+             patch.object(chat, '_append_finalized_nlq_case'), \
+             patch.object(chat, 'maybe_create_structured_presentation', return_value={'status': 'skipped'}), \
+             patch.object(chat, '_chat_current_company_sig', return_value=('3', '')):
+            delivered = chat.push_sims_result_to_chat(result, h.ACTION)
+            self.assertEqual(delivered['result_status'], 'input_required')
+            self.assertEqual(len(room['messages']), 1)
+            notice = room['messages'][0]
+            self.assertEqual(notice['meta']['parsed_action'], h.ACTION)
+            self.assertEqual(notice['meta']['result_status'], 'input_required')
+            self.assertNotIn('SOURCE_VALUE_MUST_NOT_LEAK', str(notice))
+            self.assertIn('조회 조건을 확인', str(notice))
+            result['meta']['order_query_scope'] = {'invalid': True}
+            with patch('app.services.erp_table_query_service.query_scope', side_effect=PermissionError):
+                self.assertIsNone(chat.push_sims_result_to_chat(result, h.ACTION))
+            self.assertEqual(len(room['messages']), 1)
+
     def test_outer_router_preserves_authorized_zero_allocations(self):
         source = self.parent.return_value
         source['df']['실제 발주수량'] = None
@@ -355,8 +395,10 @@ class HospitalNlqTests(unittest.TestCase):
                               source_room_id='fixture')
         with patch('app.services.order_vendor_recalculation.verify_query_scope'):
             result = self.route('병원발주계산', outer=True)
-        self.assertEqual(result['type'], 'text')
-        self.assertEqual(result['meta']['result_status'], 'no_data')
+        self.assertEqual(result['type'], 'table')
+        self.assertEqual(result['meta']['result_status'], 'success')
+        self.assertTrue(result['meta']['hospital_parent_only'])
+        self.assertEqual(len(result['df']), len(source['df']))
         self.assertEqual(result['meta']['order_query_scope'], source['meta']['order_query_scope'])
         self.assertEqual(result['meta']['source_room_id'], 'fixture')
         self.assertEqual(result['meta']['parent_review_count'], len(source['df']))

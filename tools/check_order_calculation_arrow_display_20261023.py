@@ -79,6 +79,7 @@ def test_restored_table_and_edit():
     )
     with patch.object(editor, "st", fake_st), \
          patch("app.db.mssql_client.get_current_company_id", return_value=7), \
+         patch("app.services.erp_table_query_service.allow_result", return_value=True), \
          patch("app.ui.chat_middleware._build_sims_context_from_result"):
         assert editor.render_actual_quantity_editor({}, {"table_key": "previous"}, download_uid="previous")
         assert len(shown) == 1 and not edited
