@@ -34,6 +34,10 @@ from app.services import dashboard_inventory_frequency_snapshot_service as snaps
 from app.services.dashboard_inventory_frequency_snapshot import SnapshotContractError
 from app.services.monthly_frequency_aggregate import product_lifecycle_sql
 from app.services.monthly_io_components import (
+    QUALIFYING_DATE_CONTRACT,
+    has_qualifying_dates,
+    verify_base_qualifying_dates,
+    verify_r120_qualifying_dates,
     _r110_scope,
     monthly_product_universe_sql,
     r110_facts,
@@ -645,6 +649,8 @@ def capture_state(
     scope_loader=snapshots.resolve_dashboard_profile_stock_scope,
     progress=None,
 ):
+    old_capture = json.loads(dict(previous.inputs).get("capture", "{}")) if previous else {}
+    qualifying_dates = previous is None or has_qualifying_dates(old_capture)
     io = resolve_saved_io_scope(plan.io_gu_codes, confirmed_trade_roles=True)
     if io.unclassified_codes:
         raise SnapshotContractError("capture Saved I/O is unclassified")
@@ -706,7 +712,8 @@ def capture_state(
         lifecycle_sql, lifecycle_binds = lifecycle_query(plan, io, cutoff)
         lifecycle = session.query("source1", lifecycle_sql, lifecycle_binds)
         base = session.query(
-            "r110_base", *r110_monthly_base_sql(plan, io, first_month=first)
+            "r110_base", *r110_monthly_base_sql(plan, io, first_month=first,
+                                                qualifying_dates=qualifying_dates)
         )
         prices = session.query(
             "r110_prices", *r110_monthly_price_sql(plan, io, first_month=first)
@@ -797,8 +804,14 @@ def capture_state(
         ]
     ]
     current_r120 = r120_facts_from_raw_chunks(
-        (selected,), plan=monthly_plan, io_scope=io, product_codes=codes
+        (selected,), plan=monthly_plan, io_scope=io, product_codes=codes,
+        qualifying_dates=qualifying_dates,
     )
+    current_r110 = r110_facts(base, prices, qualifying_dates=qualifying_dates)
+    if qualifying_dates:
+        verify_base_qualifying_dates(inbound, current_r110, day="purchase_date", role="io_code",
+                                     selected=pd.Series(True, index=inbound.index))
+        verify_r120_qualifying_dates(selected, current_r120, plan=monthly_plan, io_scope=io, product_codes=codes)
     prior_facts = previous.facts if previous else ()
     if previous is None:
         prior_facts = tuple(
@@ -825,7 +838,7 @@ def capture_state(
         and fact.product_code in codes
     )
     all_facts = (
-        r110_facts(base, prices)
+        current_r110
         + r110_facts(pd.DataFrame(), history)
         + retained_inbound
         + retained
@@ -838,11 +851,6 @@ def capture_state(
     raw_changed = previous is None or any(
         key[0] == "R120" and old_trades.get(key) != new_trades.get(key)
         for key in old_trades.keys() | new_trades.keys()
-    )
-    old_capture = (
-        json.loads(dict(previous.inputs)["capture"])
-        if previous and "capture" in dict(previous.inputs)
-        else {}
     )
     projection_contract = digest(
         "".join(
@@ -876,6 +884,7 @@ def capture_state(
         )
     inputs = {
         "contract": CAPTURE_CONTRACT,
+        **({"qualifying_dates": QUALIFYING_DATE_CONTRACT} if qualifying_dates else {}),
         "isolation": "SNAPSHOT",
         "cutoff": cutoff,
         "r110_from": first + "01",

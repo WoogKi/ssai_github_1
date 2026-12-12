@@ -277,7 +277,8 @@ def _assert_exact_r120(facts: tuple[MonthlyIoFact, ...], projection: tuple[Any, 
 
 def run(company_id: int, evaluation_month: str, *, apply: bool, timeout: int,
         created_by: str, event_callback: Callable[..., None] | None = None,
-        evidence_callback: Callable[[MonthlyIoMaterialization], None] | None = None) -> dict[str, Any]:
+        evidence_callback: Callable[[MonthlyIoMaterialization], None] | None = None,
+        qualifying_dates: bool = False) -> dict[str, Any]:
     def progress(stage: str) -> None:
         print(json.dumps({"stage": stage, "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}), flush=True)
 
@@ -324,7 +325,8 @@ def run(company_id: int, evaluation_month: str, *, apply: bool, timeout: int,
     first_six = _month_start_months_before(plan.basis_from, 3)[:6]
     historical_month = _month_start_months_before(plan.basis_from, 4)[:6]
     for label, builder in (
-        ("r110_base", lambda: r110_monthly_base_sql(plan, io_scope, first_month=first_six)),
+        ("r110_base", lambda: r110_monthly_base_sql(plan, io_scope, first_month=first_six,
+                                                  qualifying_dates=qualifying_dates)),
         ("r110_price", lambda: r110_monthly_price_sql(plan, io_scope, first_month=first_six)),
         ("r110_history", lambda: r110_historical_tail_sql(plan, io_scope, historical_month=historical_month)),
     ):
@@ -342,7 +344,7 @@ def run(company_id: int, evaluation_month: str, *, apply: bool, timeout: int,
             prices = frame
         else:
             historical = frame
-    all_facts.extend(r110_facts(base, prices))
+    all_facts.extend(r110_facts(base, prices, qualifying_dates=qualifying_dates))
     all_facts.extend(r110_facts(pd.DataFrame(), historical))
     price = reconstruct_purchase_prices(
         all_facts, three_month_from=plan.basis_from[:6], six_month_from=first_six,
@@ -365,6 +367,7 @@ def run(company_id: int, evaluation_month: str, *, apply: bool, timeout: int,
         _query_company_chunks(company_id, sql, binds, timeout),
         plan=plan, io_scope=io_scope, product_codes=profile_products,
         projection_result=projection,
+        qualifying_dates=qualifying_dates,
     )
     metrics["erp_select_count"] += 1
     metrics["erp_queries_ms"]["r120_stream_and_python"] = round((time.perf_counter() - before) * 1000, 3)
@@ -446,7 +449,8 @@ def run_incremental(company_id: int, evaluation_month: str, *, apply: bool, plan
                     timeout: int, created_by: str,
                     event_callback: Callable[..., None] | None = None,
                     evidence_callback: Callable[[MonthlyIoMaterialization], None] | None = None,
-                    monthly_revision: Any | None = None) -> dict[str, Any]:
+                    monthly_revision: Any | None = None,
+                    qualifying_dates: bool = False) -> dict[str, Any]:
     from app.services.dashboard_inventory_frequency_snapshot_service import _month_start_months_before
 
     scope = resolve_dashboard_profile_stock_scope(company_id=company_id)
@@ -568,12 +572,13 @@ def run_incremental(company_id: int, evaluation_month: str, *, apply: bool, plan
         month_end = f"{month}{calendar.monthrange(int(month[:4]), int(month[4:]))[1]:02d}"
         month_plan = replace(plan, basis_from=f"{month}01", basis_to=month_end,
                              basis_months=(month, month, month))
-        base_sql, base_binds = r110_monthly_base_sql(month_plan, io_scope, first_month=month, last_month=month)
+        base_sql, base_binds = r110_monthly_base_sql(month_plan, io_scope, first_month=month, last_month=month,
+                                                   qualifying_dates=qualifying_dates)
         price_sql, price_binds = r110_monthly_price_sql(month_plan, io_scope, first_month=month, last_month=month)
         base = _query_decimal(company_id, base_sql, base_binds, timeout)
         prices = _query_decimal(company_id, price_sql, price_binds, timeout)
         result["erp_select_count"] += 2
-        facts = list(r110_facts(base, prices))
+        facts = list(r110_facts(base, prices, qualifying_dates=qualifying_dates))
         if month in plan.basis_months:
             stream_sql, stream_binds = product_statistics_raw_event_stream_sql(
                 month_plan, io_scope=io_scope, include_original_supply=True, stream_from=f"{month}01",
@@ -583,6 +588,7 @@ def run_incremental(company_id: int, evaluation_month: str, *, apply: bool, plan
                 _query_company_chunks(company_id, stream_sql, stream_binds, timeout),
                 plan=month_plan, io_scope=io_scope, product_codes=set(product_codes),
                 projection_result=projection,
+                qualifying_dates=qualifying_dates,
             )
             result["erp_select_count"] += 1
             check = _assert_exact_r120(r120, projection["result"], product_codes=set(product_codes))
@@ -614,6 +620,8 @@ def run_incremental(company_id: int, evaluation_month: str, *, apply: bool, plan
 
 
 def main() -> int:
+    from functools import partial
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--company-id", type=int, required=True)
     parser.add_argument("--evaluation-month", required=True)
@@ -657,6 +665,7 @@ def main() -> int:
     run_id = str(uuid4())
     started_at = utc_now()
     started = time.perf_counter()
+    build_incremental = partial(run_incremental, qualifying_dates=True)
 
     def monthly_event(month: str, manifest_id: int, generation_no: int,
                       checksum: str, fact_count: int, approval_status: str) -> None:
@@ -687,20 +696,20 @@ def main() -> int:
                 from app.services.monthly_io_revision_runtime import company_plan
                 from app.services.monthly_io_universe_supplement import execute
                 result = execute(
-                    company_plan(args.company_id, args.evaluation_month), builder=run_incremental,
+                    company_plan(args.company_id, args.evaluation_month), builder=build_incremental,
                     apply=args.apply, actor=args.created_by, timeout=args.timeout_seconds,
                     event_callback=monthly_event if args.apply else None,
                 )
             elif args.with_source_revision or args.revision_checksum:
                 from app.services.monthly_io_revision_runtime import company_plan, execute_monthly
                 revision_plan = company_plan(args.company_id,args.evaluation_month)
-                result = execute_monthly(revision_plan,builder=run_incremental,apply=args.apply,
+                result = execute_monthly(revision_plan,builder=build_incremental,apply=args.apply,
                     actor=args.created_by,checksum=args.revision_checksum,timeout=args.timeout_seconds,
                     progress=lambda message: print("[snapshot.capture] "+message,flush=True),
                     **({"change_tracking":True,"ct_bootstrap":args.ct_bootstrap} if args.change_tracking else {}),
                     event_callback=monthly_event if args.apply else None)
             else:
-                result = run_incremental(
+                result = build_incremental(
                     args.company_id, args.evaluation_month, apply=args.apply,
                     plan_only=args.plan_only, timeout=args.timeout_seconds, created_by=args.created_by,
                     event_callback=monthly_event if args.apply and not args.plan_only else None,
@@ -708,6 +717,7 @@ def main() -> int:
         else:
             result = run(args.company_id, args.evaluation_month, apply=args.apply,
                          timeout=args.timeout_seconds, created_by=args.created_by,
+                         qualifying_dates=True,
                          event_callback=monthly_event if args.apply else None)
         if args.apply and not args.plan_only:
             reused_months = result.get("reused_months") or tuple(

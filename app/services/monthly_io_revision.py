@@ -10,7 +10,9 @@ from functools import cached_property
 from typing import Any, Callable, Iterable, Mapping
 
 from app.services.dashboard_inventory_frequency_snapshot import SnapshotContractError
-from app.services.monthly_io_components import MonthlyIoFact, whole_checksum
+from app.services.monthly_io_components import (
+    QUALIFYING_DATE_COLUMNS, MonthlyIoFact, fact_payload as _fact_payload, whole_checksum,
+)
 
 
 CONTRACT = "monthly_io_revision_v1"
@@ -30,12 +32,14 @@ def digest(value: Any) -> str:
 
 
 def fact_payload(fact: MonthlyIoFact) -> dict[str, Any]:
-    return {key: str(value) if isinstance(value, Decimal) else value
-            for key, value in vars(fact).items()}
+    return _fact_payload(fact)
 
 
 def fact_from_payload(payload: Mapping[str, Any]) -> MonthlyIoFact:
-    if set(payload) != {field.name for field in fields(MonthlyIoFact)}:
+    full = {field.name for field in fields(MonthlyIoFact)}
+    keys = set(payload)
+    if keys != full - set(QUALIFYING_DATE_COLUMNS) and (
+            keys != full or any(payload[key] is None for key in QUALIFYING_DATE_COLUMNS)):
         raise SnapshotContractError("revision fact fields mismatch")
     values = dict(payload)
     for key in DECIMAL_FIELDS:

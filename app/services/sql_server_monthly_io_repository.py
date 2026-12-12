@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable
 
 from app.services.dashboard_inventory_frequency_snapshot import SnapshotContractError
 from app.services.monthly_io_components import (
-    MONTHLY_IO_ALGORITHM_VERSION, MONTHLY_IO_SCHEMA_VERSION, MonthlyIoFact,
+    MONTHLY_IO_ALGORITHM_VERSION, MONTHLY_IO_SCHEMA_VERSION, QUALIFYING_DATE_COLUMNS, MonthlyIoFact,
     fact_checksum, whole_checksum,
 )
 
@@ -27,7 +27,9 @@ FACT_COLUMNS = (
     "return_supply_amount", "eligible_paid_quantity", "eligible_supply_amount",
     "last_purchase_date", "last_purchase_seq", "last_vendor_code", "last_tie_count",
     "last_tie_conflict",
+    *QUALIFYING_DATE_COLUMNS,
 )
+_FACT_SELECT_COLUMNS = ",".join((*FACT_COLUMNS, "row_checksum"))
 
 
 @dataclass(frozen=True)
@@ -401,6 +403,7 @@ class SqlServerMonthlyIoRepository:
                     P.last_vendor_code AS v,P.last_tie_count AS t,
                     P.last_tie_conflict AS f,P.row_checksum AS h,
                     CASE WHEN P.stock_code<>N'' OR P.io_code<>'000' OR P.io_gcode<>'0012'
+                      OR P.first_qualifying_date IS NOT NULL OR P.last_qualifying_date IS NOT NULL
                       OR {invalid} THEN 1 ELSE 0 END AS z
                     FROM snapshot.monthly_io_fact AS P WHERE {selection}
                     FOR JSON PATH, INCLUDE_NULL_VALUES))""", *price_binds,
@@ -506,13 +509,7 @@ class SqlServerMonthlyIoRepository:
             if fact_count != int(manifest[1]) or digest != str(manifest[2]).lower():
                 raise SnapshotContractError("monthly IO stored whole checksum/count mismatch")
             price_rows = cursor.execute(
-                """SELECT source_kind,row_kind,product_code,stock_code,io_code,bucket_unit_price,
-                          raw_product_code,source_row_count,normal_event_count,return_event_count,
-                          eligible_price_row_count,source_paid_quantity,source_bonus_quantity,
-                          source_original_supply_amount,source_final_supply_amount,
-                          normal_event_quantity,return_quantity,return_supply_amount,
-                          eligible_paid_quantity,eligible_supply_amount,last_purchase_date,
-                          last_purchase_seq,last_vendor_code,last_tie_count,last_tie_conflict,row_checksum
+                f"""SELECT {_FACT_SELECT_COLUMNS}
                    FROM snapshot.monthly_io_fact
                    WHERE manifest_id=? AND company_id=? AND basis_month=?
                      AND source_kind='R110' AND row_kind=?""",
@@ -553,13 +550,7 @@ class SqlServerMonthlyIoRepository:
         if stocks != tuple(sorted(reference.stock_codes)):
             raise SnapshotContractError("monthly IO stock scope mismatch")
         rows = cursor.execute(
-            """SELECT source_kind,row_kind,product_code,stock_code,io_code,bucket_unit_price,
-                      raw_product_code,source_row_count,normal_event_count,return_event_count,
-                      eligible_price_row_count,source_paid_quantity,source_bonus_quantity,
-                      source_original_supply_amount,source_final_supply_amount,
-                      normal_event_quantity,return_quantity,return_supply_amount,
-                      eligible_paid_quantity,eligible_supply_amount,last_purchase_date,
-                      last_purchase_seq,last_vendor_code,last_tie_count,last_tie_conflict,row_checksum
+            f"""SELECT {_FACT_SELECT_COLUMNS}
                FROM snapshot.monthly_io_fact WHERE manifest_id=? AND company_id=? AND basis_month=?""",
             manifest_id, str(reference.company_id), reference.basis_month,
         ).fetchall()

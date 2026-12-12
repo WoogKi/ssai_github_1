@@ -71,6 +71,18 @@ def _approve_verified_item(
         raise RuntimeError("monthly operating generation differs after approval")
 
 
+def _match_pinned_date_contract(item: MonthlyIoMaterialization, checksum: str) -> MonthlyIoMaterialization:
+    if item.checksum == checksum.lower() or not any(f.first_qualifying_date for f in item.facts):
+        return item
+    legacy = replace(item, facts=tuple(
+        replace(f, first_qualifying_date=None, last_qualifying_date=None)
+        if f.first_qualifying_date else f for f in item.facts
+    ))
+    # Use the old representation only for an exact old pin. The caller then
+    # still inspects the identified stored Draft and its actual row hashes.
+    return legacy if legacy.checksum == checksum.lower() else item
+
+
 def inspect_or_approve_month(
     *, company_id: int, evaluation_month: str, basis_month: str,
     manifest_id: int, generation_no: int, expected_checksum: str,
@@ -120,12 +132,13 @@ def inspect_or_approve_month(
                              evidence_callback=evidence.append)
     if tuple(fresh["missing_months"]) != (basis_month,) or len(evidence) != 1:
         raise ValueError("incremental evidence changed during inspection")
-    item = evidence[0]
+    fresh_item = evidence[0]
+    item = _match_pinned_date_contract(fresh_item, expected_checksum)
     if (item.company_id != company_id or item.basis_month != basis_month
             or item.profile_fingerprint != plan.profile_fingerprint
             or item.scope_fingerprint != scope_fingerprint or item.stock_codes != plan.stock_codes
             or item.checksum.lower() != expected_checksum.lower()
-            or fresh["new_months"][basis_month]["checksum"] != item.checksum):
+            or fresh["new_months"][basis_month]["checksum"] != fresh_item.checksum):
         raise ValueError("fresh source evidence differs from pinned monthly identity")
     stored = repo.read_generation(item, generation_no)
     if (stored.manifest_id != manifest_id or stored.generation_no != generation_no
@@ -218,6 +231,7 @@ def inspect_or_approve_initial_months(
     for month in sorted(items):
         item = items[month]
         manifest_id, generation_no, digest = pinned[month]
+        item = _match_pinned_date_contract(item, digest)
         if (item.company_id != company_id or item.profile_fingerprint != plan.profile_fingerprint
                 or item.scope_fingerprint != scope_fingerprint or item.stock_codes != plan.stock_codes
                 or item.checksum.lower() != digest):
@@ -295,6 +309,8 @@ def inspect_common_month(*, company_id, evaluation_month, basis_month, manifest_
 
 
 def main() -> int:
+    from functools import partial
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--company-id", type=int, required=True)
     parser.add_argument("--evaluation-month", required=True)
@@ -340,6 +356,7 @@ def main() -> int:
             drafts=batch["drafts"], approved_by=args.approved_by,
             approval_reason=args.approval_reason, approve=args.approve,
             timeout=args.timeout_seconds,
+            evidence_builder=partial(run_full, qualifying_dates=True),
         )
     else:
         if any(value is None for value in (args.basis_month, args.manifest_id,
@@ -357,6 +374,7 @@ def main() -> int:
             approved_by=args.approved_by, approval_reason=args.approval_reason,
             approve=args.approve, timeout=args.timeout_seconds,
             revision_context=revision_context,
+            evidence_builder=partial(run_incremental, qualifying_dates=True),
         )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0

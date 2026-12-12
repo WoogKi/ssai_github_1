@@ -20,6 +20,8 @@ import pandas as pd
 from app.sims.meta.rddbc_io_meta import IO_PK
 from app.services.dashboard_inventory_frequency_snapshot import SnapshotContractError
 from app.services.monthly_io_components import (
+    QUALIFYING_DATE_CONTRACT,
+    has_qualifying_dates,
     monthly_product_universe_sql,
     r110_facts_from_raw,
     r120_facts_from_raw_chunks,
@@ -500,6 +502,8 @@ def capture_ct(
     )
     scope_loader = scope_loader or r.snapshots.resolve_dashboard_profile_stock_scope
     old = checkpoint(previous)
+    old_capture = json.loads(dict(previous.inputs)["capture"]) if old else {}
+    qualifying_dates = not old or has_qualifying_dates(old_capture)
     if previous is not None and (
         previous.scope.company_id != plan.company_id
         or previous.scope.profile_fingerprint != plan.profile_fingerprint
@@ -673,9 +677,7 @@ def capture_ct(
         )
         if old:
             # An already evaluated empty month is complete evidence too.
-            old_computed = json.loads(dict(previous.inputs)["capture"])["plan"][
-                "basis_to"
-            ][:6]
+            old_computed = old_capture["plan"]["basis_to"][:6]
             new_months = {month for month in new_months if month > old_computed}
         affected.update(
             p
@@ -686,7 +688,7 @@ def capture_ct(
         if old:
             prior_facts += [
                 fact_from_payload(f)
-                for f in json.loads(dict(previous.inputs)["capture"])["pending_facts"]
+                for f in old_capture["pending_facts"]
             ]
         valid_months = set(months) | {plan.basis_to[:6]}
         facts = [
@@ -708,6 +710,7 @@ def capture_ct(
                         (v for v in rows if inbound_selected(v, plan, io, codes)),
                         months={month},
                         price_codes=set(io.price_codes),
+                        qualifying_dates=qualifying_dates,
                     )
                 )
                 recomputed.append((source, month, code))
@@ -728,6 +731,7 @@ def capture_ct(
                     io_scope=io,
                     product_codes=codes,
                     projection_result=projected,
+                    qualifying_dates=qualifying_dates,
                 )
                 if month in valid_months:
                     facts.extend(new_facts)
@@ -848,6 +852,7 @@ def capture_ct(
     inputs["capture"] = canonical(
         {
             "contract": r.CAPTURE_CONTRACT,
+            **({"qualifying_dates": QUALIFYING_DATE_CONTRACT} if qualifying_dates else {}),
             "isolation": "SNAPSHOT",
             "cutoff": cutoff,
             "plan": r.pack(asdict(plan)),
@@ -930,6 +935,7 @@ def verify_stored_facts(plan, state):
     codes = product_authority(state.products)
     inputs = dict(state.inputs)
     capture = json.loads(inputs["capture"])
+    qualifying_dates = has_qualifying_dates(capture)
     index = TradeIndex(state)
     valid = set(state.scope.months) | {plan.basis_to[:6]}
     expected = []
@@ -951,6 +957,7 @@ def verify_stored_facts(plan, state):
                 months=valid,
                 price_codes=set(io.price_codes),
                 seed_month=capture["r110_seed_month"],
+                qualifying_dates=qualifying_dates,
             )
         )
     for (source, month, _code), rows in sorted(index.partitions.items()):
@@ -967,7 +974,8 @@ def verify_stored_facts(plan, state):
         )
         expected.extend(
             r120_facts_from_raw_chunks(
-                (frame,), plan=p, io_scope=io, product_codes=codes
+                (frame,), plan=p, io_scope=io, product_codes=codes,
+                qualifying_dates=qualifying_dates,
             )
         )
     from app.services.monthly_io_components import whole_checksum

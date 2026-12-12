@@ -353,6 +353,12 @@ class Fixture:
                 }
                 if progress:
                     progress(f"stage={stage} phase=fixture")
+                if stage == "r110_base" and "AS first_qualifying_date" in sql:
+                    keys = ["basis_month", "product_code", "stock_code", "io_code"]
+                    bounds = (fixture.inbound.assign(basis_month=lambda r: r.purchase_date.str[:6])
+                              .groupby(keys).purchase_date.agg(first_qualifying_date="min", last_qualifying_date="max")
+                              .reset_index())
+                    return fixture.base.merge(bounds, on=keys, how="left", validate="one_to_one")
                 return {
                     "product_membership": fixture.master,
                     "source1": fixture.lifecycle,
@@ -891,12 +897,17 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(a.revision_checksum, b.revision_checksum)
         self.assertEqual(len(f.revisions.rows), 1)
         self.assertEqual(again["changed_records"], 0)
-        self.assertFalse(
-            any(
-                c.kind == "fact"
-                for c in f.revisions.read(a.revision_checksum, company_id=1).changes
-            )
-        )
+        dated = tuple(row for row in a.state.facts if row.first_qualifying_date is not None)
+        self.assertTrue(dated)
+        self.assertTrue(all(row.row_kind == "BASE" for row in dated))
+        # Only the new evidence can differ on the first capture. The replay
+        # still has no changes, and the authoritative approved pins stay intact.
+        effective_without_dates = {row.key(): replace(row, first_qualifying_date=None,
+                                                       last_qualifying_date=None)
+                                   for row in a.state.facts}
+        self.assertEqual(effective_without_dates,
+                         {row.key(): row for month in f.monthly.approved.values()
+                          for row in month.materialization.facts})
         self.assertEqual(
             before,
             {

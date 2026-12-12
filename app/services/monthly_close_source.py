@@ -19,6 +19,7 @@ from app.db.mssql_client import (
 from app.services import dashboard_inventory_frequency_snapshot_service as snapshots
 from app.services.dashboard_inventory_frequency_snapshot import SnapshotContractError
 from app.services.monthly_io_components import (
+    QUALIFYING_DATE_CONTRACT,
     monthly_product_universe_sql,
     r110_historical_tail_sql,
     r110_monthly_base_sql,
@@ -211,7 +212,7 @@ def capture_inputs(
         )
         frames["source1"] = query("source1", *lifecycle_query(plan, io, cutoff))
         frames["r110_base"] = query(
-            "r110_base", *r110_monthly_base_sql(plan, io, first_month=first)
+            "r110_base", *r110_monthly_base_sql(plan, io, first_month=first, qualifying_dates=True)
         )
         frames["r110_prices"] = query(
             "r110_prices", *r110_monthly_price_sql(plan, io, first_month=first)
@@ -245,6 +246,7 @@ def capture_inputs(
         raise SnapshotContractError("SOURCE_CLASSIFICATION_CHANGED")
     body = {
         "contract": CONTRACT,
+        "qualifying_dates": QUALIFYING_DATE_CONTRACT,
         "company_id": plan.company_id,
         "source_epoch": epoch,
         "mode": mode,

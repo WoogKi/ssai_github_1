@@ -10,6 +10,7 @@ import hashlib
 import json
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, localcontext
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -29,6 +30,17 @@ from app.services.product_master_filter_contract import add_named_management_onl
 MONTHLY_IO_SCHEMA_VERSION = "1.2"
 MONTHLY_IO_ALGORITHM_VERSION = "monthly_io_components_v2"
 ZERO = Decimal("0.000000")
+QUALIFYING_DATE_COLUMNS = ("first_qualifying_date", "last_qualifying_date")
+QUALIFYING_DATE_CONTRACT = "base_source_dates_v1"
+
+
+def has_qualifying_dates(capture: Mapping[str, Any]) -> bool:
+    version = capture.get("qualifying_dates")
+    if version is None:
+        return False
+    if version != QUALIFYING_DATE_CONTRACT:
+        raise SnapshotContractError("unknown monthly qualifying date contract")
+    return True
 
 
 @dataclass(frozen=True)
@@ -59,6 +71,23 @@ class MonthlyIoFact:
     last_vendor_code: str | None = None
     last_tie_count: int | None = None
     last_tie_conflict: bool = False
+    first_qualifying_date: str | None = None
+    last_qualifying_date: str | None = None
+
+    def __post_init__(self) -> None:
+        first, last = self.first_qualifying_date, self.last_qualifying_date
+        if first is None and last is None:
+            return  # Legacy BASE or a price component, not evidence of no activity.
+        if self.row_kind != "BASE" or self.source_row_count <= 0:
+            raise SnapshotContractError("qualifying dates require a populated BASE row")
+        if not all(isinstance(v, str) and len(v) == 8 and v.isascii() and v.isdigit()
+                   and v[:6] == self.basis_month for v in (first, last)) or first > last:
+            raise SnapshotContractError("invalid monthly IO qualifying date range")
+        try:
+            date.fromisoformat(first)
+            date.fromisoformat(last)
+        except ValueError as exc:
+            raise SnapshotContractError("invalid monthly IO qualifying calendar date") from exc
 
     def key(self) -> tuple[Any, ...]:
         return (
@@ -77,14 +106,22 @@ def _decimal(value: Any, *, field: str) -> Decimal:
     return result
 
 
-def _identity(fact: MonthlyIoFact) -> str:
-    values = {key: (str(value) if isinstance(value, Decimal) else value)
-              for key, value in vars(fact).items()}
-    return json.dumps(values, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+def fact_payload(fact: MonthlyIoFact) -> dict[str, Any]:
+    # Legacy hashes and JSON never included these optional columns.
+    return {key: str(value) if isinstance(value, Decimal) else value
+            for key, value in vars(fact).items()
+            if key not in QUALIFYING_DATE_COLUMNS or value is not None}
 
 
 def fact_checksum(fact: MonthlyIoFact) -> str:
-    return hashlib.sha256(_identity(fact).encode("utf-8")).hexdigest()
+    identity = json.dumps(fact_payload(fact), sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _extend_qualifying_dates(values: dict[str, Any], day: str) -> None:
+    first, last = QUALIFYING_DATE_COLUMNS
+    values[first] = min(values.get(first, day), day)
+    values[last] = max(values.get(last, day), day)
 
 
 def whole_checksum(facts: Iterable[MonthlyIoFact]) -> str:
@@ -158,12 +195,16 @@ def r110_monthly_base_sql(
     plan: FrequencySnapshotPlan, io_scope: SavedIoScope, *, first_month: str,
     last_month: str | None = None,
     product_codes: tuple[str, ...] | None = None,
+    qualifying_dates: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     from calendar import monthrange
     end = last_month or plan.basis_to[:6]
     binds: dict[str, Any] = {"monthly_from": f"{first_month}01",
                              "monthly_to": f"{end}{monthrange(int(end[:4]), int(end[4:]))[1]:02d}"}
     scope = _r110_scope(plan, io_scope, binds, product_codes)
+    dates = """,
+       MIN(I.Rd11_In_YyMmDd) AS first_qualifying_date,
+       MAX(I.Rd11_In_YyMmDd) AS last_qualifying_date""" if qualifying_dates else ""
     sql = f"""SELECT LEFT(I.Rd11_In_YyMmDd, 6) AS basis_month,
        LTRIM(RTRIM(I.Rd11_Physic_Cd)) AS product_code,
        LTRIM(RTRIM(I.Rd11_Stock_Cd)) AS stock_code,
@@ -172,7 +213,7 @@ def r110_monthly_base_sql(
        SUM(CAST(COALESCE(I.Rd11_Quantity, 0) AS decimal(38,6))) AS source_paid_quantity,
        SUM(CAST(COALESCE(I.Rd11_Oquantity, 0) AS decimal(38,6))) AS source_bonus_quantity,
        SUM(CAST(COALESCE(I.Rd11_Supply_Price, 0) AS decimal(38,6))) AS source_original_supply_amount,
-       SUM(CAST(COALESCE(I.Rd11_Fin_Supply_Price, I.Rd11_Supply_Price, 0) AS decimal(38,6))) AS source_final_supply_amount
+       SUM(CAST(COALESCE(I.Rd11_Fin_Supply_Price, I.Rd11_Supply_Price, 0) AS decimal(38,6))) AS source_final_supply_amount{dates}
 FROM dbo.Rddbc110 AS I
 {scope}
 GROUP BY LEFT(I.Rd11_In_YyMmDd, 6), LTRIM(RTRIM(I.Rd11_Physic_Cd)),
@@ -279,8 +320,11 @@ ORDER BY product_code,raw_product_code"""
     return sql, binds
 
 
-def r110_facts(base: pd.DataFrame, prices: pd.DataFrame) -> tuple[MonthlyIoFact, ...]:
+def r110_facts(base: pd.DataFrame, prices: pd.DataFrame, *,
+               qualifying_dates: bool = False) -> tuple[MonthlyIoFact, ...]:
     output: list[MonthlyIoFact] = []
+    if qualifying_dates and not base.empty and not set(QUALIFYING_DATE_COLUMNS) <= set(base.columns):
+        raise SnapshotContractError("R110 BASE qualifying dates missing from evidence")
     for row in base.itertuples(index=False):
         output.append(MonthlyIoFact(
             basis_month=str(row.basis_month), source_kind="R110", row_kind="BASE",
@@ -291,6 +335,8 @@ def r110_facts(base: pd.DataFrame, prices: pd.DataFrame) -> tuple[MonthlyIoFact,
             source_bonus_quantity=_decimal(row.source_bonus_quantity, field="source_bonus_quantity"),
             source_original_supply_amount=_decimal(row.source_original_supply_amount, field="source_original_supply_amount"),
             source_final_supply_amount=_decimal(row.source_final_supply_amount, field="source_final_supply_amount"),
+            **({name: str(getattr(row, name)).strip() for name in QUALIFYING_DATE_COLUMNS}
+               if qualifying_dates else {}),
         ))
     for row in prices.itertuples(index=False):
         kind = str(row.row_kind)
@@ -316,13 +362,15 @@ def r110_facts(base: pd.DataFrame, prices: pd.DataFrame) -> tuple[MonthlyIoFact,
 
 
 def r110_facts_from_raw(rows: Iterable[Mapping[str, Any]], *, months: set[str],
-                        price_codes: set[str], seed_month: str | None = None) -> tuple[MonthlyIoFact, ...]:
+                        price_codes: set[str], seed_month: str | None = None,
+                        qualifying_dates: bool = False) -> tuple[MonthlyIoFact, ...]:
     """Lossless counterpart of the existing BASE/Bucket/RankedTail SQL.
 
     The caller supplies already company/stock/I/O/profile scoped evidence.
     This also supports an empty changed partition (a confirmed deletion).
     """
     bases: dict[tuple[str, str, str, str], list[Any]] = {}
+    dates: dict[tuple[str, str, str, str], dict[str, Any]] = defaultdict(dict)
     buckets: dict[tuple[str, str, Decimal], list[Any]] = {}
     tails: dict[tuple[str, str, str], tuple[Any, ...]] = {}
     for row in rows:
@@ -336,6 +384,8 @@ def r110_facts_from_raw(rows: Iterable[Mapping[str, Any]], *, months: set[str],
             base = bases.setdefault(key, [0, ZERO, ZERO, ZERO, ZERO])
             for index, value in enumerate((1, paid, bonus, original, amount)):
                 base[index] += value
+            if qualifying_dates:
+                _extend_qualifying_dates(dates[key], str(row["purchase_date"]).strip())
         if str(row["io_code"]) not in price_codes or paid <= 0 or amount <= 0:
             continue
         raw_code = str(row.get("raw_product_code", code))
@@ -358,7 +408,8 @@ def r110_facts_from_raw(rows: Iterable[Mapping[str, Any]], *, months: set[str],
     base_frame = pd.DataFrame([
         dict(zip(("basis_month", "product_code", "stock_code", "io_code"), key),
              **dict(zip(("source_row_count", "source_paid_quantity", "source_bonus_quantity",
-                         "source_original_supply_amount", "source_final_supply_amount"), values)))
+                         "source_original_supply_amount", "source_final_supply_amount"), values)),
+             **dates.get(key, {}))
         for key, values in sorted(bases.items())])
     price_rows = [dict(row_kind="PRICE_BUCKET", basis_month=month, product_code=code,
                        raw_product_code="", unit_price=unit, trade_count=values[0],
@@ -371,13 +422,14 @@ def r110_facts_from_raw(rows: Iterable[Mapping[str, Any]], *, months: set[str],
                            purchase_date=values[0], purchase_seq=values[1], vendor_code=values[2],
                            tie_count=1, tie_conflict=False)
                       for (month, code, raw_code), values in sorted(tails.items()))
-    return r110_facts(base_frame, pd.DataFrame(price_rows))
+    return r110_facts(base_frame, pd.DataFrame(price_rows), qualifying_dates=qualifying_dates)
 
 
 def r120_facts_from_raw_chunks(
     chunks: Iterable[pd.DataFrame], *, plan: FrequencySnapshotPlan,
     io_scope: SavedIoScope, product_codes: set[str],
     projection_result: dict[str, Any] | None = None,
+    qualifying_dates: bool = False,
 ) -> tuple[MonthlyIoFact, ...]:
     """Reuse the operating slip classifier; retain only monthly aggregates."""
     if not io_scope.outbound_codes or not io_scope.outbound_return_codes:
@@ -407,6 +459,8 @@ def r120_facts_from_raw_chunks(
         key = (outbound_date[:6], product_code, stock_code, io_code)
         current = entry(key)
         current["source_row_count"] += 1
+        if qualifying_dates:
+            _extend_qualifying_dates(current, outbound_date)
         paid = _decimal(row.get("paid_quantity"), field="R120 paid_quantity")
         total = _decimal(row.get("outbound_quantity"), field="R120 outbound_quantity")
         current["source_paid_quantity"] += paid
@@ -456,6 +510,36 @@ def r120_facts_from_raw_chunks(
     ) for (month, product, stock, io), values in sorted(totals.items()))
     whole_checksum(facts)
     return facts
+
+
+def verify_base_qualifying_dates(raw: pd.DataFrame, facts: Iterable[MonthlyIoFact], *,
+                                 day: str, role: str, selected: pd.Series) -> None:
+    if raw.empty:
+        expected = {}
+    else:
+        fields = [day, "product_code", "stock_code", role]
+        data = raw.loc[selected, fields].apply(lambda c: c.fillna("").astype(str).str.strip())
+        data["basis_month"] = data[day].str[:6]
+        bounds = data.groupby(["basis_month", *fields[1:]])[day].agg(["min", "max"])
+        expected = {row.Index: (row.min, row.max) for row in bounds.itertuples()}
+    actual = {(f.basis_month, f.product_code, f.stock_code, f.io_code):
+              (f.first_qualifying_date, f.last_qualifying_date) for f in facts if f.row_kind == "BASE"}
+    if expected != actual:
+        raise SnapshotContractError(f"independent BASE qualifying date Exact mismatch ({day})")
+
+
+def verify_r120_qualifying_dates(raw: pd.DataFrame, facts: Iterable[MonthlyIoFact], *,
+                                plan: FrequencySnapshotPlan, io_scope: SavedIoScope,
+                                product_codes: set[str]) -> None:
+    selected = pd.Series(False, index=raw.index)
+    if not raw.empty:
+        selected = (raw.outbound_date.fillna("").astype(str).str.strip().between(plan.basis_from, plan.basis_to)
+                    & raw.product_code.fillna("").astype(str).str.strip().isin(product_codes)
+                    & raw.io_tcode.fillna("").astype(str).str.strip().isin(
+                        (*io_scope.outbound_codes, *io_scope.outbound_return_codes)))
+        if "stream_row_kind" in raw:
+            selected &= ~raw.stream_row_kind.eq("historical_price").fillna(False)
+    verify_base_qualifying_dates(raw, facts, day="outbound_date", role="io_tcode", selected=selected)
 
 
 def compare_monthly_r120_projection(facts: tuple[MonthlyIoFact, ...], projection: tuple[Any, ...],

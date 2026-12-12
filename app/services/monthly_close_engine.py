@@ -14,6 +14,8 @@ from app.services import dashboard_inventory_frequency_snapshot_service as snaps
 from app.services.dashboard_inventory_frequency_snapshot import SnapshotContractError
 from app.services.monthly_close_source import CONTRACT, capture_inputs
 from app.services.monthly_io_components import (
+    has_qualifying_dates,
+    verify_r120_qualifying_dates,
     r110_facts,
     r110_facts_from_raw,
     r120_facts_from_raw_chunks,
@@ -332,6 +334,7 @@ class CloseContext:
 
 def reduce_inputs(body, plan):
     io = resolve_saved_io_scope(plan.io_gu_codes, confirmed_trade_roles=True)
+    qualifying_dates = has_qualifying_dates(body)
     frames = {key: frame_unpack(value) for key, value in body["frames"].items()}
     products = tuple(
         sorted(
@@ -339,7 +342,7 @@ def reduce_inputs(body, plan):
             for row in frames["master"].to_dict("records")
         )
     )
-    direct = r110_facts(frames["r110_base"], frames["r110_prices"])
+    direct = r110_facts(frames["r110_base"], frames["r110_prices"], qualifying_dates=qualifying_dates)
     first, last = body["first_month"], plan.basis_to[:6]
     a = int(first[:4]) * 12 + int(first[4:]) - 1
     b = int(last[:4]) * 12 + int(last[4:]) - 1
@@ -348,6 +351,7 @@ def reduce_inputs(body, plan):
         frames["r110_raw"].to_dict("records"),
         months=set(months),
         price_codes=set(io.price_codes),
+        qualifying_dates=qualifying_dates,
     )
     if {f.key(): f for f in direct} != {f.key(): f for f in independent}:
         raise SnapshotContractError("R110 independent raw/SQL monthly Exact mismatch")
@@ -359,7 +363,11 @@ def reduce_inputs(body, plan):
         io_scope=io,
         product_codes={c for c, _ in products},
         projection_result=projection,
+        qualifying_dates=qualifying_dates,
     )
+    if qualifying_dates:
+        verify_r120_qualifying_dates(frames["source2"], outbound, plan=monthly_plan,
+                                     io_scope=io, product_codes={c for c, _ in products})
     from tools.build_monthly_io_company import _assert_exact_r120
 
     exact = _assert_exact_r120(
