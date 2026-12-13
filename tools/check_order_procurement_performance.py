@@ -13,6 +13,21 @@ from app.services import order_procurement_policy as policy
 
 
 class HandlingScopeTests(unittest.TestCase):
+    def test_scope_projects_only_evidence_without_changing_unknown_or_zero(self):
+        codes = ['001', '002', '003', '004', '005']
+        master = pd.DataFrame({'제품코드': codes, '출고자료상태': [
+            '', '승인자료에 제품 없음', '', '', ''], '비고': 'unused'})
+        demand = pd.DataFrame({'제품코드': codes[:-1], '실재고수량': [0, -1, 0, 0]})
+        pending = pd.DataFrame({'제품코드': ['003'], '입고예정수량': [1]})
+        evidence = {'complete': True, 'by_product': {'004': ('출고',)}}
+        result = policy.source_product_scope({}, master, demand, pending, evidence)
+        self.assertEqual(result, {'history': {'003', '004', '005'},
+                                  'review': {'002'}, 'reference': {'001'}})
+        with self.assertRaisesRegex(ValueError, 'grain'):
+            policy.source_product_scope({}, master, pd.concat([demand, demand]), None, evidence)
+        with self.assertRaises(KeyError):
+            policy.source_product_scope({}, master[['비고']], demand, None, evidence)
+
     def read(self, products, ambiguous=0):
         statements = []
         def query(params, sql, values, columns):

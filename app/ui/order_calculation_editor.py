@@ -174,9 +174,8 @@ def _order_readonly_styles(view: pd.DataFrame, *, editing: bool) -> pd.DataFrame
         if column in view:
             styles[column] += "color:#1f2937;"
     band_columns = [column for column in readonly if column not in _ORDER_QUANTITY_COLORS and column not in _ORDER_STOCK_COLUMNS]
-    positions = [view.columns.get_loc(column) for column in band_columns]
-    for start in range(5, len(view), 10):
-        styles.iloc[start:start + 5, positions] += "background-color:#F0F2F5;"
+    if band_columns and len(view) > 5:
+        styles.loc[[i % 10 >= 5 for i in range(len(view))], band_columns] += "background-color:#F0F2F5;"
     for column, color in _ORDER_QUANTITY_COLORS.items():
         if column in view and (not editing or column != "실제 발주수량"):
             styles[column] += f"background-color:{color};"
@@ -198,9 +197,10 @@ def _order_readonly_styles(view: pd.DataFrame, *, editing: bool) -> pd.DataFrame
                 styles.loc[view.attrs['_order_demand_warning'], column] += "background-color:#fff1a8;"
     for column in readonly:
         if column in view.attrs.get('_order_numeric_columns', ()) or is_sims_numeric_display_col(view, column):
-            negative = pd.to_numeric(view[column].astype('string').str.replace(',', '').str.rstrip('%'), errors="coerce").lt(0).fillna(False)
             if column in view.attrs.get('_order_negative_rows', {}):
                 negative = pd.Series(view.attrs['_order_negative_rows'][column], index=view.index)
+            else:
+                negative = pd.to_numeric(view[column].astype('string').str.replace(',', '').str.rstrip('%'), errors="coerce").lt(0).fillna(False)
             styles.loc[negative, column] += "color:#dc2626;"
     if '발주처' in styles:
         for index, color in zip(styles.index, view.attrs.get('_order_vendor_colors', ())):
@@ -273,6 +273,14 @@ def authorize_order_edit(action, meta):
 
     if not allow_result(action, meta):
         raise PermissionError("현재 회사·사용자 및 발주 수량 수정 권한을 확인할 수 없어 적용하지 않았습니다.")
+
+
+def invalidate_order_edit_outputs(state, key, download_uid):
+    for cache_key in list(state.get("__sims_table_render_cache", {})):
+        if str(cache_key).startswith(key + ":"):
+            state["__sims_table_render_cache"].pop(cache_key, None)
+    for prefix in ("__sims_download_ready::", "__sims_download_bytes::", "__sims_download_bytes::order_erp::"):
+        state.pop(prefix + download_uid, None)
 
 
 def sync_order_edit_history(item, meta):
@@ -365,6 +373,7 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
         ss.pop(f"order_edit_error::{key}", None)
         if updated is current:
             return
+        invalidate_order_edit_outputs(ss, key, download_uid)
         display = updated.head(_PAGE_SIZE).loc[:, display_columns].copy()
         for store in ("sims_export_tables", "__sims_export_tables_by_key"):
             ss.setdefault(store, {})[key] = updated
@@ -378,11 +387,6 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
         sync_order_edit_history(item, meta)
         from app.ui.chat_middleware import _build_sims_context_from_result
         _build_sims_context_from_result(item, "발주 계산", dict(item.get("params") or {}), updated)
-        for cache_key in list(ss.get("__sims_table_render_cache", {})):
-            if str(cache_key).startswith(key + ":"):
-                ss["__sims_table_render_cache"].pop(cache_key, None)
-        for cache_key in (f"__sims_download_ready::{download_uid}", f"__sims_download_bytes::{download_uid}"):
-            ss.pop(cache_key, None)
         logging.getLogger("ssai").info("[order_calculation.edit] company_id=%s table_key=%s edited_rows=%s revision=%s",
             get_current_company_id(), key, len(state.get("edited_rows", {})), meta["quantity_edit_revision"])
 

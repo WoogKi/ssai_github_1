@@ -239,10 +239,15 @@ def source_product_scope(params, master, demand, pending, handling):
     """Keep display/selection separate from unit and unit-price source work."""
     from app.services import order_calculation_service as base
 
-    demand_rows = base._index(demand)
-    pending_rows = base._index(pending)
+    demand_rows = base._index(pd.DataFrame(demand, copy=False).filter(
+        items=['제품코드', '현재재고수량', '실재고수량']))
+    pending_rows = base._index(pd.DataFrame(pending, copy=False).filter(
+        items=['제품코드', '입고예정수량']))
     scope = {key: set() for key in ('history', 'review', 'reference')}
-    for row in master.to_dict('records'):
+    if master.empty:
+        return scope
+    columns = ['제품코드', '출고자료상태'] if '출고자료상태' in master else ['제품코드']
+    for row in pd.DataFrame(master, copy=False)[columns].to_dict('records'):
         code = _code(row['제품코드'])
         d = demand_rows.get(code, {})
         stock = _decimal(d.get('현재재고수량'))

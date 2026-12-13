@@ -29,7 +29,7 @@ from app.services.monthly_io_components import (  # noqa: E402
 from app.services.monthly_io_revision import (  # noqa: E402
     BasePin, Evidence, RevisionScope, RevisionState, SnapshotRevisionContext,
     apply_revision, bootstrap_legacy, canonical, capture_stable, compare_exact,
-    digest, make_revision, reconcile_partitions, verify_base_pins,
+    digest, make_approved_month_delta, make_revision, reconcile_partitions, verify_base_pins,
 )
 from app.services.monthly_io_revision_migration import MONTHLY_IO_REVISION_MIGRATIONS  # noqa: E402
 from app.services.saved_io_scope import resolve_saved_io_scope  # noqa: E402
@@ -86,6 +86,37 @@ def old_decimal(value, *, field, nullable=False):
 
 
 class RevisionTests(unittest.TestCase):
+    def test_approved_month_delta_keeps_prior_chain_and_unchanged_rows(self):
+        codes = ("00001", "00002", "00003")
+        original = bucket()
+        first = bucket(month="202611")
+        second = bucket("00002", month="202611")
+        full = state(products=codes, facts=(original, first, second))
+        scope = full.scope
+        item = MonthlyIoMaterialization(scope.company_id, "202611", scope.profile_fingerprint,
+                                        scope.scope_fingerprint, codes, scope.stock_codes, (first, second))
+        stored = SimpleNamespace(materialization=item, generation_no=1, manifest_id=9,
+                                 approval_status="approved", status="published")
+        reader = SimpleNamespace(read_generation=lambda ref, generation: stored)
+        prior = replace(full, scope=replace(scope, months=scope.months[:-1]),
+                        base_pins=full.base_pins[:-1], facts=(original,), approved_month_reader=reader)
+        corrected = replace(first, eligible_price_row_count=2, eligible_paid_quantity=Decimal(2),
+                            eligible_supply_amount=Decimal(200))
+        wanted = replace(full, base_pins=(*prior.base_pins, BasePin("202611", 9, 1, item.checksum)),
+                         facts=(original, corrected, second))
+        parent = digest("parent")
+        delta = make_approved_month_delta(prior, wanted, parent_checksum=parent)
+        self.assertEqual(delta.affected_partitions, (("202611", "R110", "00001"),))
+        self.assertEqual(len(delta.changes), 2)  # one before-image + one approved pin
+        result = apply_revision(prior, delta, expected_parent=parent)
+        self.assertEqual(set(result.facts), set(wanted.facts))
+        self.assertEqual(result.base_pins, wanted.base_pins)
+        with self.assertRaises(SnapshotContractError):
+            apply_revision(replace(prior, approved_month_reader=None), delta, expected_parent=parent)
+        stored.manifest_id += 1
+        with self.assertRaises(SnapshotContractError):
+            apply_revision(prior, delta, expected_parent=parent)
+
     def test_existing_incremental_builder_uses_pinned_history_only_new_month(self):
         from tools import build_monthly_io_company as builder
 

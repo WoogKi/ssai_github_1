@@ -2187,6 +2187,10 @@ def _revision_purchase_prices(plan: FrequencySnapshotPlan, context: Any,
         context.state.facts, three_month_from=plan.basis_from[:6], six_month_from=first_six,
         basis_month=plan.basis_to[:6], product_codes=codes,
     )
+    return _verify_revision_purchase_prices(prices, lifecycle_df)
+
+
+def _verify_revision_purchase_prices(prices, lifecycle_df):
     # Keep the existing direct SQL algorithm as the independent price authority.
     # A revision is never allowed to mask a stale capture or reducer defect.
     for row in lifecycle_df.itertuples(index=False):

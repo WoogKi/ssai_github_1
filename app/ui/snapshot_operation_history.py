@@ -35,7 +35,8 @@ _RESULT_KEY = "__snapshot_history_query_result"
 _STAGES = {"cleanup_committed": "삭제 완료", "draft_committed": "초안 저장",
            "approval_committed": "승인·게시 완료", "monthly_committed": "월별 집계 저장",
            "inspection_complete": "검증 완료"}
-_SERVER_STATUSES = {"ready": "정상", "migration_011_missing": "이력 Migration 011 미적용",
+_SERVER_STATUSES = {"ready": "정상", "migration_011_missing": "011 이력 테이블 없음·확인 불가",
+                    "partial": "부분 조회 실패", "unmapped": "서버 미등록",
                     "no_active_anchor": "연결 가능한 활성 회사 없음",
                     "connection_or_query_failed": "연결 또는 조회 실패"}
 _MIGRATION_STATUSES = {
@@ -95,7 +96,7 @@ def _cleanup_ids(row: dict[str, Any]) -> tuple[str, str]:
 
 
 def _result_boundary(actor: Any, current_id: int, catalog: Any) -> tuple[Any, ...]:
-    return (getattr(actor, "user_id", None), getattr(actor, "login_id", None),
+    return ("registry_status_v2", getattr(actor, "user_id", None), getattr(actor, "login_id", None),
             getattr(actor, "user_type", None), getattr(actor, "user_grade", None),
             getattr(actor, "approval_status", None), getattr(actor, "is_active", None),
             current_id, tuple((server.key, server.anchor_company_id, server.company_ids)
@@ -276,19 +277,25 @@ def render_snapshot_operation_history_page() -> None:
         result = cached["result"]
     else:
         st.session_state.pop(_RESULT_KEY, None)
+        pending_ids = available_ids if selected_ids is None else selected_ids
+        if pending_ids:
+            st.subheader("집계 현황")
+            st.dataframe(pd.DataFrame([{
+                "회사": f"{catalog.company_names[cid]} ({cid})",
+                "회사 등록 상태": catalog.company_statuses.get(cid, "확인 불가"),
+                "조회 상태": "서버 미등록" if catalog.company_servers[cid] == "unmapped" else "미조회",
+            } for cid in pending_ids]), width="stretch", hide_index=True)
         return
     statuses = [row["status"] for row in result["servers"]]
-    ready = statuses.count("ready")
-    missing = statuses.count("migration_011_missing")
-    no_anchor = statuses.count("no_active_anchor")
-    failed = len(statuses) - ready - missing - no_anchor
-    summary_text = (f"조회 완료 {ready}개 서버 / Migration 미적용 {missing}개 / "
-                    f"활성 연결 기준 없음 {no_anchor}개 / 연결·권한 오류 {failed}개")
-    (st.warning if failed or no_anchor else st.info)(summary_text)
+    summary_text = " / ".join(f"{label} {statuses.count(code)}" for code, label in _SERVER_STATUSES.items()
+                              if code in statuses)
+    (st.warning if any(code != "ready" for code in statuses) else st.info)(summary_text)
+    st.caption(f"{'이번 조회' if submitted else '이전 확인값'}: {result['checked_at']}")
     server_rows = [{"ERP 서버": row["server"], "상태": _SERVER_STATUSES.get(row["status"], "조회 오류"),
                     "조회시간(초)": round(row["elapsed_ms"] / 1000, 2),
                     "이력 건수": row["event_count"],
-                    "오류 유형": row.get("error_type") or "없음"} for row in result["servers"]]
+                    "실패 단계 및 유형": ", ".join(f"{k}: {v}" for k,v in row.get("errors", {}).items())
+                                      or "없음"} for row in result["servers"]]
     with st.expander("서버별 상세 상태"):
         st.dataframe(pd.DataFrame(server_rows), width="stretch", hide_index=True)
         for warning in catalog.warnings:
@@ -319,24 +326,40 @@ def render_snapshot_operation_history_page() -> None:
     snapshots = {int(row["company_id"]): row for row in result["snapshots"]}
     monthly = {int(row["company_id"]): row for row in result["monthly"]}
     names = result["company_names"]
-    summary_ids = sorted(set(snapshots) | set(monthly))
-    if summary_ids:
-        summary = [{"회사": f"{names.get(cid, f'회사 {cid}')} ({cid})",
-                    "회사 등록 상태": catalog.company_statuses.get(cid, "확인 불가"),
-                    "현재 승인 Snapshot": (f"{snapshots[cid]['manifest_id']}/{snapshots[cid]['generation_no']}"
-                                         if cid in snapshots else "없음"),
-                    "최신 월별 Fact": (f"{monthly[cid]['basis_month']} · {monthly[cid]['fact_count']:,}행"
-                                    if cid in monthly else "없음")}
-                   for cid in summary_ids]
+    summary = []
+    for cid, company in sorted(result["companies"].items()):
+        sources = company["sources"]
+        def empty(stage):
+            return "승인본 없음" if sources.get(stage) else "확인 불가"
+        draft = ", ".join(f"{k} {r['manifest_id']}/{r['generation_no']}" for k,r in company["drafts"].items())
+        if not all(sources.get(k) for k in ("fact", "snapshot")):
+            draft = (draft + " · " if draft else "") + "일부 또는 전체 확인 불가"
+        activity = " / ".join(f"{_label(_KINDS,r['operation_kind'])}: "
+                              f"{'진행 기록' if r['result_status'] in ('started','stage_complete') else _label(_STATUSES,r['result_status'])}"
+                              f" ({to_kst(r['event_at'])})" for r in company["activity"])
+        summary.append({"회사": f"{names[cid]} ({cid})", "회사 등록 상태": company["registration"],
+                        "조회 상태": _SERVER_STATUSES[company["server"]["status"]],
+                        "현재 승인 Snapshot": (f"{snapshots[cid]['manifest_id']}/{snapshots[cid]['generation_no']}"
+                                              if cid in snapshots else empty("snapshot")),
+                        "최신 월별 Fact": (f"{monthly[cid]['basis_month']} · {monthly[cid]['fact_count']:,}행"
+                                         if cid in monthly else empty("fact")),
+                        "Draft": draft or ("미집계 (승인본·초안 없음)" if cid not in monthly and cid not in snapshots else "없음"), "최근 집계 작업": activity or (
+                            "기록 없음" if sources.get("activity") else "확인 불가")})
+    if summary:
         st.subheader("집계 현황")
         st.dataframe(pd.DataFrame(summary), width="stretch", hide_index=True)
     if not events:
-        st.info("조회 조건에 해당하는 작업이 없습니다.")
+        if any(not c["sources"].get("events") for c in result["companies"].values()):
+            st.warning("반환된 작업 이력이 없습니다. 조회하지 못한 회사의 이력 유무는 확인할 수 없습니다.")
+        else:
+            st.info("조회 조건에 해당하는 작업이 없습니다.")
         return
     st.subheader("작업 목록")
     def _preserved_snapshot(row: dict[str, Any]) -> str:
         current = snapshots.get(int(row["company_id"]))
-        return (f"{current['manifest_id']}/{current['generation_no']}" if current else "기록 없음")
+        return (f"{current['manifest_id']}/{current['generation_no']}" if current else
+                "승인본 없음" if result["companies"][int(row["company_id"])]["sources"].get("snapshot")
+                else "확인 불가")
 
     display = pd.DataFrame([{
         "기록일시 (KST)": to_kst(row["event_at"]),

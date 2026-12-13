@@ -207,8 +207,8 @@ def check_multi_server_contract() -> None:
     conn = MagicMock()
     conn.cursor.return_value.execute.return_value.fetchval.return_value = 11
     keys = tuple(server.key for server in catalog.servers)
-    snapshot_rows = [{"company_id": "3", "manifest_id": 24, "generation_no": 1},
-                     {"company_id": "40", "manifest_id": 2, "generation_no": 1}]
+    snapshot_rows = [{"company_id": "3", "manifest_id": 24, "generation_no": 1, "status": "published"},
+                     {"company_id": "40", "manifest_id": 2, "generation_no": 1, "status": "published"}]
     def rows(_cursor: object, sql: str, *_args: object) -> list[dict[str, object]]:
         if "FROM snapshot.operation_event" in sql:
             return []
@@ -245,12 +245,12 @@ def check_multi_server_contract() -> None:
     missing_conn = MagicMock()
     missing_conn.cursor.return_value.execute.return_value.fetchval.return_value = None
     with patch.object(admin, "connect_company_analytics_db", return_value=missing_conn), \
-         patch.object(admin, "_rows") as rows:
+         patch.object(admin, "_rows", return_value=[]) as rows:
         missing = admin.query_admin_history(actor, catalog, server_keys=(keys[0],),
                                             company_ids=(3,), from_date=date(2026, 10, 26),
                                             to_date=date(2026, 10, 26))
     assert missing["servers"][0]["status"] == "migration_011_missing"
-    rows.assert_not_called()
+    assert rows.call_count == 2 and all("WITH ranked AS" in c.args[1] for c in rows.call_args_list)
     with patch.object(admin, "connect_company_analytics_db", return_value=conn) as connect, \
          patch.object(admin, "_rows", return_value=[]):
         admin.query_admin_history(actor, catalog, server_keys=(catalog.company_servers[6],),
@@ -262,6 +262,9 @@ def check_multi_server_contract() -> None:
 def check_migration_ledger_contract() -> None:
     from types import SimpleNamespace
     from app.services import snapshot_operation_history_admin as admin
+    from app.services.ssai_analytics_snapshot_migration import snapshot_migrations
+    migrations = snapshot_migrations(include_common_close=True)
+    assert [m.migration_id[:3] for m in migrations[-3:]] == ["011", "012", "013"]
 
     actor = SimpleNamespace(user_type="SSART_ADMIN", user_grade="SUPER")
     registered = [
@@ -283,34 +286,35 @@ def check_migration_ledger_contract() -> None:
                "migration_checksum": "0" * 64,
                "applied_at": applied_at, "applied_by": "operator"}]
     rows = admin._migration_status_rows(server, (3, 6), stored)
-    assert len(rows) == len(MIGRATIONS)
-    assert rows[-2]["status"] == "applied" and rows[-1]["status"] == "checksum_mismatch"
+    assert len(rows) == len(migrations)
+    assert rows[-4]["status"] == "applied" and rows[-3]["status"] == "checksum_mismatch"
+    assert rows[-2]["status"] == rows[-1]["status"] == "not_recorded"
     assert rows[0]["status"] == "not_recorded"
-    assert rows[-2]["shared_company_ids"] == (3, 6)
-    assert admin.to_kst(rows[-2]["applied_at"]).startswith("2026-10-31 00:00")
+    assert rows[-4]["shared_company_ids"] == (3, 6)
+    assert admin.to_kst(rows[-4]["applied_at"]).startswith("2026-10-31 00:00")
     assert all(row["status"] == "history_unavailable"
                for row in admin._migration_status_rows(server, (3,), None))
 
     conn = MagicMock()
     conn.cursor.return_value.execute.return_value.fetchval.side_effect = [1, None]
     with patch.object(admin, "connect_company_analytics_db", return_value=conn) as connect, \
-         patch.object(admin, "_rows", return_value=stored) as query:
+         patch.object(admin, "_rows", side_effect=[stored, [], []]) as query:
         result = admin.query_admin_history(actor, catalog, server_keys=(server.key,),
                                            company_ids=(3, 6), from_date=date(2026, 10, 30),
                                            to_date=date(2026, 10, 31))
-    assert connect.call_count == 1 and query.call_count == 1
-    assert len(result["migrations"]) == len(MIGRATIONS)
+    assert connect.call_count == 1 and query.call_count == 3
+    assert len(result["migrations"]) == len(migrations)
     assert result["servers"][0]["status"] == "migration_011_missing"
-    assert result["migrations"][-1]["status"] == "checksum_mismatch"
+    assert result["migrations"][-3]["status"] == "checksum_mismatch"
 
     conn = MagicMock()
     conn.cursor.return_value.execute.return_value.fetchval.side_effect = [None, None]
     with patch.object(admin, "connect_company_analytics_db", return_value=conn), \
-         patch.object(admin, "_rows") as query:
+         patch.object(admin, "_rows", return_value=[]) as query:
         missing = admin.query_admin_history(actor, catalog, server_keys=(server.key,),
                                             company_ids=(3,), from_date=date(2026, 10, 30),
                                             to_date=date(2026, 10, 31))
-    query.assert_not_called()
+    assert query.call_count == 2 and all("WITH ranked AS" in c.args[1] for c in query.call_args_list)
     assert all(row["status"] == "history_unavailable" for row in missing["migrations"])
 
     with patch.object(admin, "connect_company_analytics_db", side_effect=ConnectionError("offline")):
@@ -318,7 +322,8 @@ def check_migration_ledger_contract() -> None:
                                            company_ids=(3,), from_date=date(2026, 10, 30),
                                            to_date=date(2026, 10, 31))
     assert failed["servers"][0]["status"] == "connection_or_query_failed"
-    assert failed["migrations"] == []
+    assert len(failed["migrations"]) == len(migrations)
+    assert all(r["status"] == "history_unavailable" for r in failed["migrations"])
     try:
         admin.query_admin_history(SimpleNamespace(user_type="USER", user_grade="NORMAL"), catalog,
                                   server_keys=(server.key,), company_ids=(3,),
@@ -327,6 +332,85 @@ def check_migration_ledger_contract() -> None:
         pass
     else:
         raise AssertionError("unauthorized Migration history query was allowed")
+
+
+def fixture_companies(catalog):
+    return {cid: {"registration": "활성", "sources": {"snapshot": True, "fact": True, "activity": True},
+                  "server": {"status": "ready"}, "activity": [], "drafts": {}} for cid in catalog.company_names}
+
+
+def check_registry_visibility():
+    from app.services import snapshot_operation_history_admin as admin
+    from app.ui import snapshot_operation_history as view
+
+    actor = MagicMock(user_type="SSART_ADMIN", user_grade="SUPER")
+    registry = [dict(company_id=i, db_server=s, company_name=f"fixture {i}", is_active=a)
+                for i, s, a in [(7, "fixture-a", 1), (8, "fixture-a", 0), (12, "fixture-b", 1),
+                                (13, "", 1), (14, "fixture-c", 0)]]
+    with patch.object(admin, "list_companies", return_value=registry):
+        catalog = admin.build_history_catalog(actor)
+    for failure in ("none", "connect", "events", "fact", "snapshot", "ledger"):
+        def connect(cid, role, *, autocommit, timeout):
+            assert cid in (7, 12) and role == "reader" and autocommit and timeout == 10
+            if cid == 12 or failure == "connect":
+                raise ConnectionError("synthetic")
+            conn = MagicMock()
+            conn.cursor.return_value.execute.return_value.fetchval.return_value = 1
+            return conn
+
+        def rows(cursor, sql, *args):
+            if "schema_migrations" in sql:
+                stage = "ledger"
+            elif "FROM snapshot.operation_event" in sql:
+                stage = "events" if "SELECT TOP" in sql else "activity"
+            else:
+                stage = "fact" if "frequency_month_manifest" in sql else "snapshot"
+            if failure == stage:
+                raise TimeoutError("HYT00")
+            if stage == "snapshot":
+                return [dict(company_id="7", status=status, manifest_id=idx, generation_no=1)
+                        for idx, status in enumerate(("published", "draft"), 1)]
+            if stage == "activity":
+                return [dict(company_id="7", analytics_target_hash=catalog.company_servers[7],
+                             operation_kind="monthly_build", result_status="started", event_at=datetime(2026,12,13))]
+            if stage == "events":
+                assert args[-4:-2] == ("succeeded", "succeeded")
+            return []
+
+        with patch.object(admin, "connect_company_analytics_db", side_effect=connect) as calls, \
+             patch.object(admin, "_rows", side_effect=rows):
+            res = admin.query_admin_history(actor, catalog, server_keys=tuple(s.key for s in catalog.servers),
+                                           company_ids=None, from_date=date.today(), to_date=date.today(),
+                                           status="succeeded")
+        assert calls.call_count == 2 and set(res["companies"]) == {7,8,12,13,14}
+        assert res["companies"][13]["server"]["status"] == "unmapped"
+        assert res["companies"][14]["server"]["status"] == "no_active_anchor"
+        st = MagicMock()
+        st.session_state = {}
+        st.columns.side_effect = lambda n: [MagicMock() for _ in range(n if isinstance(n,int) else len(n))]
+        st.selectbox.side_effect = lambda label, options, **opts: options[opts.get("index",0)]
+        st.date_input.side_effect = lambda label, value: value
+        st.text_input.return_value = ""
+        st.form_submit_button.return_value = True
+        with patch.object(view, "st", st), patch.object(view, "get_current_user", return_value=actor), \
+             patch.object(view, "get_selected_company", return_value=None), \
+             patch.object(view, "build_history_catalog", return_value=catalog), \
+             patch.object(view, "query_admin_history", return_value=res):
+            view.render_snapshot_operation_history_page()
+        frame, = [c.args[0] for c in st.dataframe.call_args_list if "회사 등록 상태" in c.args[0].columns]
+        assert len(frame) == 5
+        assert frame.iloc[2]["현재 승인 Snapshot"] == "확인 불가"
+        assert frame.iloc[1]["회사 등록 상태"] == "비활성"
+        row = frame.iloc[0]
+        if failure not in ("snapshot", "connect"):
+            assert row["현재 승인 Snapshot"] == "1/1" and "2/1" in row["Draft"]
+        else:
+            assert row["현재 승인 Snapshot"] == "확인 불가"
+        assert row["최신 월별 Fact"] == ("확인 불가" if failure in ("fact", "connect") else "승인본 없음")
+        if failure != "connect":
+            assert "진행 기록" in row["최근 집계 작업"]
+        if failure == "none":
+            assert "미집계" in frame.iloc[1]["Draft"]
 
 
 def check_admin_render() -> None:
@@ -371,7 +455,7 @@ def check_admin_render() -> None:
                          "status": "applied", "applied_at": datetime(2026, 10, 30, 15),
                          "applied_by": "operator", "stored_checksum": MIGRATIONS[-1].checksum,
                          "code_checksum": MIGRATIONS[-1].checksum}],
-        "company_names": catalog.company_names}
+        "company_names": catalog.company_names, "companies": fixture_companies(catalog), "checked_at": "fixture"}
     with patch.object(view, "st", mock_st), \
          patch.object(view, "require_history_admin"), \
          patch.object(view, "get_current_user", return_value=object()), \
@@ -451,7 +535,7 @@ def check_detail_rerun_contract() -> None:
                                          {"server": "ERP 서버 3", "status": "connection_or_query_failed",
                                           "error_type": "PermissionError", "elapsed_ms": 10,
                                           "event_count": 0}],
-              "company_names": catalog.company_names}
+              "company_names": catalog.company_names, "companies": fixture_companies(catalog), "checked_at": "fixture"}
     mock_st = MagicMock()
     mock_st.session_state = {}
     mock_st.columns.side_effect = lambda n: [MagicMock() for _ in range(n if isinstance(n, int) else len(n))]
@@ -469,8 +553,8 @@ def check_detail_rerun_contract() -> None:
          patch.object(view, "build_history_catalog", return_value=catalog) as catalog_read, \
          patch.object(view, "query_admin_history", return_value=result) as query:
         view.render_snapshot_operation_history_page()
-        assert any("조회 완료 1개 서버 / Migration 미적용 1개 / 활성 연결 기준 없음 0개 / 연결·권한 오류 1개"
-                   in call.args[0] for call in mock_st.warning.call_args_list)
+        assert any("정상 1" in c.args[0] and "011 이력 테이블 없음·확인 불가 1" in c.args[0]
+                   and "연결 또는 조회 실패 1" in c.args[0] for c in mock_st.warning.call_args_list)
         assert any(call.args[0] == "서버별 상세 상태" for call in mock_st.expander.call_args_list)
         frames = [call.args[0] for call in mock_st.dataframe.call_args_list]
         cleanup_frames = [frame for frame in frames if "삭제 Snapshot Manifest" in frame.columns]
@@ -484,10 +568,13 @@ def check_detail_rerun_contract() -> None:
         selected_event[0] = events[0]
         view.render_snapshot_operation_history_page()
         assert query.call_count == 1, "detail selection queried Analytics again"
+        assert any("이전 확인값: fixture" in c.args[0] for c in mock_st.caption.call_args_list)
         assert mock_st.json.call_count == 3, "detail or results vanished on rerun"
         current_company[0] = {"company_id": 40}
         view.render_snapshot_operation_history_page()
         assert mock_st.json.call_count == 3, "old company history remained visible"
+        roster = mock_st.dataframe.call_args.args[0]
+        assert list(roster["조회 상태"]) == ["미조회", "미조회"]
         view.render_snapshot_operation_history_page()
         assert query.call_count == 2, "new search did not refresh results"
         user.return_value = SimpleNamespace(user_id=2, login_id="other", user_type="SSART_ADMIN",
@@ -530,10 +617,11 @@ def main() -> None:
         check_migration_ledger_contract()
         check_admin_render()
         check_detail_rerun_contract()
+        check_registry_visibility()
     finally:
         if connection_guard is not None:
             connection_guard.stop()
-    print("snapshot_operation_history: 9/9 PASS")
+    print("snapshot_operation_history: 10/10 PASS")
     if args.live_all_admin:
         from types import SimpleNamespace
         from app.services import snapshot_operation_history_admin as admin

@@ -41,6 +41,9 @@ def project_orders(frame, *, company_id, hospital=False, target=None):
     from app.services import hospital_order_calculation_service as allocation
     if not isinstance(frame, pd.DataFrame) or not {'실제 발주수량', *ROW_KEY}.issubset(frame):
         raise ValueError('ERP 발주 전체 원본을 확인할 수 없습니다.')
+    reference = frame.attrs.get(allocation.REFERENCE_ATTR) if hospital else None
+    # Column selection on the decorated allocation frame deep-copies its parent ledger.
+    frame = pd.DataFrame(frame, copy=False)
     if frame.columns.duplicated().any() or not frame['회사'].eq(company_id).all():
         raise ValueError('ERP 발주 원본의 회사·컬럼을 확인하세요.')
     identity = allocation.ALLOCATION_KEY if hospital else ROW_KEY
@@ -50,14 +53,19 @@ def project_orders(frame, *, company_id, hospital=False, target=None):
     if frame.duplicated(list(identity)).any():
         raise ValueError('ERP 발주 원본 식별자가 중복됩니다. 중복 발주하지 않았습니다.')
     parents = {}
-    if hospital:
-        reference = pd.DataFrame(frame.attrs.get(allocation.REFERENCE_ATTR) or [])
-        if not reference.empty:
-            if not set(ROW_KEY).issubset(reference) or reference.duplicated(list(ROW_KEY)).any() or not reference['회사'].eq(company_id).all():
+    if reference:
+        for parent in reference:
+            if not set(ROW_KEY).issubset(parent) or parent['회사'] != company_id:
                 raise ValueError('병원 참고 원본의 회사·제품 식별자가 일치하지 않습니다.')
-            parents = {tuple(row[k] for k in ROW_KEY): row for row in reference.to_dict('records')}
+            key = tuple(parent[k] for k in ROW_KEY)
+            if key in parents:
+                raise ValueError('병원 참고 원본의 회사·제품 식별자가 일치하지 않습니다.')
+            parents[key] = parent
     output = []
-    for row in frame.to_dict('records'):
+    fields = dict.fromkeys((*identity, '실제 발주수량', '계산상태', '추천 발주수량', '발주대상',
+                            '배분 재고적용처코드', '배분 재고적용처', '표준코드', '발주처코드',
+                            '제품코드', '발주처', '제품명', '규격'))
+    for row in frame.filter(items=list(fields)).to_dict('records'):
         raw = row['실제 발주수량']
         if raw is None or pd.isna(raw):
             continue
@@ -112,12 +120,14 @@ def _excel_bytes(frame):
     sheet.append(COLUMNS)
     for index, width in enumerate((16,14,20,12,12,20,16,24,24,36,20), 1):
         sheet.column_dimensions[get_column_letter(index)].width = width
+    font = Font(name='굴림', size=11)
     for cell in sheet[1]:
-        cell.font = Font(name='굴림', size=11)
+        cell.font = font
     for values in frame.itertuples(index=False, name=None):
         sheet.append(values)
-        for cell in sheet[sheet.max_row]:
-            cell.font = Font(name='굴림', size=11)
+    for row in sheet.iter_rows(min_row=2, max_row=1 + len(frame), max_col=len(COLUMNS)):
+        for cell in row:
+            cell.font = font
             if cell.column == 5:
                 cell.number_format = '0'
             elif cell.value is not None:

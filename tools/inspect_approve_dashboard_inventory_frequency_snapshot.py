@@ -222,6 +222,13 @@ def run_approval_workflow(args: argparse.Namespace, repository: Any,
     watermark = (getattr(native, "source_watermark", None)
                  or (authority or {}).get("source_watermark") or "")
     revision_proof = None
+    aggregate_path = getattr(args, "aggregate_evidence", None)
+    if any((aggregate_path, getattr(args, "expected_evidence_sha256", None),
+            getattr(args, "expected_fixed_evaluation", None))) and not all((
+            aggregate_path, getattr(args, "expected_evidence_sha256", None),
+            getattr(args, "expected_fixed_evaluation", None), getattr(args, "saved_io_full", False),
+            str(watermark).startswith("monthly-revision-v1:"))):
+        raise ValueError("aggregate evidence requires both independent pins and a Saved IO revision generation")
     if str(watermark).startswith('monthly-close-v1:'):
         if not getattr(args,'saved_io_full',False):
             raise ValueError('common close Snapshot requires Saved IO dependency verification')
@@ -235,7 +242,16 @@ def run_approval_workflow(args: argparse.Namespace, repository: Any,
         raise ValueError(f"snapshot inspection failed: {inspection.status}: {inspection.reason}")
     if inspection.checksum.lower() != expected_checksum:
         raise ValueError("expected checksum does not match inspected generation")
-    if str(watermark).startswith("monthly-revision-v1:"):
+    if aggregate_path:
+        from app.services.monthly_io_aggregate_approval import inspect_aggregate
+        from app.services.sql_server_monthly_io_revision_repository import revision_pin
+
+        revision_proof = _stage(timings, "aggregate_revision_fixed_source_exact",
+            generation_no=args.generation, checksum=expected_checksum,
+            action=lambda: inspect_aggregate(plan, revision_pin(watermark), expected_checksum,
+                path=aggregate_path, evidence_sha=args.expected_evidence_sha256,
+                fixed_checksum=args.expected_fixed_evaluation, timeout=args.timeout_seconds))
+    elif str(watermark).startswith("monthly-revision-v1:"):
         from app.services.monthly_io_revision_runtime import fresh_exact, load_context
         from app.services.sql_server_monthly_io_revision_repository import revision_pin
 
@@ -379,6 +395,9 @@ def main() -> int:
     parser.add_argument("--approved-by", default="")
     parser.add_argument("--approval-reason", default="")
     parser.add_argument("--timeout-seconds",type=int,default=120)
+    parser.add_argument("--aggregate-evidence", type=Path, help="Verified aggregate close evidence (gzip JSON)")
+    parser.add_argument("--expected-evidence-sha256", help="Evidence SHA-256 from the verified close handoff")
+    parser.add_argument("--expected-fixed-evaluation", help="Independent business Exact checksum before diagnostic enrichment")
     args = parser.parse_args()
     from app.services.snapshot_operation_history import OperationEvent, record_event, utc_now
     from uuid import uuid4

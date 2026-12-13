@@ -179,6 +179,23 @@ class OrderExcel(TestCase):
         with self.assertRaises(ValueError):
             export.project_orders(pd.concat([frame,frame.iloc[[0]]]),company_id=3,hospital=True)
 
+    def test_hospital_projection_reads_bound_parents_without_copying_attrs(self):
+        class NoCopy(list):
+            def __deepcopy__(self, memo):
+                raise AssertionError('projection copied the parent ledger')
+
+        parents = hospital.parents()
+        frame = hospital.h.allocate(parents, company=3, **hospital.sources())
+        ledger = NoCopy(parents.to_dict('records'))
+        frame.attrs[hospital.h.REFERENCE_ATTR] = ledger
+        self.assertFalse(export.project_orders(frame, company_id=3, hospital=True).empty)
+        ledger.append(ledger[0])
+        with self.assertRaises(ValueError):
+            export.project_orders(frame, company_id=3, hospital=True)
+        ledger[-1] = {**ledger[0], '회사': 4}
+        with self.assertRaises(ValueError):
+            export.project_orders(frame, company_id=3, hospital=True)
+
     def assert_bundle(self,projected,artifact,vendors):
         self.assertEqual(artifact.mime,'application/zip')
         self.assertEqual(artifact.vendor_count,vendors)

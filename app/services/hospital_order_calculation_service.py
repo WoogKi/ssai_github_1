@@ -822,14 +822,17 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
         for row in parent_records:
             row['미배분수량'] = (None if row.get('계산상태') == '수요/재고 사용자확인'
                               else unallocated.get(_text(row['제품코드']), Decimal(0)))
+    # Column reads must not propagate the full parent reference table through pandas attrs.
+    values = pd.DataFrame(frame, copy=False)
     frame.attrs[REFERENCE_ATTR] = parent_records
-    frame.attrs[ORIGINAL_ATTR] = frame.to_dict('records')
+    frame.attrs[ORIGINAL_ATTR] = values.to_dict('records')
     frame.attrs['order_calculation_presentation'] = True
     if parent_payload['df'].attrs.get('order_query_conditions'):
         frame.attrs['order_query_conditions'] = {**parent_payload['df'].attrs['order_query_conditions'],
             '배분 재고적용처': ','.join(selected) or '전체'}
-    display = pd.DataFrame(frame, copy=False).head(300).copy()
-    total = sum(frame['실제 발주수량'], Decimal(0))
+    display = values.head(300).copy()
+    actual_quantities = values['실제 발주수량']
+    total = sum(actual_quantities, Decimal(0))
     selected_display = (preflight_groups[selected[0]]['name'] if len(selected) == 1 else
                         f'{len(selected)}개 선택' if selected else '전체')
     selected_details = ', '.join(f"{code} {preflight_groups[code]['name']}" for code in selected)
@@ -871,7 +874,7 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
             "allocation_quantity": str(total), "allocation_audit": sources.get('audit', {}),
             "parent_review_count": review_count,
             "positive_parent_count": sum((base.decimal_or_none(row.get('추천 발주수량')) or 0) > 0 for row in parent_records),
-            "positive_allocation_count": int(frame['실제 발주수량'].gt(0).sum()),
+            "positive_allocation_count": int(actual_quantities.gt(0).sum()),
             "parent_no_order_count": no_order_count,
             "parent_product_count": len(parent_records), "summary_md": summary, "llm_summary_md": summary,
             "order_header_metrics": dict(parent_payload['meta'].get('order_header_metrics') or {}),

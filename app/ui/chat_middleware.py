@@ -419,28 +419,27 @@ def _apply_sims_excel_number_formats(writer: Any, df: pd.DataFrame, sheet_name: 
         from openpyxl.styles import Alignment
         from app.ui.order_calculation_presentation import quantity_text, LABELS, INTEGER_COLUMNS
         sheet = writer.sheets[sheet_name]
+        policies = []
+        right = Alignment(horizontal='right')
+        integer = '#,##0;[Red]-#,##0'
+        fractional = '#,##0.##;[Red]-#,##0.##'
+        for column in df.columns:
+            label = str(column)
+            key = next((key for key, value in LABELS.items() if value == label), label)
+            if label in ('추세증감률', '수요조정률'):
+                fixed = '0.00"%";[Red]-0.00"%"'
+            elif label in ('추정손익률', '추세계산 증감률', '추세계산 수요조정률'):
+                fixed = '0.00%;[Red]-0.00%'
+            else:
+                fixed = integer if key in INTEGER_COLUMNS else None
+            policies.append((fixed, '코드' in label))
         for row in sheet.iter_rows(min_row=2):
-            for cell in row:
-                label = str(df.columns[cell.column - 1])
-                key = next((key for key, value in LABELS.items() if value == label), label)
+            for cell, (fixed, is_code) in zip(row, policies):
                 if isinstance(cell.value, (Number, Decimal)) and not isinstance(cell.value, bool):
-                    display_value = Decimal(str(cell.value))
-                    suffix = ''
-                    if label in ('추세증감률', '수요조정률'):
-                        suffix = '"%"'
-                    elif label in ('추정손익률', '추세계산 증감률', '추세계산 수요조정률'):
-                        display_value *= 100
-                        suffix = '%'
-                    pattern = '0.##' if '.' in quantity_text(display_value) else '0'
-                    if suffix:
-                        pattern = '0.00'
-                    elif key in INTEGER_COLUMNS:
-                        pattern = '0'
-                    if not suffix:
-                        pattern = '#,##' + pattern
-                    cell.number_format = f'{pattern}{suffix};[Red]-{pattern}{suffix}'
-                    cell.alignment = Alignment(horizontal='right')
-                elif '코드' in label:
+                    cell.number_format = fixed or (
+                        fractional if '.' in quantity_text(Decimal(str(cell.value))) else integer)
+                    cell.alignment = right
+                elif is_code:
                     cell.number_format = '@'
         return
     money_cols = {

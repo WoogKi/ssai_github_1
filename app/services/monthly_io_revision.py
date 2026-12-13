@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields, replace
 from decimal import Decimal
 from functools import cached_property
 from typing import Any, Callable, Iterable, Mapping
@@ -135,6 +135,9 @@ class RevisionState:
     trades: tuple[Evidence, ...] = ()
     trade_coverage: str = "aggregate_only"
     inputs: tuple[tuple[str, str], ...] = ()
+    # Transient resolver, never evidence: the extension's approved pin and
+    # resulting full state are both covered by the revision checksum.
+    approved_month_reader: Any = field(default=None, repr=False, compare=False)
 
     def records(self) -> dict[tuple[str, str], str]:
         result: dict[tuple[str, str], str] = {}
@@ -244,6 +247,60 @@ class Revision:
         return tuple(sorted(partitions))
 
 
+class ApprovedMonthReplay:
+    """Opt-in repository adapter for preview_effective / read_approved_effective."""
+
+    def __init__(self, revisions, monthly):
+        self.revisions = revisions
+        self.monthly = monthly
+
+    def require_published_revision(self, *args):
+        return self.revisions.require_published_revision(*args)
+
+    def load_state(self, checksum, *, company_id, load_bases):
+        def load(scope, pins, products):
+            state = load_bases(scope, pins, products)
+            return replace(state, approved_month_reader=self.monthly)
+
+        if hasattr(load_bases, "verify"):
+            load.verify = load_bases.verify
+        return self.revisions.load_state(checksum, company_id=company_id, load_bases=load)
+
+
+def _delta_base(before, scope, pins, selected):
+    if not selected:
+        return before
+    if (before.approved_month_reader is None or before.trade_coverage != "aggregate_only"
+            or len(pins) != len(before.base_pins) + 1):
+        raise SnapshotContractError("adjacent correction requires an approved month reader")
+    from app.services.sql_server_monthly_io_repository import MonthlyIoMaterialization
+    pin = pins[-1]
+    ref = MonthlyIoMaterialization(scope.company_id, pin.month, scope.profile_fingerprint,
+                                   scope.scope_fingerprint, tuple(k for k, _ in before.products),
+                                   scope.stock_codes, ())
+    stored = before.approved_month_reader.read_generation(ref, pin.generation_no)
+    item = stored.materialization
+    if (replace(item, facts=()) != ref or item.checksum != pin.checksum
+            or (stored.manifest_id, stored.generation_no) != (pin.manifest_id, pin.generation_no)
+            or (stored.status, stored.approval_status) != ("published", "approved")):
+        raise SnapshotContractError("adjacent correction base mismatch")
+    item.validate()
+    return replace(before, scope=scope, base_pins=pins, facts=before.facts + item.facts)
+
+
+def _extension_marker(pin):
+    return "approved_month_delta:" + pin.month, canonical(vars(pin))
+
+
+def make_approved_month_delta(before, current, *, parent_checksum):
+    """Compare against the approved extension, not against an empty month."""
+    if not parent_checksum or before.products != current.products or before.inputs != current.inputs:
+        raise SnapshotContractError("adjacent correction cannot replace membership or evidence")
+    marker = _extension_marker(current.base_pins[-1])
+    target = replace(current, inputs=tuple(sorted((*current.inputs, marker))))
+    return make_revision(before, target, parent_checksum=parent_checksum)
+
+
 def make_revision(before: RevisionState, current: RevisionState, *,
                   parent_checksum: str | None = None,
                   legacy_membership_unknown: bool = False) -> Revision:
@@ -255,7 +312,10 @@ def make_revision(before: RevisionState, current: RevisionState, *,
             and current.trade_coverage != before.trade_coverage
             and not (before.trade_coverage != "change_tracking" and current.trade_coverage == "change_tracking")):
         raise SnapshotContractError("revision cannot discard transaction audit coverage")
-    old, new = before.records(), current.records()
+    marker = _extension_marker(current.base_pins[-1])
+    base = _delta_base(before, current.scope, current.base_pins,
+                       marker in current.inputs and marker not in before.inputs)
+    old, new = base.records(), current.records()
     changes = tuple(Change(kind, key, digest(old[kind, key]) if (kind, key) in old else None,
                            new.get((kind, key)))
                     for kind, key in sorted(old.keys() | new.keys())
@@ -274,7 +334,15 @@ def apply_revision(before: RevisionState, revision: Revision, *,
         raise SnapshotContractError("revision bootstrap membership mismatch")
     if before.checksum != revision.before_checksum:
         raise SnapshotContractError("revision before state changed or already applied")
-    records = before.records()
+    marker = _extension_marker(revision.base_pins[-1])
+    extending = any(c.kind == "input" and (c.key, c.after_json) == marker
+                    for c in revision.changes)
+    if extending:
+        if (not expected_parent or revision.trade_coverage != "aggregate_only"
+                or any(c.kind != "fact" or json.loads(c.key)[0] != revision.base_pins[-1].month
+                       for c in revision.changes if (c.key, c.after_json) != marker)):
+            raise SnapshotContractError("adjacent correction crosses approved month")
+    records = _delta_base(before, revision.scope, revision.base_pins, extending).records()
     seen = set()
     for change in revision.changes:
         key = (change.kind, change.key)
@@ -309,7 +377,8 @@ def apply_revision(before: RevisionState, revision: Revision, *,
         else:
             inputs.append((key, value))
     result = RevisionState(revision.scope, revision.base_pins, tuple(products), tuple(facts),
-                           tuple(trades), revision.trade_coverage, tuple(inputs))
+                           tuple(trades), revision.trade_coverage, tuple(inputs),
+                           before.approved_month_reader)
     if result.checksum != revision.effective_checksum:
         raise SnapshotContractError("revision effective checksum mismatch")
     return result

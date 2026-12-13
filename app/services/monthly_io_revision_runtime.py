@@ -595,9 +595,13 @@ def base_loader(monthly_repo: Any, cached=()):
                 cache[key] = monthly_repo.read_generation(reference, pin.generation_no)
             row = cache[key]
             if (
-                (row.manifest_id, row.materialization.checksum)
+                (row.materialization.company_id, row.materialization.basis_month,
+                 row.manifest_id, row.generation_no, row.materialization.checksum)
                 != (
+                    scope.company_id,
+                    pin.month,
                     pin.manifest_id,
+                    pin.generation_no,
                     pin.checksum,
                 )
                 or (row.status, row.approval_status) != ("published", "approved")
@@ -632,6 +636,8 @@ def load_context(
     from app.services.monthly_io_universe_supplement import is_supplement, context_from_state
     if is_supplement(state):
         return context_from_state(plan, revision, state, monthly=monthly, timeout=timeout, revisions=revisions)
+    if state.trade_coverage == "aggregate_only":
+        raise SnapshotContractError("aggregate revision needs explicit effective month pins, not a capture")
     context = CapturedContext(revision, state, lambda: state)
     context.verify_source()
     return context

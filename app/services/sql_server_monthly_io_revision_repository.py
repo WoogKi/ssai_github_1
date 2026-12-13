@@ -208,6 +208,28 @@ class SqlServerMonthlyIoRevisionRepository:
         finally:
             conn.close()
 
+    def require_published_revision(self, key, manifest_id, generation, checksum, pin):
+        """Require both the named published evaluation and its Exact approval ledger."""
+        conn = self._reader()
+        try:
+            conn.timeout = self.timeout
+            cursor = conn.cursor()
+            row = cursor.execute(
+                """SELECT source_watermark FROM snapshot.manifest
+                   WHERE company_id=? AND evaluation_month=? AND manifest_id=? AND generation_no=?
+                     AND checksum=? AND scope_fingerprint=? AND profile_fingerprint=?
+                     AND algorithm_version=? AND schema_version=? AND snapshot_type=?
+                     AND status='published' AND approval_status='approved'""",
+                str(key.company_id), key.evaluation_month, manifest_id, generation, checksum,
+                key.scope_fingerprint, key.profile_fingerprint, key.algorithm_version,
+                key.schema_version, key.snapshot_type,
+            ).fetchone()
+            if not row or not pin or revision_pin(row[0]) != pin:
+                raise SnapshotContractError("published revision pin mismatch")
+            verify_snapshot_dependency(cursor, key, manifest_id, generation, checksum, row[0])
+        finally:
+            conn.close()
+
     def load_state(self, checksum: str, *, company_id: int,
                    load_bases: Callable[[Any, Any, Any], RevisionState],
                    max_depth: int = 1200) -> tuple[Revision, RevisionState]:

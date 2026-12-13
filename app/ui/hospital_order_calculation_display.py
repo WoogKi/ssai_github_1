@@ -11,7 +11,7 @@ from app.services.order_calculation_service import ROW_KEY
 from app.services.order_calculation_contract import amounts_for_row
 from app.ui.order_calculation_editor import (
     _PAGE_SIZE, _order_table_display_config, _select_order_page, _style_order_table, order_stock_risks,
-    authorize_order_edit, sync_order_edit_history,
+    authorize_order_edit, invalidate_order_edit_outputs, sync_order_edit_history,
 )
 
 
@@ -27,7 +27,9 @@ def build_display(parents: pd.DataFrame, allocations: pd.DataFrame, *, max_rows=
     columns[position:position] = extra
     if len(columns) != len(set(columns)):
         raise service.AllocationError("병원 표의 표시 컬럼 키가 중복되었습니다.")
-    children = {key: part for key, part in allocations.groupby(list(ROW_KEY), sort=False, dropna=False)}
+    children = {}
+    for child in allocations.to_dict('records'):
+        children.setdefault(tuple(child[k] for k in ROW_KEY), []).append(child)
     rows = []
     row_keys = []
     risks = []
@@ -47,11 +49,11 @@ def build_display(parents: pd.DataFrame, allocations: pd.DataFrame, *, max_rows=
         row_keys.append(None)
         rec_risk, actual_risk, reason = order_stock_risks(parent, actual=(
             actual_totals.get(key, Decimal(0)) if actual_totals is not None
-            else sum(children[key]['실제 발주수량'], Decimal(0))))
+            else sum((child['실제 발주수량'] for child in children[key]), Decimal(0))))
         risks.append((rec_risk, False, reason))
         if len(rows) >= max_rows:
             break
-        for _, child in children[key].iterrows():
+        for child in children[key]:
             rows.append({'실제 발주수량': child['실제 발주수량'],
                          '발주처': child['발주처'], '발주처코드': child['발주처코드'],
                          '제품등록 발주처코드': child.get('제품등록 발주처코드', parent.get('제품등록 발주처코드')),
@@ -115,7 +117,6 @@ def apply_allocation_edits(full: pd.DataFrame, row_keys: list, changes: dict, *,
     result = pd.DataFrame(work, copy=True)
     original_attrs = full.attrs.copy()
     original_attrs[service.UNALLOCATED_ATTR] = dict(full.attrs.get(service.UNALLOCATED_ATTR, {}))
-    original_attrs[service.REFERENCE_ATTR] = [dict(row) for row in full.attrs[service.REFERENCE_ATTR]]
     touched = set()
     for mask, value, price, product in pending:
         result.loc[mask, '실제 발주수량'] = value
@@ -130,9 +131,6 @@ def apply_allocation_edits(full: pd.DataFrame, row_keys: list, changes: dict, *,
             if allocated > parents[product]:
                 raise ValueError('선택 그룹 배분 합계가 부모 발주수량을 초과합니다.')
             original_attrs.setdefault(service.UNALLOCATED_ATTR, {})[product] = parents[product] - allocated
-            for row in original_attrs[service.REFERENCE_ATTR]:
-                if service._text(row['제품코드']) == product:
-                    row['미배분수량'] = parents[product] - allocated
         else:
             residual_mask = mask & result['배분 재고적용처코드'].eq(service.RESIDUAL_STOCK_APPLY_CODE)
             old_residual = (service._quantity(result.loc[residual_mask, '실제 발주수량'].iloc[0], nonnegative=True)
@@ -153,6 +151,11 @@ def apply_allocation_edits(full: pd.DataFrame, row_keys: list, changes: dict, *,
                     result.loc[residual_mask, column] = amount
     if result.equals(work):
         return full
+    if selected:
+        remaining = original_attrs[service.UNALLOCATED_ATTR]
+        original_attrs[service.REFERENCE_ATTR] = [
+            {**row, '미배분수량': remaining[code]} if (code := service._text(row['제품코드'])) in touched else row
+            for row in full.attrs[service.REFERENCE_ATTR]]
     result.attrs = original_attrs
     return result
 
@@ -288,7 +291,7 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
                 if ss.get('__sims_current_table_source_key') != key or get_current_company_id() != company:
                     raise ValueError('회사 또는 현재표가 변경되어 수정을 적용하지 않았습니다.')
                 current = ss.get('sims_export_tables', {}).get(key)
-                if not isinstance(current, pd.DataFrame) or not current['회사'].eq(company).all():
+                if not isinstance(current, pd.DataFrame) or not pd.DataFrame(current, copy=False)['회사'].eq(company).all():
                     raise ValueError('현재 회사의 병원 배분 원본을 확인할 수 없습니다.')
                 updated = apply_allocation_edits(
                     current, row_keys, ss.get(widget_key, {}).get('edited_rows', {}),
@@ -303,6 +306,7 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
             ss.pop(f'hospital_edit_error::{key}', None)
             if updated is current:
                 return
+            invalidate_order_edit_outputs(ss, key, download_uid)
             plain = pd.DataFrame(updated, copy=False)
             display = plain.head(_PAGE_SIZE).copy()
             for store in ('sims_export_tables', '__sims_export_tables_by_key'):
@@ -331,12 +335,6 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
             from app.ui.chat_middleware import _build_sims_context_from_result
             _build_sims_context_from_result({**item, 'df': plain}, service.ACTION,
                                             dict(item.get('params') or {}), plain)
-            for cache_key in list(ss.get('__sims_table_render_cache', {})):
-                if str(cache_key).startswith(key + ':'):
-                    ss['__sims_table_render_cache'].pop(cache_key, None)
-            for cache_key in (f'__sims_download_ready::{download_uid}',
-                              f'__sims_download_bytes::{download_uid}'):
-                ss.pop(cache_key, None)
             log.info('[hospital.edit] company_id=%s table_key=%s revision=%s',
                      company, key, meta['quantity_edit_revision'])
 
