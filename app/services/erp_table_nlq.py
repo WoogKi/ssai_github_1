@@ -29,7 +29,7 @@ from app.services.product_master_filter_contract import (
 _ACTION_WORDS = (
     "발주 내역 보여줘", "발주 보여줘", "발주내역", "발주 내역", "발주현황", "발주 현황",
     "최근 발주내역 조회", "최근 발주 조회", "발주내역 조회", "발주 내역 조회", "오늘 발주 조회", "이번주 발주 조회",
-    "입고중 발주 조회", "미입고 발주 조회", "발주조회", "발주 조회",
+    "입고중 발주 조회", "미입고 발주 조회", "미입고조회", "미입고 조회", "미입고현황", "미입고 현황", "발주조회", "발주 조회",
     "발주상태", "발주",
     "입고예정 제품 조회", "오늘 입고예정 조회", "미입고 예정 조회", "입고중 제품 조회",
     "입고예정 자료 조회", "입고 예정 자료 조회", "입고예정 자료", "입고 예정 자료",
@@ -49,9 +49,10 @@ _VALUE_BOUNDARY = (
     r"대표매입처(?:코드|명)?|매입처(?:코드|명)?|재고위치(?:코드|명)?|재고적용처(?:코드|명)?|재고적용코드|"
     r"단가적용거래처(?:코드|명)?|단가적용처(?:코드|명)?|단가적용코드|거래처(?:코드|명)?|"
     r"제품(?:코드|명|키워드|그룹명?|구분명?|분류명?|단가|등록자|수정자)?|"
-    r"품목(?:코드|명|키워드)?|보험코드|바코드|제약사명?|제조사|키워드|발주담당자|발주담당|제약담당자|제약담당|담당자|"
+    r"품목(?:코드|명|키워드)?|보험코드|바코드|제약사(?:코드|명)?|제조사(?:코드|명)?|키워드|발주담당자|발주담당|제약담당자|제약담당|담당자|"
+    r"출고빈도등급|물류등급|품목손익등급|손익등급|품목기여등급|기여등급|"
     r"실입고단가|장부입고단가|입고수량|출고수량|최종단가변경일자|"
-    r"제품등록일|제품수정일|계약시작일(?:자)?|기준일|조회(?:구분|조건)|조회건수|TOP)\b|$)"
+    r"제품등록일|제품수정일|발주일자?|납기일자?|계약시작일(?:자)?|기준일|조회(?:구분|조건)|조회건수|TOP)\b|$)"
 )
 _HISTORY_WORDS = ("이력", "과거", "변경내역")
 
@@ -84,7 +85,7 @@ def _extract_name(
 ) -> str:
     generic_labels = {
         "거래처", "매입처", "발주처", "재고적용처", "단가적용처", "단가적용거래처",
-        "제품", "품목",
+        "제품", "품목", "제약사", "제조사",
     }
     label_pattern = "|".join(
         rf"(?<![0-9A-Za-z가-힣]){re.escape(label)}(?!코드|명|키워드|그룹|구분|분류|단가|등록|수정|별)"
@@ -135,15 +136,19 @@ def _extract_unlabeled_product_prefix(text: str, *, explicit_labels: tuple[str, 
     return prefix
 
 
-def _extract_date_range(text: str, labels: tuple[str, ...]) -> tuple[str, str]:
+def _match_date_range(text: str, labels: tuple[str, ...]) -> re.Match[str] | None:
     if not labels:
-        return "", ""
-    pattern = "|".join(re.escape(label) for label in labels)
-    match = re.search(
+        return None
+    pattern = "|".join(re.escape(label) for label in sorted(labels, key=len, reverse=True))
+    return re.search(
         rf"(?:{pattern})\s*[:=]?\s*((?:19|20)\d{{2}}[-./]?\d{{2}}[-./]?\d{{2}})"
         rf"(?:\s*(?:~|부터|-)\s*((?:19|20)\d{{2}}[-./]?\d{{2}}[-./]?\d{{2}}))?",
         text,
     )
+
+
+def _extract_date_range(text: str, labels: tuple[str, ...]) -> tuple[str, str]:
+    match = _match_date_range(text, labels)
     if not match:
         return "", ""
     first = _yyyymmdd(match.group(1))
@@ -440,7 +445,8 @@ def _resolve_order_nlq(
         ("real_vendor_cd", "real_vendor_nm"),
     )
     if action_spec.mode == 'calculation':
-        vendor_roles += (('purchase_vendor_cd', 'purchase_vendor_nm'), ('major_vendor_cd', 'major_vendor_nm'))
+        vendor_roles += (('purchase_vendor_cd', 'purchase_vendor_nm'), ('major_vendor_cd', 'major_vendor_nm'),
+                         ('maker_cd', 'maker_nm'))
     params.update(_extract_registered_roles(raw, feature, vendor_roles))
     if action_spec.mode == 'order':
         generic_code = _extract_code(raw, ('거래처코드',))
@@ -467,7 +473,7 @@ def _resolve_order_nlq(
         if value:
             params[key] = value
     for key in ("physic_nm", "product_keyword", "maker_nm", "product_group_nm", "product_class_nm"):
-        value = _extract_name(raw, filter_labels(feature, key))
+        value = params.get(key) or _extract_name(raw, filter_labels(feature, key))
         if value:
             params[key] = value
     labeled_code = extract_labeled_product_code(raw)
@@ -507,6 +513,8 @@ def _resolve_order_nlq(
         params["product_di_nm"] = product_di_nm
     if semantic_group:
         params["product_prescription_semantic"] = semantic_group
+    if not product_di_nm and (insurance_group := extract_product_di_semantic_group(raw)):
+        params['product_di_semantic_group'] = insurance_group
 
     status_codes = _extract_order_status_codes(raw)
     if status_codes:
@@ -516,12 +524,20 @@ def _resolve_order_nlq(
     if "미입고" in raw:
         params["has_outstanding"] = True
 
+    period_text = raw
+    if action_spec.mode in ('order', 'expected') and (due := _match_date_range(raw, ('납기일자', '납기일'))):
+        lower, upper = _yyyymmdd(due[1]), _yyyymmdd(due[2] or due[1])
+        if not lower or not upper or lower > upper:
+            params['_unsupported_period_role'] = True
+        else:
+            params.update(due_date_from=lower, due_date_to=upper)
+        period_text = raw[:due.start()] + ' ' + raw[due.end():]
     if action_spec.mode == "order":
-        explicit_from, explicit_to = _extract_date_range(raw, filter_labels(feature, "date_from"))
+        explicit_from, explicit_to = _extract_date_range(period_text, filter_labels(feature, "date_from"))
         if explicit_from:
             params["date_from"], params["date_to"] = explicit_from, explicit_to
         else:
-            period_raw = raw
+            period_raw = period_text
             for labels in staff_labels:
                 period_raw = _strip_labeled_values_for_period(period_raw, labels)
             period = nlq_period_to_date_range(extract_nlq_natural_period(period_raw, today=today))
@@ -529,10 +545,12 @@ def _resolve_order_nlq(
             if period.get("_nlq_period_kind") == "current_week_to_date":
                 period.pop("_nlq_period_kind")
             params.update(period)
+        if _OUTSTANDING_INQUIRY.search(raw) and not (params.get('date_from') and params.get('date_to')):
+            params['_outstanding_period_required'] = True
     else:
         # Expected inbound keeps the Business Calendar default for ordinary
         # questions. A user-written calendar month or absolute range replaces it.
-        period = extract_nlq_natural_period(raw, today=today)
+        period = extract_nlq_natural_period(period_text, today=today)
         if str(period.get("_nlq_period_kind") or "") in {"calendar_month", "explicit_period"}:
             params.update(nlq_period_to_date_range(period))
 
@@ -563,6 +581,8 @@ _ORDER_CALCULATION_INTENT = re.compile(
     r"발주할\s*(?:수량|것만\s*계산)|"
     r"발주\s*수량(?:\s*(?:조회\s*조건|전체|발주\s*해당\s*자료(?:만)?|확인\s*필요))*\s*(?:뽑아|산출|알려)\s*줘"
 )
+_OUTSTANDING_INQUIRY = re.compile(r"(?<![가-힣A-Za-z0-9])미입고\s*(?:조회|현황)")
+_ORDER_SINGLE_DATE = re.compile(r"(?<!\w)발주\s*일자?\s*[:=]?\s*(\d{4}[-./]?\d{2}[-./]?\d{2})(?!\d|\s*(?:~|-|부터|까지))")
 
 _ORDER_CALCULATION_QUERY_MODE = re.compile(
     r"(?<![가-힣A-Za-z0-9])(?:"
@@ -637,7 +657,7 @@ def _resolve_hospital_calculation_nlq(text: str, *, today: date | None) -> dict[
     values = []
     action_match = re.search(r"병원(?:별)?\s*발주\s*계산", raw)
     prefix = raw[:action_match.start()].strip()
-    if prefix and not any(label in prefix for label in labels) and not re.search(
+    if prefix and strip_nlq_period_tokens_for_entity_residual(prefix).strip() and not any(label in prefix for label in labels) and not re.search(
         r"PARENT_STOCK_APPLY|안전재고|적정재고|결제|결재|마감|조회|\d", prefix
     ):
         values.append(prefix)
@@ -679,22 +699,29 @@ def _resolve_hospital_calculation_nlq(text: str, *, today: date | None) -> dict[
     remaining = _ORDER_CALCULATION_QUERY_MODE.sub(" ", remaining)
     for _, label in _ORDER_CALCULATION_DAY_FILTERS:
         remaining = re.sub(label + r"\s*[:=]?\s*\d+\s*(?:영업일|일)?", " ", remaining)
+    date_match = _ORDER_SINGLE_DATE.search(remaining)
+    if date_match and _yyyymmdd(date_match[1]) == params.get('order_date', '').replace('-', ''):
+        remaining = remaining[:date_match.start()] + ' ' + remaining[date_match.end():]
+    remaining = strip_product_di_semantic_terms(strip_product_prescription_semantic_terms(remaining))
     for spec in ORDER_CALCULATION.filters:
         value = params.get(spec.key)
         if not isinstance(value, (str, int)) or value == "":
             continue
         value_labels = (spec.label, *spec.aliases)
-        if spec.key in {'order_vendor_cd', 'purchase_vendor_cd', 'major_vendor_cd', 'cost_apply_cd', 'stock_apply_cd'}:
+        if spec.key == 'physic_cd':
+            value_labels += ('제품', '품목')
+        if spec.key in {'order_vendor_cd', 'purchase_vendor_cd', 'major_vendor_cd', 'cost_apply_cd', 'stock_apply_cd', 'maker_cd'}:
             value_labels += filter_labels(ORDER_CALCULATION, spec.key[:-3] + '_nm')
         for label in sorted(value_labels, key=len, reverse=True):
             remaining = re.sub(
                 rf"(?<![가-힣A-Za-z0-9]){re.escape(label)}\s*[:=]?\s*{re.escape(str(value))}(?=\s|$)",
                 " ", remaining,
             )
-    stock_values = params.get('stock_cd_list', []) + params.get('stock_nm_list', [])
-    if stock_values:
-        stock_pattern = r"\s*[,/+]\s*".join(re.escape(v) for v in stock_values)
-        remaining = re.sub(r"재고위치(?:코드|명)?\s*[:=]?\s*" + stock_pattern + r"(?=\s|$)", " ", remaining)
+    from app.services.order_stock_location_scope import consume_order_stock_terms
+
+    remaining = consume_order_stock_terms(remaining, params)
+    if params.get('purchase_date_from') and params.get('purchase_date_to'):
+        remaining = strip_nlq_period_tokens_for_entity_residual(remaining)
     remaining = re.sub(r"(?:^|\s)(?:로|해\s*줘(?:요)?|해\s*주세요|조회|검색)(?=\s|$)", " ", remaining)
     if remaining.strip(" ,?!.:"):
         error = "지원되지 않거나 해석되지 않은 조건이 있습니다. 조건명을 명시하거나 병원발주계산 조건 화면을 사용하세요."
@@ -856,6 +883,13 @@ def resolve_registered_erp_table_nlq(
         from app.sims.meta.erp_table_feature_registry import ORDER_CALCULATION
         action_spec = ORDER_CALCULATION.actions[0]
         condition_text = _clean(text)
+        explicit_order_date = _ORDER_SINGLE_DATE.search(condition_text)
+        if explicit_order_date:
+            date_key = _yyyymmdd(explicit_order_date[1])
+            if date_key:
+                condition_text = condition_text[:explicit_order_date.start()] + ' ' + condition_text[explicit_order_date.end():]
+        else:
+            date_key = ''
         calculation_params = {"safety_days": 3, "target_days": 15, "closing_day": 25}
         for key, labels in _ORDER_CALCULATION_DAY_FILTERS:
             pattern = re.compile(labels + r"\s*[:=]?\s*(\d+)\s*(?:영업일|일)?")
@@ -889,7 +923,18 @@ def resolve_registered_erp_table_nlq(
         unconsumed_tail = _unconsumed_calculation_action_tail(_clean(text))
         if unconsumed_tail:
             params["_unconsumed_order_condition"] = unconsumed_tail
-        params["order_date"] = (today or kst_today()).isoformat()
+        if explicit_order_date and not date_key:
+            params['_unconsumed_order_condition'] = '발주일자'
+        params["order_date"] = datetime.strptime(date_key, '%Y%m%d').date().isoformat() if date_key else (today or kst_today()).isoformat()
+        for key in ('frequency_grade', 'profit_grade', 'contribution_grade'):
+            labels = '|'.join(re.escape(label) for label in filter_labels(ORDER_CALCULATION, key))
+            if grade := re.search(rf'(?<!\w)(?:{labels})\s*[:=]?\s*(\S+)', condition_text):
+                value = grade[1].upper()
+                valid = 'ABCDEFX'
+                if len(value) == 1 and value in valid:
+                    params[key] = value
+                else:
+                    params['_unconsumed_order_condition'] = grade[0]
         params.update(calculation_params)
         params.update(query_mode=mode, only_needed=mode == "발주해당자료만")
         from app.services.order_calculation_service import apply_application_defaults

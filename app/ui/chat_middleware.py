@@ -49,7 +49,9 @@ from app.services.nlq_case_log_service import append_nlq_case_record
 from app.services.structured_response_contract import build_structured_response_envelope
 from app.services.structured_tool_routing import build_sims_internal_tool_route_decision
 from app.services.structured_presentation_poc import maybe_create_structured_presentation
-from app.services.query_result_status import is_guidance_status, tableless_user_message
+from app.services.query_result_status import (
+    is_guidance_status, is_tableless_result, query_result_status, tableless_user_message, without_result_table,
+)
 
 import datetime as dt
 import time
@@ -2208,6 +2210,12 @@ def _normalize_result_for_chat(result: Any) -> Dict[str, Any]:
     반환 스키마:
       {"type":"table|text|object", "title":str, "data":..., "meta":{...}}
     """
+    if isinstance(result, dict) and is_tableless_result(result, result.get('meta') or {}):
+        payload = without_result_table(result)
+        message = tableless_user_message({**payload, 'data': payload.get('data') if isinstance(payload.get('data'), str) else ''})
+        payload.update(type='text', data=message, message=message, content=message)
+        return payload
+
     # Product-information history/current payloads are re-authorized here so
     # an older stored full payload cannot bypass the current viewer projection.
     if isinstance(result, dict) and str(result.get("action") or result.get("title") or "").strip() == "제품정보 조회":
@@ -5181,6 +5189,8 @@ def _resolve_payload_full_download_source(
         "expected_rows": expected_rows,
         "provenance_status": "not_found",
     }
+    if is_tableless_result(item, meta) or (isinstance(item.get('df'), pd.DataFrame) and item['df'].empty):
+        return {**result, 'expected_rows': 0, 'source_status': 'no_table', 'source_table_key': ''}
 
     # Current-table follow-ups may use only their own verified export source. They must
     # never borrow a parent/history payload or a different table key.
@@ -7991,15 +8001,19 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
                 except Exception:
                     df = None
 
-        # ✅ table_key로 UI DF를 stash한 경우, payload에는 df/df_display가 없을 수 있음
-        if not isinstance(df, pd.DataFrame) or df.empty:
+        # Only a table reference with its own verified provenance may restore a
+        # missing frame. An explicit zero-row frame is a completed result.
+        if not isinstance(df, pd.DataFrame) and payload.get('type') == 'table':
             try:
                 _mk = (payload.get("meta") or {}).get("table_key")
                 if _mk and isinstance(ss.get("sims_tables"), dict):
                     _df2 = ss["sims_tables"].get(_mk)
-                    if isinstance(_df2, pd.DataFrame) and not _df2.empty:
-                        df = _df2
-                        df_display = _df2
+                    origin = (ss.get('__sims_export_table_provenance_by_key') or {}).get(_mk)
+                    if isinstance(origin, dict) and origin.get('action') == action_name and isinstance(_df2, pd.DataFrame) and not _df2.empty:
+                        context = _download_source_context(payload, meta, table_key=_mk)
+                        if _download_source_provenance_matches(origin, context, candidate_rows=len(_df2))[0]:
+                            df = _df2
+                            df_display = _df2
             except Exception:
                 pass
 
@@ -8040,7 +8054,6 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
             # 분석 컨텍스트는 다음 성공 신규조회까지 보존한다.
             try:
                 if not bool(meta.get("current_table_followup")):
-                    ss["__sims_last_table_action"] = str(action_name or "")
                     preserved_source_key = str(
                         ss.get("__sims_current_table_source_key") or ""
                     ).strip()
@@ -8067,10 +8080,14 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
 
                     # 표가 없더라도 조건 부족, 후보 선택, 확인 필요, 오류는 0건과
                     # 다른 결과다. 서비스가 만든 업무별 안내를 그대로 보존한다.
-                    msg = tableless_user_message(payload, str(action_name or ""))
+                    msg = tableless_user_message({**payload, 'data': payload.get('data') if isinstance(payload.get('data'), str) else ''}, str(action_name or ""))
                     preserve_resolution_guidance = is_guidance_status(meta)
                     guidance_message = msg
                     guidance_title = str(payload.get("title") or "")
+                    payload = without_result_table(payload)
+                    meta = payload['meta']
+                    if isinstance(df, pd.DataFrame) and df.empty and query_result_status(meta) in {'', 'success'}:
+                        meta.update(result_status='no_data', empty_result=True)
                     payload["type"] = "text"
                     payload["title"] = f"{action_name} 결과 없음"
                     payload["action"] = str(action_name or "")
@@ -10175,6 +10192,7 @@ def _build_sims_result_header_view(
         line1 = ""
         line2 = ""
         elapsed = safe_meta.get("elapsed_ms")
+        time_label = '재계산 시간' if safe_meta.get('order_source_reused') else '처리시간'
         metrics = safe_meta.get("order_header_metrics") or {}
         mode = metrics.get("query_mode")
         order_condition_cards = [
@@ -10195,7 +10213,7 @@ def _build_sims_result_header_view(
                 ("재고위치", display.get("stock_location"), "", None),
                 ("단가적용처", display.get("cost_application"), "", None),
                 ("재고적용처", display.get("stock_application"), "", None),
-                ("처리시간", float(elapsed) / 1000 if isinstance(elapsed, (int, float)) else None, "초", 1),
+                (time_label, float(elapsed) / 1000 if isinstance(elapsed, (int, float)) else None, "초", 1),
             ]
             compact_lines = [""]
         else:
@@ -10205,7 +10223,7 @@ def _build_sims_result_header_view(
                 ("화면", display_rows, "건", None),
                 ("적용 필요", metrics.get("needed_days"), "영업일", None),
                 ("입고예정", f"최근 {metrics['inbound_business_days']}" if metrics.get("inbound_business_days") else None, "영업일", None),
-                ("처리시간", float(elapsed) / 1000 if isinstance(elapsed, (int, float)) else None, "초", 1),
+                (time_label, float(elapsed) / 1000 if isinstance(elapsed, (int, float)) else None, "초", 1),
             ]
             compact_lines = [
                 "",
@@ -10216,6 +10234,8 @@ def _build_sims_result_header_view(
                 compact_lines.append(
                     f"발주대상 외 당월 출고 급증 확인 {spike_count:,}건은 제외됐습니다. 조회구분 '확인 필요'에서 확인하세요."
                 )
+        if safe_meta.get('order_source_reused'):
+            compact_lines.append('기존 발주 원천자료를 재사용했습니다.')
         if (hospital and 'positive_parent_count' in safe_meta) or (not hospital and 'actual_quantity_total' in safe_meta):
             from app.ui.order_calculation_presentation import quantity_text
             order_cards = [card for card in order_cards if card[0] != '재고위치']

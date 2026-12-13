@@ -15,7 +15,54 @@ from app.services.rddbc170_rddbc180_order_service import (
     get_order_result,
 )
 from app.sims.views.product_master_filters import render_product_master_filters
-from app.sims.views.rddbc_io_shared import _trigger_panel_run
+from app.sims.views.rddbc_io_shared import _render_stock_multiselect, _trigger_panel_run
+
+
+def _order_view_defaults(prefix: str, defaults: dict[str, Any], company) -> dict[str, Any]:
+    owner = prefix + '_condition_company'
+    foreign = defaults.get('company_id') is not None and str(defaults['company_id']) != str(company)
+    previous = st.session_state.get(owner)
+    if previous != company or foreign:
+        for key in list(st.session_state):
+            if str(key).startswith(prefix):
+                st.session_state.pop(key, None)
+        if foreign or (previous is not None and previous != company and defaults.get('company_id') is None):
+            defaults = {}
+        st.session_state[owner] = company
+    return defaults
+
+
+def _order_stock_filter(prefix: str, defaults: dict[str, Any], company) -> dict[str, Any]:
+    from app.services.io_nlq import get_current_stock_location_name_map
+    from app.services.order_stock_location_scope import prepare_order_stock_scope
+
+    default, error, _ = prepare_order_stock_scope({'company_id': company}, saved_only=True) if company else ({}, 'no_company', [])
+    key = f'{prefix}_stock_scope'
+    codes = default.get('stock_cd_list', []) if not error else []
+    names = get_current_stock_location_name_map() if codes else {}
+    requested = {name: defaults[name] for name in ('stock_cd_list', 'stock_cds', 'stock_cd', 'stock_nm', 'stock_nm_list') if defaults.get(name)}
+    from app.services.order_stock_location_scope import resolve_order_stock_scope
+    seed, seed_error, _ = resolve_order_stock_scope(requested, default_codes=codes, registered_names=names, saved_only=True)
+    if requested and seed_error and f'{key}_stock_labels' not in st.session_state:
+        st.warning('가져온 재고위치를 현재 회사에서 확인할 수 없습니다. 범위를 다시 선택하세요.')
+    options = [('전체', '', '전체'), *((f'{names.get(code) or code} ({code})', code, names.get(code, '')) for code in codes)]
+    picked = _render_stock_multiselect(key, default_codes=seed.get('stock_cd_list', []) if requested and not seed_error else [],
+        options=options, placeholder='회사 저장 위치 전체' if codes else '저장 위치 확인 필요',
+        all_help="미선택 또는 '전체'는 회사에 저장된 재고위치 전체입니다.")
+    if codes:
+        st.caption('회사 기본 위치: ' + ' · '.join(f'{names[code]} ({code})' if names.get(code) else code for code in codes))
+    if not codes:
+        return {'_order_stock_terms_invalid': True} if company else {}
+    if requested and seed_error and not picked['stock_cds'] and '전체' not in st.session_state.get(f'{key}_stock_labels', []):
+        return {'_order_stock_terms_invalid': True}
+    result, selection_error, _ = prepare_order_stock_scope({'company_id': company, 'stock_cd_list': picked['stock_cds']},
+        default_codes=codes, registered_names=names, saved_only=True)
+    return result if not selection_error else {'_order_stock_terms_invalid': True}
+
+
+def _party_filter(prefix, defaults, fields):
+    return {key: col.text_input(label, value=str(defaults.get(key) or ''), key=f'{prefix}_{key}').strip()
+            for col, (key, label) in zip(st.columns(len(fields)), fields)}
 
 
 def _date_text(value: Any, fallback: date) -> str:
@@ -73,18 +120,20 @@ def _application_filters(prefix: str, defaults: dict[str, Any], *, columns=None,
 
 
 def _status_filters(prefix: str, defaults: dict[str, Any], *, expected: bool) -> dict[str, Any]:
-    status_labels = {"전체": "", "발주": "1", "입고중": "2"}
+    status_labels = {"1": "발주", "2": "입고중"}
     if not expected:
-        status_labels["입고완료"] = "3"
-    current_status = str(defaults.get("status_code") or "")
-    status_default = next((label for label, code in status_labels.items() if code == current_status), "전체")
+        status_labels['3'] = '입고완료'
+    selected = defaults.get('status_codes') or (defaults.get('status_code'),)
+    if isinstance(selected, str):
+        selected = (selected,)
     c9, c10 = st.columns(2)
     with c9:
-        status_label = st.selectbox("발주상태", tuple(status_labels), index=tuple(status_labels).index(status_default), key=f"{prefix}_status")
+        status_codes = st.multiselect('발주상태', list(status_labels), default=[code for code in selected if code in status_labels],
+                                      format_func=status_labels.__getitem__, key=f'{prefix}_status_codes', placeholder='전체')
     with c10:
         has_outstanding = st.checkbox("미입고 존재", value=bool(defaults.get("has_outstanding", False)), key=f"{prefix}_outstanding")
     return {
-        "status_code": status_labels[status_label],
+        'status_codes': tuple(status_codes),
         "has_outstanding": bool(has_outstanding),
     }
 
@@ -105,26 +154,42 @@ def _view(*, params: Optional[dict[str, Any]], mode: str) -> dict[str, Any]:
     prefix = "__io180_expected" if expected else "__io170_order"
     payload_key = f"{prefix}_last_payload"
     action = EXPECTED_ACTION if expected else ORDER_ACTION
+    from app.db.mssql_client import get_current_company_id
+    company = get_current_company_id()
+    defaults = _order_view_defaults(prefix, defaults, company)
 
     with st.form(f"{prefix}_form", clear_on_submit=False, enter_to_submit=False):
-        st.caption("오늘 + 직전 3영업일의 발주 잔량" if expected else "Rddbc170/Rddbc180 발주 상세")
+        today = kst_today()
         date_filters: dict[str, Any] = {}
-        if not expected:
-            today = kst_today()
-            d1, d2 = st.columns(2)
-            with d1:
-                date_from = st.date_input("발주일자 시작", value=_date_value(defaults.get("date_from"), today - timedelta(days=30)), key=f"{prefix}_date_from")
-            with d2:
-                date_to = st.date_input("발주일자 종료", value=_date_value(defaults.get("date_to"), today), key=f"{prefix}_date_to")
+        d1, d2, display_col = st.columns([1, 1, 0.8])
+        if expected:
+            start, end = (None, None) if defaults.get('_expected_inbound_auto_period') else (defaults.get('date_from'), defaults.get('date_to'))
+            date_from = d1.date_input('발주일자 시작', value=_date_value(start, today) if start else None,
+                                      key=f'{prefix}_date_from', help='두 날짜 모두 비워 두면 최근 4영업일 기준입니다.')
+            date_to = d2.date_input('발주일자 종료', value=_date_value(end, today) if end else None, key=f'{prefix}_date_to')
+            st.caption('기본 발주기간: 최근 4영업일 범위')
+        else:
+            date_from = d1.date_input('발주일자 시작', value=_date_value(defaults.get('date_from'), today - timedelta(days=30)), key=f'{prefix}_date_from')
+            date_to = d2.date_input('발주일자 종료', value=_date_value(defaults.get('date_to'), today), key=f'{prefix}_date_to')
+        display_top = str(defaults.get('display_top') or '')
+        shown = display_col.number_input('표시 건수', min_value=1, max_value=999999,
+                                         value=int(display_top) if display_top.isdigit() and 1 <= int(display_top) <= 999999 else None,
+                                         key=f'{prefix}_display_top')
+        if date_from and date_to:
             date_filters.update({"date_from": date_from.strftime("%Y%m%d"), "date_to": date_to.strftime("%Y%m%d")})
 
         vendor_filters = _order_vendor_filters(prefix, defaults)
         product_filters = render_product_master_filters(
             prefix=f"{prefix}_product", ns="state", defaults=defaults,
             only_use_default=False, include_price_filters=False,
-            include_audit_filters=False, include_only_use=False,
+            include_audit_filters=False, include_only_use=False, separate_name=True, include_semantics=True,
         )
-        application_filters = _application_filters(prefix, defaults)
+        application_filters = _application_filters(prefix, defaults, include_stock=False)
+        application_filters.pop('stock_cd')
+        application_filters.pop('stock_nm')
+        parties = _party_filter(prefix, defaults, (('order_staff_nm', '발주담당자'), ('pharma_staff_nm', '제약담당자'),
+            ('expected_vendor_cd', '예상매출처코드'), ('expected_vendor_nm', '예상매출처명'),
+            ('real_vendor_cd', '실납처코드'), ('real_vendor_nm', '실납처명')))
         status_filters = _status_filters(prefix, defaults, expected=expected)
         request_params = _merge_filter_params(
             date_filters,
@@ -132,24 +197,29 @@ def _view(*, params: Optional[dict[str, Any]], mode: str) -> dict[str, Any]:
             product_filters,
             application_filters,
             status_filters,
+            parties,
+            _order_stock_filter(prefix, defaults, company),
         )
-        if not expected:
-            due_enabled = st.checkbox(
-                "납기일자 기간 적용",
-                value=bool(defaults.get("due_date_from") or defaults.get("due_date_to")),
-                key=f"{prefix}_due_enabled",
-            )
-            if due_enabled:
-                due1, due2 = st.columns(2)
-                with due1:
-                    due_from = st.date_input("납기일자 시작", value=_date_value(defaults.get("due_date_from"), today), key=f"{prefix}_due_from")
-                with due2:
-                    due_to = st.date_input("납기일자 종료", value=_date_value(defaults.get("due_date_to"), today), key=f"{prefix}_due_to")
-                request_params.update({"due_date_from": due_from.strftime("%Y%m%d"), "due_date_to": due_to.strftime("%Y%m%d")})
+        with st.expander('납기일자'):
+            due1, due2 = st.columns(2)
+            start, end = defaults.get('due_date_from'), defaults.get('due_date_to')
+            due_from = due1.date_input('납기일자 시작', value=_date_value(start, today) if start else None, key=f'{prefix}_due_from')
+            due_to = due2.date_input('납기일자 종료', value=_date_value(end, today) if end else None, key=f'{prefix}_due_to')
+        if due_from and due_to:
+            request_params.update({"due_date_from": due_from.strftime("%Y%m%d"), "due_date_to": due_to.strftime("%Y%m%d")})
+        if shown is not None:
+            request_params['display_top'] = int(shown)
         submitted = st.form_submit_button("조회", type="primary", width="stretch", on_click=_trigger_panel_run)
 
     request_params["_display_context"] = "panel"
     if submitted:
+        if bool(date_from) != bool(date_to) or bool(due_from) != bool(due_to):
+            st.error('기간을 지정하려면 시작일과 종료일을 모두 입력해 주세요. 조회하지 않았습니다.')
+            return {'action': action, 'title': action, 'final': False, 'params': request_params}
+        if any(request_params.get(lower, '') > request_params.get(upper, '') for lower, upper in
+               (('date_from', 'date_to'), ('due_date_from', 'due_date_to'))):
+            st.error('시작일이 종료일보다 늦습니다. 조회하지 않았습니다.')
+            return {'action': action, 'title': action, 'final': False, 'params': request_params}
         payload = get_expected_inbound_result(request_params) if expected else get_order_result(request_params)
         st.session_state[payload_key] = payload
         st.session_state.pop(f"{payload_key}_fresh", None)

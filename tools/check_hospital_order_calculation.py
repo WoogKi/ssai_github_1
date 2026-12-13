@@ -16,6 +16,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.services import hospital_order_calculation_service as h
 from app.ui.hospital_order_calculation_display import build_display
+from tools.check_order_ui_nlq_parity import stock_authority_fixture
 
 
 def master():
@@ -875,7 +876,7 @@ class HospitalTests(unittest.TestCase):
             return {'action': h.ACTION, 'final': True, 'data': 'fixture'}
         script = ('from app.sims.views.order_calculation_view import view_hospital_order_calculation\n'
                   "view_hospital_order_calculation({'order_date': '2026-11-16'})")
-        with patch('app.db.mssql_client.get_current_company_id', return_value=3) as company, \
+        with stock_authority_fixture(), patch('app.db.mssql_client.get_current_company_id', return_value=3) as company, \
              patch.object(h, 'group_options', return_value={'70001': 'group A', '50001': 'residual'}), \
              patch.object(h, 'get_hospital_order_calculation_result', side_effect=service), \
              patch('app.sims.views.order_calculation_view.render_product_master_filters', return_value={}):
@@ -994,7 +995,7 @@ class HospitalTests(unittest.TestCase):
             return {'action':h.ACTION,'final':True,'data':'fixture'}
         script = ('from app.sims.views.order_calculation_view import view_hospital_order_calculation\n'
                   "view_hospital_order_calculation({'order_date':'2026-11-16'})")
-        with patch('app.db.mssql_client.get_current_company_id',return_value=3), \
+        with stock_authority_fixture(), patch('app.db.mssql_client.get_current_company_id',return_value=3), \
              patch.object(h,'group_options',return_value={'70001':'group A','70002':'group B'}), \
              patch.object(h,'get_hospital_order_calculation_result',side_effect=service), \
              patch('app.sims.views.order_calculation_view.render_product_master_filters',return_value={}):
@@ -1027,7 +1028,7 @@ class HospitalTests(unittest.TestCase):
                   "view_hospital_order_calculation({'company_id':3,'order_date':'2026-11-16',"
                   "'stock_apply_cd':'70001','stock_apply_nm':'old company',"
                   "'allocation_stock_apply_codes':['70001']})")
-        with patch('app.db.mssql_client.get_current_company_id',return_value=4), \
+        with stock_authority_fixture(), patch('app.db.mssql_client.get_current_company_id',return_value=4), \
              patch.object(h,'group_options',return_value={'50001':'new residual'}), \
              patch('app.sims.views.order_calculation_view.render_product_master_filters',return_value={}):
             app = AppTest.from_string(script).run()
@@ -1049,7 +1050,7 @@ class HospitalTests(unittest.TestCase):
             return result
         script = ('from app.sims.views.order_calculation_view import view_hospital_order_calculation\n'
                   "view_hospital_order_calculation({'order_date':'2026-11-16'})")
-        with patch('app.db.mssql_client.get_current_company_id',return_value=3), \
+        with stock_authority_fixture(), patch('app.db.mssql_client.get_current_company_id',return_value=3), \
              patch.object(h,'get_current_company_id',return_value=3), \
              patch.object(h,'group_options',return_value={'70001':'group A'}), \
              patch.object(h,'get_hospital_order_calculation_result',side_effect=checked), \
@@ -1725,7 +1726,7 @@ class MasterPreflightTests(unittest.TestCase):
         frame.loc[len(frame)] = ['09999','fixture','재고','80001']
         script = ('from app.sims.views.order_calculation_view import view_hospital_order_calculation\n'
                   'view_hospital_order_calculation()')
-        with patch('app.db.mssql_client.get_current_company_id', return_value=7), \
+        with stock_authority_fixture(), patch('app.db.mssql_client.get_current_company_id', return_value=7), \
              patch.object(h, 'load_master', return_value=frame), \
              patch('app.sims.views.product_master_filters.read_df', return_value=pd.DataFrame()), \
              patch.object(h.base, 'get_order_calculation_result') as parent:

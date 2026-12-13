@@ -96,6 +96,49 @@ WHERE '''+' AND '.join(clauses)+' GROUP BY D.Rd18_Physic_Cd'
         self.assertEqual(rows['제품코드'].tolist(),['24940'])
         self.assertEqual(rows.iloc[0]['입고예정수량'],335)
 
+    def test_recent_window_retains_weekend_and_holiday_documents(self):
+        # The recent-working-day anchor is not a whitelist of document dates.
+        for lower, friday, saturday, sunday, monday, before, after in (
+            ('20261209','20261211','20261212','20261213','20261214','20261208','20261215'),
+            ('20260929','20261002','20261003','20261004','20261005','20260928','20261006'),
+        ):
+            with self.subTest(start=lower):
+                self.db.execute('DELETE FROM detail')
+                self.db.execute('DELETE FROM head')
+                anchors=(monday,friday,'20261210' if monday=='20261214' else '20260930',lower)
+                for d,q in ((before,900),(lower,10),(friday,1),(saturday,3),(sunday,60),(monday,2),(after,900)):
+                    self.add(day=d,quantity=q)
+                self.add(day=sunday,quantity=30,bonus=5,received=20,status='2')
+                self.add(day=sunday,quantity=900,status='3')
+                self.add(day=sunday,quantity=900,status='4')
+                self.add(day=sunday,quantity=900,application='50009')
+                self.add(day=sunday,quantity=900,stock='00999')
+                if monday=='20261005':
+                    self.add(day='20261001',quantity=7)  # Off-calendar holiday between lower and upper.
+                params={**request(),'policy_date':monday,'_business_dates':anchors}
+                g,(sql,binds)=self.totals(calculation.build_pending_params(params))
+                self.assertEqual(binds[1:3],[lower,monday])
+                self.assertNotIn('H.Rd17_Or_YyMmDd IN',sql)
+                self.assertEqual(g.iloc[0]['입고예정수량'],91 if monday=='20261214' else 98)
+                h,_=self.totals(calculation.build_pending_params(params,all_applications=True))
+                self.assertEqual(h.iloc[0]['입고예정수량']-g.iloc[0]['입고예정수량'],900)
+                sunday_params={**params,'policy_date':sunday,'_business_dates':(*anchors[1:],before)}
+                sunday_rows,(_,sunday_binds)=self.totals(calculation.build_pending_params(sunday_params))
+                self.assertEqual(sunday_binds[1:3],[before,sunday])
+                self.assertEqual(sunday_rows.iloc[0]['입고예정수량'],g.iloc[0]['입고예정수량']+898)
+
+    def test_weekend_posted_quantity_prevents_duplicate_recommendation(self):
+        self.add(day='20261213',quantity=60)
+        params={**request(),'policy_date':'20261214','_business_dates':('20261214','20261211','20261210','20261209')}
+        pending,_=self.totals(calculation.build_pending_params(params))
+        self.assertEqual(pending.iloc[0]['입고예정수량'],60)
+        for value,available,recommendation in ((0,16,60),(60,76,0)):
+            result=calculation.calculate_quantities(stock=Decimal(16),pending=Decimal(value),unit=Decimal(20),
+                safety_demand=Decimal('19.9332615154326197'),horizon_demand=Decimal('79.7330460617304787'))
+            self.assertEqual(result['가용예정재고'],available)
+            self.assertEqual(result['추천 발주수량'],recommendation)
+            self.assertEqual(result['실제 발주수량'],recommendation)
+
     def test_unknown_registrar_is_still_stock_on_order(self):
         self.add(staff='',quantity=7)
         self.add(staff='unmapped',quantity=8)

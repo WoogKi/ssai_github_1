@@ -284,9 +284,11 @@ def _expected_inbound_query_summary(params: dict[str, Any]) -> str:
         if len(dates) != _EXPECTED_BUSINESS_DAY_COUNT:
             raise BusinessCalendarUnavailableError("expected inbound Calendar scope is unavailable")
 
-        base_date = _display_date(params.get("_today") or dates[0])
+        lower, upper = params["_expected_inbound_order_range"]
+        base_date = _display_date(upper)
         scope_dates = ", ".join(_display_date(value) for value in sorted(dates))
-        parts = [f"기준일 {base_date}", f"오늘 포함 최근 {_EXPECTED_BUSINESS_DAY_COUNT}영업일: {scope_dates}"]
+        parts = [f"기준일 {base_date}", f"최근 {_EXPECTED_BUSINESS_DAY_COUNT}영업일: {scope_dates}",
+                 f"발주기간 {_display_date(lower)} ~ {base_date}"]
     _append_query_condition(parts, "제품", params.get("physic_cd"), params.get("physic_nm"))
     _append_query_condition(parts, "발주처", params.get("order_vendor_cd"), params.get("order_vendor_nm"))
     _append_query_condition(parts, "단가적용처", params.get("cost_apply_cd"), params.get("cost_apply_nm"))
@@ -339,11 +341,16 @@ def normalize_order_params(params: Optional[dict[str, Any]] = None, *, mode: str
             out["date_from"] = explicit_from
             out["date_to"] = explicit_to
             out["_business_dates"] = ()
+            out["_expected_inbound_order_range"] = (explicit_from, explicit_to)
             out["_business_calendar_authority"] = "not_applicable_explicit_period"
         else:
             out["date_from"] = ""
             out["date_to"] = ""
-            out["_business_dates"] = _expected_business_dates(source)
+            out["_today"] = _date_value(source.get("_today"), default=today.strftime("%Y%m%d"))
+            dates = _expected_business_dates(out)
+            out["_business_dates"] = dates
+            # Business days locate the start; ERP can post on any date in the window.
+            out["_expected_inbound_order_range"] = (min(dates), out["_today"])
             out["_business_calendar_authority"] = "ssai_common_calendar"
     out["due_date_from"] = _date_value(source.get("due_date_from"))
     out["due_date_to"] = _date_value(source.get("due_date_to"))
@@ -390,13 +397,8 @@ def _filters(params: dict[str, Any], *, mode: str) -> tuple[list[str], list[Any]
                 values.extend(allowed_statuses)
             else:
                 clauses.append("1 = 0")
-        if params.get("_expected_inbound_explicit_period"):
-            clauses.extend(("H.Rd17_Or_YyMmDd >= ?", "H.Rd17_Or_YyMmDd <= ?"))
-            values.extend((params["date_from"], params["date_to"]))
-        else:
-            business_dates = _expected_business_dates(params)
-            clauses.append(f"H.Rd17_Or_YyMmDd IN ({','.join('?' for _ in business_dates)})")
-            values.extend(business_dates)
+        clauses.extend(("H.Rd17_Or_YyMmDd >= ?", "H.Rd17_Or_YyMmDd <= ?"))
+        values.extend(params["_expected_inbound_order_range"])
         pending_codes = params.get("pending_product_code_list") or ()
         if pending_codes and len(pending_codes) <= _ORDER_PRICE_SCOPE_MAX_CODES:
             clauses.append("D.Rd18_Physic_Cd IN (" + ",".join("?" for _ in pending_codes) + ")")
@@ -715,6 +717,7 @@ ORDER BY D.Rd18_Physic_Cd"""
         "source_detail_grain": "Or_YyMmDd+OrVen_Cd+Or_Seq+Orsub_Seq",
         "business_day_count": _EXPECTED_BUSINESS_DAY_COUNT,
         "business_calendar_authority": qparams.get("_business_calendar_authority", "ssai_common_calendar"),
+        "expected_inbound_order_range": qparams["_expected_inbound_order_range"],
         "stock_scope": stock_scope,
         "include_blank_stock_cd": include_blank,
         "blank_stock_location_included_rows": 0,
@@ -800,6 +803,7 @@ def _result(params: Optional[dict[str, Any]], *, mode: str, title: str) -> dict[
         "business_calendar_authority": qparams.get("_business_calendar_authority", "not_applicable") if mode == "expected" else "not_applicable",
         "business_day_count": _EXPECTED_BUSINESS_DAY_COUNT if mode == "expected" and not qparams.get("_expected_inbound_explicit_period") else 0,
         "business_dates": tuple(qparams.get("_business_dates") or ()) if mode == "expected" else (),
+        "expected_inbound_order_range": qparams.get("_expected_inbound_order_range") if mode == "expected" else None,
         "expected_inbound_period_kind": "explicit_order_period" if qparams.get("_expected_inbound_explicit_period") else "recent_business_days",
         "query_summary": query_summary,
         "condition": query_summary,

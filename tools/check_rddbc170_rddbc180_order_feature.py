@@ -542,7 +542,7 @@ def main() -> int:
         failures.append("expected-inbound business-day provenance is not four dates")
     if expected.get("meta", {}).get("business_calendar_authority") != "ssai_common_calendar":
         failures.append("expected-inbound does not identify the SSAI Calendar authority")
-    expected_scope = "기준일 2026-09-07 / 오늘 포함 최근 4영업일: 2026-09-02, 2026-09-03, 2026-09-04, 2026-09-07"
+    expected_scope = "기준일 2026-09-07 / 최근 4영업일: 2026-09-02, 2026-09-03, 2026-09-04, 2026-09-07 / 발주기간 2026-09-02 ~ 2026-09-07"
     expected_meta = expected.get("meta", {})
     if expected_meta.get("business_dates") != business_dates:
         failures.append(f"expected-inbound business-date provenance changed: {expected_meta}")
@@ -755,10 +755,10 @@ def main() -> int:
     forbidden = ("DISTINCT", "GROUP BY", "ROW_NUMBER(", "RD17_IO_GU <> '190'", "GREATEST(", "ABS(")
     if any(token in order_sql.upper() for token in forbidden):
         failures.append("grain/filter/clamp contract violated")
-    if "D.Rd18_Or_Di IN ('1', '2')" not in expected_sql or "H.Rd17_Or_YyMmDd IN (?,?,?,?)" not in expected_sql:
+    if any(fragment not in expected_sql for fragment in ("D.Rd18_Or_Di IN ('1', '2')", "H.Rd17_Or_YyMmDd >= ?", "H.Rd17_Or_YyMmDd <= ?")):
         failures.append("expected-inbound status/business-day filter missing")
-    if captured and list(captured[1][1][1:5]) != list(business_dates):
-        failures.append("expected-inbound SQL did not bind the SSAI Calendar date set")
+    if captured and list(captured[1][1][1:3]) != [min(business_dates), "20260907"]:
+        failures.append("expected-inbound SQL did not bind the SSAI Calendar date bounds")
     expected_where = expected_sql.rsplit("WHERE", 1)[-1]
     if "Rd17_Put_YyMmDd" in expected_where:
         failures.append("due date controls expected-inbound membership")
@@ -804,20 +804,20 @@ def main() -> int:
         failures.append(f"expected-inbound query-error boundary failed: {error_payload}")
 
     calendar_cases = {
-        "weekday": ("20260907", "20260904", "20260903", "20260902"),
-        "holiday": ("20260915", "20260911", "20260910", "20260909"),
-        "substitute_holiday": ("20261002", "20260930", "20260929", "20260928"),
-        "weekend": ("20260911", "20260910", "20260909", "20260908"),
+        "weekday": ("20260907", ("20260907", "20260904", "20260903", "20260902")),
+        "holiday": ("20260914", ("20260911", "20260910", "20260909", "20260908")),
+        "substitute_holiday": ("20261001", ("20260930", "20260929", "20260928", "20260925")),
+        "weekend": ("20260913", ("20260911", "20260910", "20260909", "20260908")),
     }
-    for label, dates in calendar_cases.items():
+    for label, (anchor, dates) in calendar_cases.items():
         local_calls: list[tuple[str, list[object]]] = []
         def local_select(sql: str, params) -> pd.DataFrame:
             local_calls.append((sql, list(params)))
             return _fixture().iloc[:1].copy()
         with patch.object(service, "recent_business_days", return_value=RecentBusinessDaysResult(status="ready", dates=dates)), patch.object(service, "execute_bound_select", side_effect=local_select):
-            service.get_order_df({"_today": "20260907"}, mode="expected")
-        if len(local_calls) != 1 or list(local_calls[0][1][:4]) != list(dates) or "dbo.WB_Holiday" in local_calls[0][0]:
-            failures.append(f"{label} calendar dates were not bound once into ERP SQL")
+            service.get_order_df({"_today": anchor}, mode="expected")
+        if len(local_calls) != 1 or list(local_calls[0][1][:2]) != [min(dates), anchor] or "dbo.WB_Holiday" in local_calls[0][0]:
+            failures.append(f"{label} calendar bounds were not bound once into ERP SQL")
 
     unavailable_calls: list[tuple[str, list[object]]] = []
     with patch.object(service, "recent_business_days", return_value=RecentBusinessDaysResult(status="unavailable", reason_code="calendar_year_not_loaded")), patch.object(service, "execute_bound_select", side_effect=lambda sql, params: unavailable_calls.append((sql, list(params)))):

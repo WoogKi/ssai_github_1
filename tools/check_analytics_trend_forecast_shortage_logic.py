@@ -503,7 +503,7 @@ def test_expected_inbound_sql_projection_contract() -> None:
 
     def fake_execute(sql: str, values: list[object]) -> pd.DataFrame:
         captured.append({"sql": sql, "values": values})
-        if values[-2:] == ["00009", "00009"] and len(values) == 7:
+        if values[-2:] == ["00009", "00009"] and len(values) == 5:
             return pd.DataFrame(columns=["제품코드", "입고예정수량", "_공백재고위치행수"])
         return pd.DataFrame({
             "제품코드": ["07886"],
@@ -545,7 +545,7 @@ def test_expected_inbound_sql_projection_contract() -> None:
     _assert("IN ('1', '2')" in full_sql, "expected inbound status scope changed")
     _assert("dbo.WB_Holiday" not in full_sql, "ERP holiday-table dependency returned")
     _assert(full_values[:3] == ["00001", "00008", "00009"], "saved remark-location scope changed")
-    _assert(full_values[3:7] == ["20260908", "20260907", "20260904", "20260903"], "business-date binding changed")
+    _assert(full_values[3:5] == ["20260903", "20260908"], "recent business window boundaries changed")
     _assert("ABS(" not in full_sql.upper() and "CLIP" not in full_sql.upper(), "quantity clamp/absolute conversion added")
     _assert(full_values[-3:] == ["00001", "00008", "00009"], "leading-zero stock scope changed")
     _assert(full_result.loc[0, "제품코드"] == "07886", "blank-stock fixture product changed")

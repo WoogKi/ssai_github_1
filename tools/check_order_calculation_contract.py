@@ -17,6 +17,7 @@ from app.services.order_calculation_service import (
 from app.services.business_calendar_service import next_business_day_on_or_after
 from app.services.ssai_business_calendar_repository import CalendarAuthorityRead
 from app.ui.order_calculation_editor import apply_actual_edits
+from tools.check_order_ui_nlq_parity import stock_authority_fixture
 
 
 def test_horizon():
@@ -631,7 +632,7 @@ def test_panel_submission():
     def query(params, **kwargs):
         calls.append(params)
         return {"action": "발주 계산", "final": True}
-    with patch("app.sims.views.order_calculation_view.render_product_master_filters", return_value={}), \
+    with stock_authority_fixture(), patch("app.sims.views.order_calculation_view.render_product_master_filters", return_value={}), \
          patch("app.sims.views.order_calculation_view.get_order_calculation_result", side_effect=query):
         app = AppTest.from_string(script).run()
         assert not app.exception and not calls
@@ -654,7 +655,7 @@ def test_panel_nlq_order_staff_parity():
 
     script = "from app.sims.views.order_calculation_view import view_order_calculation\nview_order_calculation()"
     calls = []
-    with patch("app.sims.views.order_calculation_view.render_product_master_filters", return_value={}), \
+    with stock_authority_fixture(), patch("app.sims.views.order_calculation_view.render_product_master_filters", return_value={}), \
          patch("app.sims.views.order_calculation_view.get_order_calculation_result",
                side_effect=lambda params, **kwargs: calls.append(params) or {"action": "발주 계산", "final": True}):
         app = AppTest.from_string(script).run()
@@ -1502,7 +1503,7 @@ if __name__ == "__main__":
             return sources
         script = ('from app.sims.views.order_calculation_view import view_order_calculation\n'
                   "view_order_calculation({'order_date': '2026-09-14'})")
-        with patch('app.db.mssql_client.get_current_company_id', return_value=7), \
+        with stock_authority_fixture(), patch('app.db.mssql_client.get_current_company_id', return_value=7), \
              patch('app.services.order_calculation_service.get_current_company_id', return_value=7), \
              patch('app.services.erp_table_query_service.query_scope', return_value={'company_id':7,'user_id':'fixture','epoch':1}), \
              patch('app.sims.views.order_calculation_view.load_sources', side_effect=loader), \

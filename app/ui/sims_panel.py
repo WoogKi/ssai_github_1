@@ -18,7 +18,7 @@ import datetime as dt
 import streamlit as st
 import pandas as pd
 from app.ui.sims_table_display import log_sims_display_fields, log_sims_table_mode, log_sims_table_render
-from app.services.query_result_status import query_result_status, tableless_user_message
+from app.services.query_result_status import query_result_status, tableless_user_message, without_result_table
 
 log = logging.getLogger("ssai")
 
@@ -3566,10 +3566,11 @@ def _render_payload(payload: Dict[str, Any], action: str, *, submission_id: str 
         # 0건 조회도 채팅창에 안내 메시지를 1회 올린다.
         # 표가 없다고 skip되면 사용자는 조회가 실행됐는지 알 수 없다.
         try:
-            meta = dict(payload.get("meta") or {})
             no_data_msg = tableless_user_message(payload, action)
-
-            empty_payload = dict(payload)
+            empty_payload = without_result_table(payload)
+            meta = empty_payload['meta']
+            if (isinstance(df_full, pd.DataFrame) or isinstance(df_disp, pd.DataFrame)) and query_result_status(meta) in {'', 'success'}:
+                meta['result_status'] = 'no_data'
             empty_payload.update(
                 {
                     "final": True,

@@ -258,8 +258,13 @@ def _render_stock_multiselect(
     label: str = "재고위치",
     default_codes: Optional[list[str]] = None,
     gcode: str = _STOCK_GCODE,
+    *,
+    options: list[tuple[str, str, str]] | None = None,
+    all_help: str = "선택하지 않거나 '전체'만 선택하면 전체 조회입니다. 여러 재고위치를 동시에 선택할 수 있습니다.",
+    placeholder: str = '재고위치 선택',
 ) -> Dict[str, Any]:
-    options = _load_stock_code_options(gcode=gcode)
+    if options is None:
+        options = _load_stock_code_options(gcode=gcode)
 
     label_to_code = {label_: code for label_, code, _ in options}
     label_to_name = {label_: name for label_, _, name in options}
@@ -273,7 +278,8 @@ def _render_stock_multiselect(
         options=[label_ for label_, _, _ in options],
         default=default_labels,
         key=f"{prefix}_stock_labels",
-        help="선택하지 않거나 '전체'만 선택하면 전체 조회입니다. 여러 재고위치를 동시에 선택할 수 있습니다.",
+        help=all_help,
+        placeholder=placeholder,
     )
 
     picked_all = ("전체" in selected_labels) or (len(selected_labels) == 0)

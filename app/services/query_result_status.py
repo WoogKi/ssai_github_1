@@ -61,6 +61,37 @@ def is_guidance_status(meta: Mapping[str, Any] | None) -> bool:
     return query_result_status(meta) in _GUIDANCE_STATUSES
 
 
+def is_tableless_result(payload: Mapping[str, Any], meta: Mapping[str, Any]) -> bool:
+    kind = str(payload.get('type') or '').strip().lower()
+    status = query_result_status(meta)
+    if kind in {'text', 'message'} or status in _NO_DATA_STATUSES:
+        return True
+    # Older hospital history reused notice metadata for a real parent review
+    # table. No allocation in that case is not the same as no result table.
+    if kind == 'table' and status == 'success' and meta.get('hospital_parent_only'):
+        return False
+    return bool(meta.get('tableless_result'))
+
+
+def without_result_table(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Detach only the new message from table, download and edit state."""
+    result = dict(payload)
+    meta = dict(result.get('meta') or {})
+    keys = ('table_key', 'download_table_key', '_panel_table_key', 'df', 'df_display', 'df_full', 'export_df',
+            'download_df', 'records', 'columns', 'download_columns', 'order_vendor_recalculation_token',
+            'erp_order_export_target', 'full_source_ready', 'full_source_verified')
+    for key in keys:
+        result.pop(key, None)
+        meta.pop(key, None)
+    if not meta.get('current_table_followup'):
+        result.pop('source_table_key', None)
+        meta.pop('source_table_key', None)
+    meta.update(tableless_result=True, row_count=0, row_count_total=0, display_row_count=0,
+                download_row_count=0, column_count=0, download_column_count=0)
+    result['meta'] = meta
+    return result
+
+
 def _input_required_default(action: str) -> str:
     action_text = str(action or "").strip()
     if "현재고" in action_text:

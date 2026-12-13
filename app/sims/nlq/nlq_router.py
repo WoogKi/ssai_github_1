@@ -7248,6 +7248,18 @@ def _try_handle_io_nlq(
         # Never run a scoped plan through the generic service/view retry path.
         owned = _registered_detail_request(txt, session_state, room)
         return _run_registered_detail(owned, room, session_state) if owned else False
+    if action == '발주조회' and params.pop('_outstanding_period_required', False):
+        message = '미입고 조회의 발주기간을 지정해 주세요. 예: 지난달 미입고현황. 기간을 지정하지 않아 조회하지 않았습니다.'
+        push_sims_result_to_chat({
+            'final': True, 'type': 'text', 'title': '미입고 조회기간 확인', 'action': action,
+            'params': params, 'data': message, 'message': message,
+            'meta': {'nlq': True, 'nlq_query': txt, 'result_status': 'input_required',
+                     'service_call_skipped': True, 'source_call_count': 0, '_force_push': True,
+                     '_nlq_nonce': str(uuid.uuid4())},
+        }, action)
+        _trace('finish', trace_action=action, trace_params=params, result_status='input_required',
+               rows=0, source_stage='missing_order_period', source_call_count=0)
+        return True
     unsupported_conditions = params.pop("_unsupported_order_conditions", []) if action == "발주조회" else []
     if params.pop("_unsupported_period_role", False):
         unsupported_conditions.append("날짜 역할 또는 기간 범위")

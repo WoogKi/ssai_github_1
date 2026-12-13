@@ -516,8 +516,9 @@ def _without_relative_periods(text: str) -> str:
 
 
 _ABS_YEAR = r"[0-9]{4}"
+_KR_SHORT_DAY = r"\d{1,2}\s*월\s*\d{1,2}\s*일"
 _ABS_MONTH = rf"(?:{_ABS_YEAR}(?:{_SEPARATED_PART}|{_KR_MONTH}|\s*\d{{1,2}}\s*월|\d{{2}})|\d{{1,2}}\s*월)"
-_ABS_DAY = rf"{_ABS_YEAR}(?:{_SEPARATED_PART * 2}|{_KR_MONTH + _KR_DAY}|\d{{4}})"
+_ABS_DAY = rf"(?:{_ABS_YEAR}(?:{_SEPARATED_PART * 2}|{_KR_MONTH + _KR_DAY}|\d{{4}})|{_KR_SHORT_DAY})"
 _ABS_POINT = rf"(?:{_ABS_DAY}|{_ABS_MONTH}|{_SQL_YEAR}(?:\s*년)?)"
 NLQ_PERIOD_CLAUSE = (
     rf"(?:(?P<first>{_ABS_POINT})(?:\s*(?:~|-|부터|에서|to)\s*(?P<last>{_ABS_POINT})(?:\s*까지)?"
@@ -536,7 +537,9 @@ def _calendar_endpoint(token: str, today: date):
     """Return grain and inclusive bounds of one lexically validated endpoint."""
     parts = [int(p) for p in re.findall(r"\d+", token)]
     if re.fullmatch(_ABS_DAY, token):
-        if len(parts) == 1:
+        if re.fullmatch(_KR_SHORT_DAY, token):
+            value = date(today.year, *parts)
+        elif len(parts) == 1:
             value = _date_from_yyyymmdd(token)
             if value is None:
                 raise ValueError("유효하지 않은 날짜입니다.")
@@ -639,10 +642,23 @@ def extract_nlq_natural_period(
                 start, end = resolve_nlq_period_clause(span, today=current_day)
                 grain = _calendar_endpoint(span["first"].strip(), current_day)[0]
             except ValueError:
+                if any(re.fullmatch(_KR_SHORT_DAY, span[name] or '') for name in ('first', 'last')):
+                    return {'_unsupported_period_role': True}
                 continue  # Legacy detail validation reports malformed/reversed ranges.
             if grain != "day":
                 return {"month_from": start[:6], "month_to": end[:6], _NLQ_PERIOD_KIND_KEY: "explicit_period"}
             return {"date_from": start, "date_to": end, _NLQ_PERIOD_KIND_KEY: "explicit_period"}
+
+    short_days = [span for span in spans if re.fullmatch(_KR_SHORT_DAY, span['first'] or '')]
+    if short_days:
+        try:
+            start, _ = resolve_nlq_period_clause(short_days[0], today=current_day)
+            _, end = resolve_nlq_period_clause(short_days[-1], today=current_day)
+            if start > end:
+                raise ValueError('Reversed date bounds')
+        except ValueError:
+            return {'_unsupported_period_role': True}
+        return {'date_from': start, 'date_to': end, _NLQ_PERIOD_KIND_KEY: 'explicit_period'}
 
     # A user-written absolute date range must win over list-detail defaults.
     # Keep the open-ended candidate for a single date such as "20260101 이후",
@@ -753,6 +769,9 @@ def _classify_parsed_period(params: Dict[str, Any]) -> str:
 def strip_nlq_period_expressions(text: str) -> str:
     """Remove period syntax before extracting an unlabeled business entity."""
     out = _without_relative_periods(str(text or ""))
+    for span in reversed(list(iter_nlq_period_clauses(out))):
+        if any(re.fullmatch(_KR_SHORT_DAY, span[name] or '') for name in ('first', 'last')):
+            out = out[:span.start()] + ' ' + out[span.end():]
     compact_date = _valid_compact_date_range(out)
     if compact_date:
         out = out[:compact_date.start()] + " " + out[compact_date.end():]
@@ -791,7 +810,7 @@ def strip_nlq_period_tokens_for_entity_residual(text: str) -> str:
         if match["first"]:
             try:
                 # Do not consume malformed/reversed ranges before the residual guard.
-                resolve_nlq_period_clause(match, today=date.max)
+                resolve_nlq_period_clause(match, today=date(9996, 12, 31))
             except (ValueError, OverflowError):
                 continue
         text = text[:match.start()] + " " + text[match.end():]
@@ -3247,10 +3266,13 @@ def extract_params(text: str, *, today: date | None = None) -> Dict[str, Any]:
     params: Dict[str, Any] = {}
 
     period_text = _period_search_text(text)
-    params.update(_extract_date_range(period_text))
-    params.update({k: v for k, v in _extract_month_range(period_text).items() if k not in params})
+    spans = list(iter_nlq_period_clauses(period_text))
+    has_short_day = any(re.fullmatch(_KR_SHORT_DAY, m[name] or '') for m in spans for name in ('first', 'last'))
+    if not has_short_day:
+        params.update(_extract_date_range(period_text))
+        params.update({k: v for k, v in _extract_month_range(period_text).items() if k not in params})
     parsed_period_kind = _classify_parsed_period(params)
-    if not parsed_period_kind or any(m["last"] or m["open"] for m in iter_nlq_period_clauses(period_text)):
+    if not parsed_period_kind or any(m["last"] or m["open"] for m in spans):
         params.update(_extract_natural_period(text, today=today))
     else:
         params[_NLQ_PERIOD_KIND_KEY] = parsed_period_kind

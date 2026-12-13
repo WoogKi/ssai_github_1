@@ -8013,75 +8013,35 @@ def _push_panel_result_to_current_chat(
         return False
 
     action = str(
-        (stored_payload or {}).get("action")
-        or ss.get("__sims_last_table_action")
-        or ss.get("__sims_current_table_source_action")
+        stored_payload.get("action")
         or selected_for_render.get("action")
         or "SSAI 조회"
     ).strip()
 
-    table_key = str(
-        ((stored_payload or {}).get("meta") or {}).get("table_key")
-        or ss.get("__sims_last_table_key")
-        or ss.get("__sims_current_table_source_key")
-        or ""
-    ).strip()
+    from app.services.query_result_status import is_tableless_result, query_result_status, without_result_table
+
     meta_for_sig = (stored_payload or {}).get("meta") if isinstance((stored_payload or {}).get("meta"), dict) else {}
+    table_key = str(meta_for_sig.get('table_key') or stored_payload.get('table_key') or '').strip()
     panel_source_sig = str(
         (meta_for_sig or {}).get("_panel_source_sig")
         or f"{run_seq or ss.get('__sims_run_seq') or 0}::{str((selected_for_render or {}).get('category') or '').strip()}::{action}"
     ).strip()
 
-    df_full = None
-    df_display = None
+    # A new panel submission owns its payload, not the Current Table cursor.
+    df_full = stored_payload.get('df')
+    df_display = stored_payload.get('df_display')
+    tableless = is_tableless_result(stored_payload, meta_for_sig) or (
+        isinstance(df_full, pd.DataFrame) and df_full.empty
+    )
 
-    if isinstance(stored_payload, dict):
-        cand_full = stored_payload.get("df")
-        cand_display = stored_payload.get("df_display")
-
-        if isinstance(cand_full, pd.DataFrame) and not cand_full.empty:
-            df_full = cand_full
-
-        if isinstance(cand_display, pd.DataFrame) and not cand_display.empty:
-            df_display = cand_display
-
-    # fallback: table store에서 복구
-    if not isinstance(df_full, pd.DataFrame) or df_full.empty:
-        try:
-            if table_key:
-                for store_name in ("__sims_export_tables_by_key", "sims_export_tables"):
-                    store = ss.get(store_name)
-                    if isinstance(store, dict):
-                        cand = store.get(table_key)
-                        if isinstance(cand, pd.DataFrame) and not cand.empty:
-                            df_full = cand
-                            break
-
-                store = ss.get("sims_tables")
-                if isinstance(store, dict):
-                    cand = store.get(table_key)
-                    if isinstance(cand, pd.DataFrame) and not cand.empty:
-                        df_display = cand
-        except Exception:
-            log.exception("[chat.panel.push] table store lookup failed")
-
-    if not isinstance(df_full, pd.DataFrame) or df_full.empty:
-        try:
-            df_full, table_key2 = _current_table_get_latest_df()
-            if not table_key:
-                table_key = table_key2
-        except Exception:
-            log.exception("[chat.panel.push] current table lookup failed")
-            df_full = None
-
-    if not isinstance(df_full, pd.DataFrame) or df_full.empty:
+    if tableless or not isinstance(df_full, pd.DataFrame):
         # 0건 조회/안내성 결과는 df가 없어도 text payload로 채팅창에 올린다.
-        if isinstance(stored_payload, dict) and str(stored_payload.get("type") or "").strip().lower() in {"text", "message"}:
+        if tableless:
             try:
                 from app.ui.chat_middleware import push_sims_result_to_chat
 
                 message = str(
-                    stored_payload.get("data")
+                    (stored_payload.get('data') if isinstance(stored_payload.get('data'), str) else stored_payload.get('message'))
                     or (stored_payload.get("meta") or {}).get("message")
                     or "해당 조회조건의 자료가 없습니다."
                 ).strip()
@@ -8089,9 +8049,10 @@ def _push_panel_result_to_current_chat(
                 if not message:
                     message = "해당 조회조건의 자료가 없습니다."
 
-                payload = dict(stored_payload)
+                payload = without_result_table(stored_payload)
                 meta = dict(payload.get("meta") or {})
-                from app.services.query_result_status import query_result_status
+                if isinstance(df_full, pd.DataFrame) and df_full.empty and query_result_status(meta) in {'', 'success'}:
+                    meta['result_status'] = 'no_data'
                 # Panel bridge idempotency is owned by _panel_source_sig.  A
                 # force nonce would turn the same rerun payload into a new
                 # assistant message and bypass chat-level duplicate checks.
@@ -8127,6 +8088,8 @@ def _push_panel_result_to_current_chat(
                         "title": payload.get("title") or f"📋 조회 결과 — {action}",
                         "action": action,
                         "data": message,
+                        "message": message,
+                        "content": message,
                         "meta": meta,
                     }
                 )
@@ -8177,6 +8140,8 @@ def _push_panel_result_to_current_chat(
 
 
     from app.ui.chat_middleware import _limit_chat_display_df
+    if not table_key:
+        table_key = f'sims_{uuid.uuid4().hex[:8]}'
     display_source = df_display if isinstance(df_display, pd.DataFrame) and not df_display.empty else df_full
     df_display = _limit_chat_display_df(display_source)
 

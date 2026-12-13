@@ -12,6 +12,7 @@ from streamlit.testing.v1 import AppTest
 from app.services import hospital_order_calculation_service as h
 from tools import check_hospital_order_calculation as hospital_fixture
 from tools import check_order_pending_staff as pending_fixture
+from tools.check_order_ui_nlq_parity import stock_authority_fixture
 
 
 class HospitalPending(TestCase):
@@ -125,6 +126,7 @@ class HospitalPending(TestCase):
         self.stack.enter_context(patch('app.db.mssql_client.get_current_company_id',return_value=3))
         self.stack.enter_context(patch.object(h,'group_options',return_value={'50001':'group'}))
         self.stack.enter_context(patch.object(view,'render_product_master_filters',return_value={}))
+        self.stack.enter_context(stock_authority_fixture())
         self.stack.enter_context(patch.object(h.base,'load_sources',side_effect=backend))
         self.stack.enter_context(patch.object(view,'load_sources',side_effect=backend))
         self.stack.enter_context(patch.object(h,'get_hospital_order_calculation_result',side_effect=service))

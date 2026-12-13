@@ -28,18 +28,27 @@ def _values(value: Any) -> list[str]:
     ]
 
 
-def extract_order_stock_terms(text: str) -> tuple[list[str], list[str]] | None:
-    """Read the location label without consuming another order filter or action."""
+def _stock_term_span(text: str):
     match = re.search(r"재고위치(?:코드|명)?\s*[:=]?\s*(.*)", text)
     if not match:
         return None
     raw = re.split(
-        r"\s+(?=(?:제품(?:코드|명)?|품목(?:코드|명)?|제조사|제약사|발주처|대표매입처|매입처|거래처|"
-        r"단가적용처|재고적용처|발주담당자|발주\s*(?:조회|계산|내역|현황)|"
+        r"\s+(?=(?:제품(?:코드|명|키워드|그룹명?|구분명?|분류명?)?|품목(?:코드|명)?|보험코드|바코드|"
+        r"(?:제조사|제약사|발주처|대표매입처|매입처|거래처|단가적용처|재고적용처|예상매출처|실납처)(?:코드|명)?|"
+        r"발주담당자|제약담당자|발주일자|납기일자|발주상태(?:코드)?|발주\s*(?:조회|계산|내역|현황)|"
         r"안전\s*재고(?:일수)?|적정\s*재고(?:일수)?|(?:결제|결재|마감)\s*일(?:자)?|"
-        r"입고\s*예정|조회|검색|보여줘|오늘|어제|이번|지난)\b)",
+        r"출고빈도등급|품목손익등급|품목기여등급|입고\s*예정(?:조회|자료)?|미입고(?:조회|현황)?|조회(?:구분|조건)?|검색|보여줘|오늘|어제|이번|지난)\b)",
         match.group(1), maxsplit=1,
-    )[0].strip()
+    )[0]
+    return match.start(), match.start(1) + len(raw), raw.strip()
+
+
+def extract_order_stock_terms(text: str) -> tuple[list[str], list[str]] | None:
+    """Read the location label without consuming another order filter or action."""
+    span = _stock_term_span(text)
+    if span is None:
+        return None
+    raw = span[2]
     parts = re.split(r"\s*[,/+]\s*|(?<=\S)[와과]\s+|\s+[와과]\s*", raw)
     if not parts or any(not part.strip() for part in parts):
         return [], []
@@ -51,6 +60,13 @@ def extract_order_stock_terms(text: str) -> tuple[list[str], list[str]] | None:
         else:
             names.append(value)
     return list(dict.fromkeys(codes)), list(dict.fromkeys(names))
+
+
+def consume_order_stock_terms(text: str, params: Mapping[str, Any]) -> str:
+    span = _stock_term_span(text)
+    if span and extract_order_stock_terms(text) == (params.get('stock_cd_list', []), params.get('stock_nm_list', [])):
+        return text[:span[0]] + ' ' + text[span[1]:]
+    return text
 
 
 def resolve_order_stock_scope(
@@ -68,6 +84,8 @@ def resolve_order_stock_scope(
     ))
     if out.get("_order_stock_terms_invalid"):
         return out, "location_unresolved", []
+    if names == ['전체'] and not codes:
+        names = []  # Order "all" means the saved company scope, never all ERP locations.
     if not codes and not names:
         selected = list(dict.fromkeys(_values(default_codes)))
         if not selected:

@@ -649,6 +649,7 @@ def _no_allocations(q, parent_payload, parent_sources, references, parent_rows, 
     parent_meta = parent_payload['meta']
     result['type'] = 'table' if parent_rows else 'text'
     result['meta'].update(result_status='success' if parent_rows else 'no_data',
+                          tableless_result=not bool(parent_rows),
                           hospital_parent_only=bool(parent_rows),
                           hospital_order_calculation=bool(parent_rows),
                           parent_review_count=review, parent_product_count=len(parent_rows),

@@ -80,9 +80,9 @@ def main() -> int:
     assert recent["_expected_inbound_explicit_period"] is False
     assert recent["_business_dates"] == inbound_fixture["_business_dates"]
     recent_clauses, recent_values = _filters(recent, mode="expected")
-    assert any("Rd17_Or_YyMmDd IN" in clause for clause in recent_clauses)
-    assert not any("Rd17_Or_YyMmDd >=" in clause for clause in recent_clauses)
-    assert all(day in recent_values for day in inbound_fixture["_business_dates"])
+    assert "H.Rd17_Or_YyMmDd >= ?" in recent_clauses and "H.Rd17_Or_YyMmDd <= ?" in recent_clauses
+    assert recent_values[:2] == ["20260915", "20260919"]
+    assert "20260301" not in recent_values
     shortage_params = {
         **inbound_fixture, "month_from": "202603", "month_to": "202609",
         "policy_date": "20260919", "_expected_inbound_auto_period": True,

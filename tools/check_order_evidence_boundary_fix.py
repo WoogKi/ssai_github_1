@@ -157,7 +157,7 @@ def test_source_scope_and_facts() -> None:
     pending_sql, pending_binds = pending_calls[0]
     assert "D.Rd18_Quantity + D.Rd18_Oquantity - D.Rd18_In_Quantity" in pending_sql
     assert "D.Rd18_Or_Di IN ('1', '2')" in pending_sql
-    assert all(day in pending_binds for day in base["_business_dates"])
+    assert pending_binds[1:3] == ("20261001", "20261006")
     assert "D.Rd18_Stock_Apply_Cd = ?" in pending_sql
     unit_calls = []
     def unit_select(sql, values):
