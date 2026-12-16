@@ -355,6 +355,9 @@ def revision_pin(watermark: str | None) -> tuple[str, str] | None:
 
 def record_snapshot_approval(cursor, key, manifest_id, generation, checksum, watermark,
                              proof, actor, reason):
+    if str(watermark or "").startswith("profile-replay-v1:"):
+        from app.services.monthly_close_profile_replay import record_approval
+        return record_approval(cursor, key, manifest_id, generation, checksum, watermark, proof)
     if str(watermark or '').startswith('monthly-close-v1:'):
         from app.services.sql_server_monthly_close_repository import record_approval
         return record_approval(cursor,key,manifest_id,generation,checksum,watermark,proof,actor,reason)
@@ -390,6 +393,9 @@ def record_snapshot_approval(cursor, key, manifest_id, generation, checksum, wat
 
 
 def verify_snapshot_dependency(cursor, key, manifest_id, generation, checksum, watermark):
+    if str(watermark or "").startswith("profile-replay-v1:"):
+        from app.services.monthly_close_profile_replay import verify_dependency
+        return verify_dependency(cursor, key, manifest_id, generation, checksum, watermark)
     if str(watermark or '').startswith('monthly-close-v1:'):
         from app.services.sql_server_monthly_close_repository import verify_dependency
         return verify_dependency(cursor,key,manifest_id,generation,checksum,watermark)

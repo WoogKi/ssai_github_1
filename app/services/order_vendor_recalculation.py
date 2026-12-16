@@ -45,17 +45,18 @@ def bind_table(meta, provenance):
         entry.setdefault('table_key', provenance['table_key'])
 
 
-def session_token(meta):
+def session_token(meta, *, state=None, owner=None):
     import streamlit as st
+    state = st.session_state if state is None else state
     if meta.get(TOKEN):
-        bound = st.session_state.get(CACHE, {}).get(meta[TOKEN], {}).get('table_key')
+        bound = state.get(CACHE, {}).get(meta[TOKEN], {}).get('table_key')
         if bound and bound != meta.get('table_key'):
             return None
         return meta[TOKEN]
     key = meta.get('table_key')
     if key and meta.get(SCOPE):
-        owner = _owner()
-        for token, entry in st.session_state.get(CACHE, {}).items():
+        owner = _owner() if owner is None else owner
+        for token, entry in state.get(CACHE, {}).items():
             if (entry.get('table_key') == key and entry['owner'] == owner and
                     entry['query_scope'] == meta[SCOPE] and time.monotonic() - entry['created'] <= 1200):
                 return token
@@ -121,13 +122,16 @@ def remember(payload, sources, *, allocations=None, selected=(), references=None
         st.session_state[LATEST] = token
 
 
-def erp_export_source(meta):
+def erp_export_source(meta, *, state=None, owner=None):
     """Use only the current authorized calculation, not restored historical bytes."""
     import streamlit as st
     from app.services.business_calendar_service import kst_today
-    token = session_token(meta)
-    entry = st.session_state.get(CACHE, {}).get(token)
-    if (not token or token != st.session_state.get(LATEST) or not entry or entry['owner'] != _owner()
+    state = st.session_state if state is None else state
+    owner = _owner() if owner is None else owner
+    token = session_token(meta, state=state, owner=owner)
+    entry = state.get(CACHE, {}).get(token)
+    if (not meta.get('table_key') or meta['table_key'] != state.get('__sims_current_table_source_key')
+            or not token or token != state.get(LATEST) or not entry or entry['owner'] != owner
             or not meta.get(SCOPE) or entry['query_scope'] != meta[SCOPE]
             or not entry.get('table_key') or entry['table_key'] != meta.get('table_key')):
         raise ValueError('이전 발주 계산 자료입니다. 일반 조회자료는 보존되며, ERP 등록용 파일은 다시 계산한 뒤 준비하세요.')
@@ -234,6 +238,8 @@ def recalculate(frame, meta, basis, *, confirmed_edits=False):
     from app.services import order_calculation_service as base
     from app.services import hospital_order_calculation_service as hospital
     from app.services.erp_table_query_service import query_scope
+    if meta.get('hospital_manual_only'):
+        raise ValueError('기본 적용처 수동입력 표의 발주처를 변경하려면 새로 계산하세요.')
     if basis not in ('대표매입처', '제품등록 발주처'):
         raise ValueError('발주처 적용기준을 확인하세요.')
     if not isinstance(meta.get(SCOPE), dict) or not meta[SCOPE]:
@@ -303,7 +309,8 @@ def recalculate(frame, meta, basis, *, confirmed_edits=False):
         source_calls = len(measurement['queries'])
         allocation_sources = data
         updated = hospital.allocate(updated, company=int(scope['company_id']), selected=entry['selected'],
-                                    price_book=data.get('price_book'),
+                                    price_book=data.get('price_book'), manual_defaults=data.get('manual_defaults', False),
+                                    manual_price_book=sources.get('price_book'),
                                     **{k: data[k] for k in ('master', 'sales', 'orders', 'contracts')})
         updated.attrs[hospital.REFERENCE_ATTR] = result['df'].to_dict('records')
         updated.attrs[hospital.ORIGINAL_ATTR] = updated.to_dict('records')

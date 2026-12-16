@@ -88,6 +88,8 @@ def _order_table_display_config(source: pd.DataFrame, *, editing: bool, business
         ).astype("string")
         formatted.add(forecast_column)
     config = {}
+    dates = original['발주일자'].dropna() if '발주일자' in original else ()
+    reference = next(iter(dates), None)
     for column in view.columns:
         numeric = is_sims_numeric_display_col(source, column) or column in INTERNAL_NUMERIC_COLUMNS or column in PERCENT_COLUMNS or column in ('월 기준 예상수량', '안전재고 기준수량', '발주단위')
         if boolean_column(source[column]):
@@ -107,13 +109,14 @@ def _order_table_display_config(source: pd.DataFrame, *, editing: bool, business
         if column == '조달주의' and risk_rows:
             view[column] = [' / '.join(filter(None, (explanation(value) if isinstance(value, str) else '', reason)))
                             for value, (_, _, reason) in zip(source[column], risk_rows)]
-        width = _ORDER_VIEW_WIDTHS.get(column, _infer_width_px(view, column))
+        width = _ORDER_VIEW_WIDTHS.get(column)
+        if width is None:
+            width = _infer_width_px(view, column)
         cell = _make_column_config(
             view, column, width=width, pinned=column in {"제품코드", "제품명", "규격", "발주처", "배분 재고적용처"},
             force_text=column in formatted, align_numbers=True,
         )
         cell["label"] = LABELS.get(column, column)
-        reference = original['발주일자'].dropna().iloc[0] if '발주일자' in original and original['발주일자'].notna().any() else None
         cell['help'] = field_help(column, meta, reference)
         if numeric:
             cell['alignment'] = 'right'
@@ -326,7 +329,8 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
             return True
         return
     page, page_count = render_order_toolbar(item, meta, full, len(full), page_key)
-    visible = full.iloc[(page - 1) * _PAGE_SIZE:page * _PAGE_SIZE].copy()
+    # The editor reads the current page, not the full frame's export attrs.
+    visible = pd.DataFrame(full, copy=False).iloc[(page - 1) * _PAGE_SIZE:page * _PAGE_SIZE]
     existing_display = ss.get("sims_tables", {}).get(key)
     display_columns = list(existing_display.columns) if isinstance(existing_display, pd.DataFrame) else list(full.columns)
     widget_reset_key = f"order_edit_reset::{key}::{page}"

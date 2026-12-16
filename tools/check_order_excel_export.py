@@ -268,10 +268,17 @@ class OrderExcel(TestCase):
         with patch.object(ui,'st',st),patch.object(login,'get_current_user',return_value=SimpleNamespace(user_id=user)), \
                 patch.object(login,'get_selected_company',return_value={'company_id':company}), \
                 patch.object(ui,'erp_export_source'),patch.object(ui,'verify_erp_open_orders'), \
+                patch.object(ui,'_delivery_state',return_value=lambda: dict(state)), \
                 patch.object(ui,'query_scope',side_effect=scope) if callable(scope) else \
                 patch.object(ui,'query_scope',return_value=scope or dict(company_id=3,user_id='42',epoch=7)):
             ui.render_order_erp_export(frame,meta,action=action,table_key='table',key_suffix='qa',source_status=source_status)
         return st,state
+
+    def prepared_bytes(self, st, state):
+        options = st.download_button.call_args.kwargs
+        self.assertTrue(callable(options['data']))
+        self.assertEqual(options['on_click'], 'ignore')
+        return state['__sims_download_bytes::order_erp::qa']['artifact'].data
 
     def test_ui_checked_download_and_quantity_change_invalidates_bytes(self):
         frame=orders().iloc[:1].copy()
@@ -279,17 +286,14 @@ class OrderExcel(TestCase):
         st.download_button.assert_called_once()
         st.button.assert_called_once()
         self.assertEqual(st.download_button.call_args.args[0],'ERP 발주등록 Excel 다운로드')
-        self.assertTrue(callable(st.download_button.call_args.kwargs['on_click']))
-        book,values=workbook(st.download_button.call_args.kwargs['data'])
+        book,values=workbook(self.prepared_bytes(st, state))
         self.assertEqual(values[1][4],10)
         book.close()
         frame.at[0,'실제 발주수량']=Decimal(17)
         st,state=self.render(frame,state=state)
-        book,values=workbook(st.download_button.call_args.kwargs['data'])
+        book,values=workbook(self.prepared_bytes(st, state))
         self.assertEqual(values[1][4],17)
         book.close()
-        st.download_button.call_args.kwargs['on_click']()
-        self.assertNotIn('__sims_download_bytes::order_erp::qa',state)
 
     def test_ui_owner_permission_epoch_and_room_change_block(self):
         frame=orders().iloc[:1].copy()
@@ -307,9 +311,9 @@ class OrderExcel(TestCase):
 
     def test_hospital_ui_uses_same_download_service(self):
         frame=hospital.h.allocate(hospital.parents(),company=3,**hospital.sources())
-        st,_=self.render(frame,action='병원발주계산')
+        st,state=self.render(frame,action='병원발주계산')
         st.download_button.assert_called_once()
-        book,values=workbook(st.download_button.call_args.kwargs['data'])
+        book,values=workbook(self.prepared_bytes(st, state))
         self.assertEqual(sum(r[4] for r in values[1:]),sum(frame['실제 발주수량']))
         self.assertTrue(all(r[3] is None and r[6]=='ssai' for r in values[1:]))
         book.close()
@@ -317,9 +321,9 @@ class OrderExcel(TestCase):
     def test_complete_display_general_288_rows(self):
         frame=pd.concat([orders().iloc[:1]]*288,ignore_index=True)
         frame['제품코드']=[f'{i:05d}' for i in range(288)]
-        st,_=self.render(frame,source_status='complete_display',meta={'row_count_total':288})
+        st,state=self.render(frame,source_status='complete_display',meta={'row_count_total':288})
         st.download_button.assert_called_once()
-        book,values=workbook(st.download_button.call_args.kwargs['data'])
+        book,values=workbook(self.prepared_bytes(st, state))
         self.assertEqual(len(values)-1,288)
         self.assertEqual({r[2] for r in values[1:]},{'50001'})
         book.close()
@@ -329,9 +333,9 @@ class OrderExcel(TestCase):
         frame=pd.concat([source.iloc[:1]]*275,ignore_index=True)
         frame['제품코드']=[f'{i:05d}' for i in range(275)]
         frame.attrs={}
-        st,_=self.render(frame,source_status='complete_display',action='병원발주계산')
+        st,state=self.render(frame,source_status='complete_display',action='병원발주계산')
         st.download_button.assert_called_once()
-        book,values=workbook(st.download_button.call_args.kwargs['data'])
+        book,values=workbook(self.prepared_bytes(st, state))
         self.assertEqual(len(values)-1,275)
         self.assertEqual({r[2] for r in values[1:]},set(frame['배분 재고적용처코드']))
         book.close()

@@ -10,6 +10,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from streamlit.runtime.scriptrunner_utils.exceptions import StopException
 from app.ui import order_excel_export as ui
+from app.services import order_vendor_recalculation as vendor
+from app.services.business_calendar_service import kst_today
 from app.services.order_vendor_recalculation import OpenOrdersChanged
 from tools.check_order_excel_button import full_source
 
@@ -18,7 +20,12 @@ class DownloadFinalize(TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.state = {"current_room":"room"}
+        from app.services.external_api_session import STATE_KEY
+        from app.ui import ssai_login as login
+        self.state = {"current_room":"room", "__sims_current_table_source_key":"table",
+                      login.SESSION_AUTH_USER:SimpleNamespace(user_id=42),
+                      login.SESSION_COMPANY:{"company_id":3},
+                      login.SESSION_AUTH_PERMISSIONS:['IO_READ','EXPORT_EXCEL'], STATE_KEY:{'epoch':7}}
         self.st = self.stack.enter_context(patch.object(ui, "st"))
         self.st.session_state = self.state
         self.st.button.return_value = True
@@ -26,7 +33,10 @@ class DownloadFinalize(TestCase):
         self.stack.enter_context(patch("app.ui.ssai_login.get_selected_company", return_value={"company_id":3}))
         self.scope = {"company_id":3,"user_id":"42","epoch":7}
         self.authorize = self.stack.enter_context(patch.object(ui, "query_scope", return_value=dict(self.scope)))
-        self.source = self.stack.enter_context(patch.object(ui, "erp_export_source"))
+        self.source = self.stack.enter_context(patch.object(ui, "erp_export_source", side_effect=vendor.erp_export_source))
+        self.stack.enter_context(patch.object(vendor, '_owner', return_value=('42', '3', 'room')))
+        self.stack.enter_context(patch('streamlit.session_state', self.state))
+        self.stack.enter_context(patch.object(ui, '_delivery_state', return_value=lambda: dict(self.state)))
         self.inbound = self.stack.enter_context(patch.object(ui, "verify_erp_open_orders"))
         self.build = self.stack.enter_context(patch.object(ui.export, "build_download", wraps=ui.export.build_download))
         self.key = "__sims_download_bytes::order_erp::qa"
@@ -36,6 +46,10 @@ class DownloadFinalize(TestCase):
         self.action = "병원발주계산" if hospital else "발주 계산"
         self.meta = {"table_key":"table","row_count_total":len(self.frame),"order_query_scope":self.scope,
                      "order_vendor_recalculation_token":"token","quantity_edit_revision":0}
+        self.state[vendor.LATEST] = 'token'
+        self.state[vendor.CACHE] = {'token': dict(owner=('42','3','room'), table_key='table',
+            query_scope=self.scope, sources={'erp_order_recheck': (time.monotonic(), {}, {}),
+                                            'input_order_date': kst_today().isoformat()})}
         self.state["sims_export_tables"] = {"table":self.frame}
         self.state["__sims_export_table_provenance_by_key"] = {"table":{
             "user_id":"42", "company_id":"3","room_id":"room","table_key":"table",
@@ -53,8 +67,30 @@ class DownloadFinalize(TestCase):
         self.inbound.assert_called_once()
         self.build.assert_called_once()
         self.assertEqual(self.authorize.call_count,3)
-        self.st.download_button.call_args.kwargs["on_click"]()
-        self.assertNotIn(self.key,self.state)
+        deliver = self.st.download_button.call_args.kwargs['data']
+        self.assertEqual(deliver(), self.state[self.key]['artifact'].data)
+        with self.assertRaises(PermissionError):
+            deliver()
+        self.assertTrue(self.state[self.key]['delivered'])
+
+    def test_file_request_after_switch_rejects_prepared_bytes(self):
+        for hospital in (False, True):
+            self.state['__sims_current_table_source_key'] = 'table'
+            self.set_table(hospital=hospital)
+            self.render()
+            deliver = self.st.download_button.call_args.kwargs['data']
+            self.state['__sims_current_table_source_key'] = 'new_non_order_table'
+            with self.assertRaisesRegex(ValueError, '이전 발주 계산'):
+                deliver()
+            self.state.pop(self.key)
+
+    def test_file_request_after_local_permission_revocation_rejects(self):
+        self.set_table()
+        self.render()
+        deliver = self.st.download_button.call_args.kwargs['data']
+        self.state['ssai_auth_permissions'] = ['IO_READ']
+        with self.assertRaises(PermissionError):
+            deliver()
 
     def test_general_fresh_preparation_after_revision_or_expiry(self):
         self.set_table()

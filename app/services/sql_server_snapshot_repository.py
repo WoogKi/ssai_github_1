@@ -562,6 +562,12 @@ class SqlServerSnapshotRepository:
         try:
             cursor = conn.cursor()
             profile_clause, profile_values = _profile_clause(key, alias="m")
+            publish_profile_clause, publish_profile_values = _profile_clause(key)
+            if not key.profile_fingerprint:
+                column = cursor.execute("SELECT COL_LENGTH('snapshot.manifest','profile_fingerprint')").fetchone()
+                if column and column[0] is not None:
+                    profile_clause = " AND m.profile_fingerprint IS NULL"
+                    publish_profile_clause = " AND profile_fingerprint IS NULL"
             row = cursor.execute(
                 f"""
                 /* snapshot.approve.load */
@@ -614,16 +620,18 @@ class SqlServerSnapshotRepository:
             record_snapshot_approval(cursor,key,manifest_id,int(generation_no),str(row[3]),
                                      watermark,revision_proof,actor,reason)
             cursor.execute(
-                """
+                f"""
                 /* snapshot.approve.supersede */
                 UPDATE snapshot.manifest
                 SET status='superseded', superseded_at=SYSUTCDATETIME()
                 WHERE company_id=? AND snapshot_type=? AND evaluation_month=?
                   AND scope_fingerprint=? AND schema_version=? AND algorithm_version=?
                   AND status='published' AND manifest_id<>?
+                  {publish_profile_clause}
                 """,
                 *_key_values(key),
                 manifest_id,
+                *publish_profile_values,
             )
             cursor.execute(
                 """
@@ -830,6 +838,10 @@ class SqlServerSnapshotRepository:
                 return SnapshotGenerationInspection(status=SNAPSHOT_STATUS_MISSING, generation_no=generation_no, representation=representation)
             validate_relational_frequency_snapshot(snapshot)
             status = SNAPSHOT_STATUS_READY if manifest[1] == "published" and manifest[2] == "approved" else SNAPSHOT_STATUS_UNAPPROVED
+            if status == SNAPSHOT_STATUS_READY and str(snapshot.source_watermark or "").startswith("profile-replay-v1:"):
+                from app.services.monthly_close_profile_replay import verify_dependency
+
+                verify_dependency(cursor, key, int(manifest[0]), generation_no, snapshot.checksum, snapshot.source_watermark)
             return SnapshotGenerationInspection(
                 status=status, manifest_status=str(manifest[1]), approval_status=str(manifest[2]),
                 reason="", manifest_id=int(manifest[0]), generation_no=generation_no, checksum=snapshot.checksum,

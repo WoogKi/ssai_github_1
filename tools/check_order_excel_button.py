@@ -50,6 +50,7 @@ from app.services.business_calendar_service import kst_today
 mode=st.selectbox('시험', ['general288','hospital275','general3','hospital3','preview','partial','expired','foreign','large','unbound','noexport'],key='qa_mode')
 quantity=st.number_input('최종 수량',min_value=0,value=17,step=1)
 st.session_state['current_room']='room'
+st.session_state['__sims_current_table_source_key']='other' if st.session_state.get('qa_inactive') else 'table'
 frame=full_source(mode)
 frame.at[0,'실제 발주수량']=Decimal(quantity)
 action='병원발주계산' if mode.startswith('hospital') else '발주 계산'
@@ -253,6 +254,19 @@ class OrderButton(TestCase):
         app.run()
         self.assertFalse(any(b.label=='미입고 확인 및 ERP 등록자료 준비' for b in app.button))
         self.assertIn('EXCEL 저장',self.labels(app))
+
+    def test_different_query_disables_erp_even_without_new_order_token(self):
+        for mode in ('general3', 'hospital3'):
+            with self.subTest(mode=mode):
+                app = self.app(mode)
+                prior_checks = self.guard.call_count
+                app.session_state['qa_inactive'] = True
+                app.run()
+                self.assertFalse(list(app.exception))
+                self.assertNotIn('ERP 발주등록 Excel 다운로드', self.labels(app))
+                self.assertFalse(any(b.label == '미입고 확인 및 ERP 등록자료 준비' for b in app.button))
+                self.assertTrue({'CSV 저장', 'EXCEL 저장'}.issubset(self.labels(app)))
+                self.assertEqual(self.guard.call_count, prior_checks)
 
 
 if __name__=='__main__':

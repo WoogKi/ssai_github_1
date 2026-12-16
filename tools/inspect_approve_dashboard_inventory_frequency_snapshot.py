@@ -242,6 +242,18 @@ def run_approval_workflow(args: argparse.Namespace, repository: Any,
         raise ValueError(f"snapshot inspection failed: {inspection.status}: {inspection.reason}")
     if inspection.checksum.lower() != expected_checksum:
         raise ValueError("expected checksum does not match inspected generation")
+    replay_path = getattr(args, "profile_replay_evidence", None)
+    if str(watermark).startswith("profile-replay-v1:") or replay_path:
+        if not (str(watermark).startswith("profile-replay-v1:") and replay_path
+                and native is not None and getattr(args, "saved_io_full", False)):
+            raise ValueError("profile replay requires its pinned evidence and the Saved I/O approval contract")
+        from app.services.monthly_close_profile_replay import inspect_profile_replay
+
+        evidence = json.loads(replay_path.read_text(encoding="utf-8"))
+        revision_proof = _stage(
+            timings, "profile_replay_fixed_source_exact", generation_no=args.generation,
+            checksum=expected_checksum, action=lambda: inspect_profile_replay(
+                plan, native, evidence["pinned"], timeout=getattr(args, "timeout_seconds", 120)))
     if aggregate_path:
         from app.services.monthly_io_aggregate_approval import inspect_aggregate
         from app.services.sql_server_monthly_io_revision_repository import revision_pin
@@ -270,8 +282,9 @@ def run_approval_workflow(args: argparse.Namespace, repository: Any,
         action=lambda: _verify_expected(authority, args),
     )
     output = _output(inspection, verification)
+    proof_output_key = "profile_replay_exact" if replay_path else "revision_exact"
     if revision_proof is not None:
-        output["revision_exact"] = revision_proof
+        output[proof_output_key] = revision_proof
     preserved = None
     if args.preserve_generation:
         preserved = _stage(
@@ -356,7 +369,7 @@ def run_approval_workflow(args: argparse.Namespace, repository: Any,
             raise ValueError("preserved generation changed during approval")
     final_output = _output(post, post_verification)
     if revision_proof is not None:
-        final_output["revision_exact"] = revision_proof
+        final_output[proof_output_key] = revision_proof
     if preserved_after is not None:
         final_output["preserved_generation"] = {
             "generation_no": preserved_after.generation_no,
@@ -396,6 +409,7 @@ def main() -> int:
     parser.add_argument("--approval-reason", default="")
     parser.add_argument("--timeout-seconds",type=int,default=120)
     parser.add_argument("--aggregate-evidence", type=Path, help="Verified aggregate close evidence (gzip JSON)")
+    parser.add_argument("--profile-replay-evidence", type=Path, help="Pinned evidence JSON for a replay of an approved close")
     parser.add_argument("--expected-evidence-sha256", help="Evidence SHA-256 from the verified close handoff")
     parser.add_argument("--expected-fixed-evaluation", help="Independent business Exact checksum before diagnostic enrichment")
     args = parser.parse_args()

@@ -63,9 +63,12 @@ def main() -> int:
     parser.add_argument("--applied-by", default="", help="Non-secret migration actor label")
     parser.add_argument("--include-monthly-revisions", action="store_true", help="Include additive Migration 012")
     parser.add_argument("--include-common-close", action="store_true", help="Include additive Migration 013 (explicit apply only)")
+    parser.add_argument("--include-profile-publication", action="store_true",
+                        help="Include Migration 014 for profile-scoped publication (requires 012 and 013)")
     args = parser.parse_args()
     migrations = snapshot_migrations(include_monthly_revisions=args.include_monthly_revisions,
-                                     include_common_close=args.include_common_close)
+                                     include_common_close=args.include_common_close,
+                                     include_profile_publication=args.include_profile_publication)
 
     try:
         target = _target_summary(args.company_id)
@@ -79,7 +82,7 @@ def main() -> int:
             conn = connect_company_analytics_db(args.company_id, "migration")
             try:
                 result.update(inspect_snapshot_schema(conn))
-                if args.include_monthly_revisions or args.include_common_close:
+                if args.include_monthly_revisions or args.include_common_close or args.include_profile_publication:
                     from app.services.monthly_io_revision_migration import MONTHLY_IO_REVISION_MIGRATIONS
                     expected = MONTHLY_IO_REVISION_MIGRATIONS[0]
                     row = conn.cursor().execute(
@@ -88,7 +91,7 @@ def main() -> int:
                     required = {"monthly_io_revision","monthly_io_revision_change","monthly_io_revision_approval"}
                     result["monthly_revision_schema_ready"] = bool(row and str(row[0]) == expected.checksum
                         and required.issubset(set(result.get("tables") or ())))
-                if args.include_common_close:
+                if args.include_common_close or args.include_profile_publication:
                     from app.services.monthly_close_migration import MONTHLY_CLOSE_MIGRATIONS
                     expected = MONTHLY_CLOSE_MIGRATIONS[0]
                     row = conn.cursor().execute(
@@ -99,6 +102,23 @@ def main() -> int:
                         "SELECT OBJECT_ID(?, 'U')",'snapshot.'+name).fetchone()[0] is not None
                         for name in required)
                     result['common_close_schema_ready'] = bool(row and str(row[0])==expected.checksum and present)
+                if args.include_profile_publication:
+                    from app.services.monthly_close_migration import PROFILE_REPLAY_MIGRATION
+                    cursor = conn.cursor()
+                    row = cursor.execute(
+                        "SELECT migration_checksum FROM snapshot.schema_migrations WHERE migration_id=?",
+                        PROFILE_REPLAY_MIGRATION.migration_id).fetchone()
+                    shape = cursor.execute("""
+                        SELECT OBJECT_ID(N'snapshot.profile_replay_approval',N'U'),
+                            INDEX_COL(N'snapshot.manifest',i.index_id,7)
+                        FROM sys.indexes i
+                        WHERE i.object_id=OBJECT_ID(N'snapshot.manifest',N'U')
+                          AND i.name=N'UX_snapshot_manifest_one_published'
+                          AND i.is_unique=1 AND i.has_filter=1 AND i.is_disabled=0
+                    """).fetchone()
+                    result['profile_publication_schema_ready'] = bool(
+                        row and str(row[0]) == PROFILE_REPLAY_MIGRATION.checksum
+                        and shape and shape[0] is not None and shape[1] == 'profile_fingerprint')
             finally:
                 conn.close()
         except Exception as exc:

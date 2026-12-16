@@ -205,9 +205,26 @@ def _allocation_groups(master: pd.DataFrame, selected, previous: dict, placed: d
     return groups, residual, reference_only, historical
 
 
+MANUAL_RESIDUAL = '기본 적용처 수동입력'
+
+
+def _manual_residual_parent(row):
+    return (row.get('발주대상') is True and row.get('계산상태') == '실제수량 확인'
+            and base.decimal_or_none(row.get('실제 발주수량')) == 0
+            and (base.decimal_or_none(row.get('추천 발주수량')) or 0) > 0
+            and bool(_text(row.get('발주처코드'))))
+
+
+def allocation_row_summary(values):
+    flags = values.get(MANUAL_RESIDUAL)
+    empty_slots = 0 if flags is None else int((flags.eq(True) & values['실제 발주수량'].eq(0)).sum())
+    return f'실제 배분 {len(values) - empty_slots:,}행' + (f' / 수동입력 대기 {empty_slots:,}행' if empty_slots else '')
+
+
 def allocate(parents: pd.DataFrame, *, company: int, master: pd.DataFrame,
              sales: pd.DataFrame, orders: pd.DataFrame, contracts: dict,
-             selected=(), limit: int = 100000, price_book=None) -> pd.DataFrame:
+             selected=(), limit: int = 100000, price_book=None,
+             manual_defaults=False, manual_price_book=None) -> pd.DataFrame:
     if parents.attrs.get('procurement_policy_version') and price_book is None:
         raise AllocationError('병원별 가격 원천이 없어 부모 단가로 대체하지 않았습니다.')
     required = set(base.ROW_KEY) | {"실제 발주수량", "발주단가"}
@@ -246,7 +263,9 @@ def allocate(parents: pd.DataFrame, *, company: int, master: pd.DataFrame,
                 continue
             raise AllocationError("사용자 확인 제품에 확정되지 않은 양수 발주수량이 있습니다.")
         total = _parent_quantity(parent["실제 발주수량"], row_number)
-        if total == 0:
+        manual = (manual_defaults and not selected and total == 0
+                  and product not in active_by_product and _manual_residual_parent(parent))
+        if total == 0 and not manual:
             if selected:
                 unallocated[product] = Decimal(0)
             continue
@@ -266,7 +285,17 @@ def allocate(parents: pd.DataFrame, *, company: int, master: pd.DataFrame,
             current = placed.get((product, code), Decimal(0))
             price_evidence = {}
             policy_source = ''
-            if price_book is not None and not group.get('historical'):
+            if manual:
+                # A zero-quantity input is not a reason to fetch another price book.
+                pair = (product, group['cost_apply'])
+                book = next((book for book in (price_book, manual_price_book)
+                             if book and pair in book.get('application_coverage', ())), None)
+                resolved_price = None
+                policy_source = '단가 근거 없음'
+                if book is not None:
+                    from app.services.order_procurement_policy import select_price
+                    resolved_price, policy_source, price_evidence = select_price(book, product, _text(parent['발주처코드']), group['cost_apply'])
+            elif price_book is not None and not group.get('historical'):
                 from app.services.order_procurement_policy import select_price
                 resolved_price, policy_source, price_evidence = select_price(price_book, product, _text(parent['발주처코드']), group['cost_apply'])
             else:
@@ -308,12 +337,14 @@ def allocate(parents: pd.DataFrame, *, company: int, master: pd.DataFrame,
                         ("미확정" if detail["price"] is None else "확정"),
                         "배분정책": SCOPED_POLICY if selected else POLICY})
             row.update(detail['price_evidence'])
+            if manual:
+                row[MANUAL_RESIDUAL] = True
             if detail['price'] is not None and (detail['price_evidence'].get('단가금액계약') == '미확정' or detail['price_evidence'].get('과세구분') == '미확정'):
                 row['단가판정'] = '단가확정·금액 세금근거 확인 필요'
             row.update(amounts_for_row(detail['allocated'], row))
             if code == residual and not selected:
                 residual_templates[product] = row.copy()
-            if detail["allocated"] == 0 and detail["need"] >= 0 and not (total == 0 and code == residual):
+            if detail["allocated"] == 0 and detail["need"] >= 0 and not manual:
                 continue
             result.append(row)
             if len(result) > limit:
@@ -771,27 +802,35 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
     # The wrapper source loader must not bypass the parent's saved-location preparation.
     captured['company_id'] = company
     parent_rows = parents.to_dict('records')
-    if allocation_loader is load_allocation_sources and not selected and all(
+    manual_only = allocation_loader is load_allocation_sources and not selected and all(
         row.get('발주대상') is False or base.decimal_or_none(row['실제 발주수량']) == 0
         or (row.get('계산상태') == '수요/재고 사용자확인'
             and (row['실제 발주수량'] is None or row['실제 발주수량'] is pd.NA))
         for row in parent_rows
-    ):
+    )
+    if manual_only and not any(_manual_residual_parent(row) for row in parent_rows):
         _company(company)
         return _no_allocations(q, parent_payload, parent_sources, references, parent_rows, selected)
     stage = 'source_load'
     try:
         _company(company)
-        if allocation_loader is load_allocation_sources:
+        if manual_only:
+            # No per-hospital allocation has been built; keep the zero-order fast path SQL-free.
+            empty = pd.DataFrame(columns=['product', 'stock_apply', 'quantity', 'bonus', 'source_rows'])
+            sources = dict(master=master, sales=empty, orders=empty, contracts={},
+                           price_book=parent_sources.get('price_book'))
+        elif allocation_loader is load_allocation_sources:
             sources = allocation_loader(captured, parents, reference, selected, master=master,
                                         price_seed=parent_sources.get('price_book'))
         else:
             sources = allocation_loader(captured, parents, reference, selected)
         stage = 'allocation'
         allocation_started = time.perf_counter()
+        sources = {**sources, 'manual_defaults': not selected}
         frame = allocate(parents, company=company, selected=selected,
                          limit=registered_query_limits(q).export_limit_rows,
-                         price_book=sources.get('price_book'),
+                         price_book=sources.get('price_book'), manual_defaults=sources['manual_defaults'],
+                         manual_price_book=parent_sources.get('price_book'),
                          **{k: sources[k] for k in ('master', 'sales', 'orders', 'contracts')})
         logging.getLogger('ssai').info('[hospital.perf] company_id=%s stage=allocation parent_rows=%s allocation_rows=%s elapsed_ms=%.1f',
                                       company, len(parents), len(frame), (time.perf_counter() - allocation_started) * 1000)
@@ -816,15 +855,18 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
     selected_products = frame.attrs.get('hospital_eligible_products', set())
     parent_records = [row for row in parent_rows
                       if not selected or _text(row['제품코드']) in selected_products]
+    values = pd.DataFrame(frame, copy=False)
+    flags = values.get(MANUAL_RESIDUAL)
+    manual_products = set() if flags is None else set(values.loc[flags.eq(True), '제품코드'])
     review_count = sum(row.get('계산상태') == '수요/재고 사용자확인' for row in parent_records)
     no_order_count = sum(row.get('계산상태') != '수요/재고 사용자확인' and
-                         row.get('실제 발주수량') == 0 for row in parent_records)
+                         row.get('실제 발주수량') == 0 and
+                         _text(row['제품코드']) not in manual_products for row in parent_records)
     if selected:
         for row in parent_records:
             row['미배분수량'] = (None if row.get('계산상태') == '수요/재고 사용자확인'
                               else unallocated.get(_text(row['제품코드']), Decimal(0)))
     # Column reads must not propagate the full parent reference table through pandas attrs.
-    values = pd.DataFrame(frame, copy=False)
     frame.attrs[REFERENCE_ATTR] = parent_records
     frame.attrs[ORIGINAL_ATTR] = values.to_dict('records')
     frame.attrs['order_calculation_presentation'] = True
@@ -841,7 +883,7 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
     unallocated_total = sum(unallocated.values(), Decimal(0))
     scope_label = '전월 매출 제품' if selected else '원계산 제품'
     summary = (f"병원발주계산: 재고적용처 {selected_display} / {scope_label} {len(parent_records):,}개 / "
-               f"실제 배분 {len(frame):,}행 / 전체 배분수량 {total:,}. "
+               f"{allocation_row_summary(values)} / 전체 배분수량 {total:,}. "
                + ("" if selected else f"잔여 배정처 {residual_display}. ")
                + (f"사용자 확인 제품 {review_count:,}개는 배분하지 않고 참고표에 보존했습니다. " if review_count else "")
                + (f"발주 불필요 제품 {no_order_count:,}개는 참고표에 보존했습니다. " if no_order_count else "")
@@ -870,6 +912,7 @@ def get_hospital_order_calculation_result(params=None, *, source_loader=load_par
             "full_source_row_count": len(frame), "download_row_count": len(frame),
             "full_source_ready": True, "hospital_order_calculation": True,
             "order_calculation_editable": False,
+            "hospital_manual_only": manual_only,
             "allocation_policy": SCOPED_POLICY if selected else POLICY,
             "allocation_selected": bool(selected), "unallocated_quantity": str(unallocated_total),
             "allocation_quantity": str(total), "allocation_audit": sources.get('audit', {}),

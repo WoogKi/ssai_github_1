@@ -849,7 +849,11 @@ MIGRATIONS = (
 
 
 def snapshot_migrations(*, include_monthly_revisions: bool = False,
-                        include_common_close: bool = False) -> tuple[SnapshotMigration, ...]:
+                        include_common_close: bool = False,
+                        include_profile_publication: bool = False) -> tuple[SnapshotMigration, ...]:
+    if include_profile_publication:
+        from app.services.monthly_close_migration import PROFILE_REPLAY_MIGRATION
+        return snapshot_migrations(include_common_close=True) + (PROFILE_REPLAY_MIGRATION,)
     if not include_monthly_revisions and not include_common_close:
         return MIGRATIONS
     from app.services.monthly_io_revision_migration import MONTHLY_IO_REVISION_MIGRATIONS

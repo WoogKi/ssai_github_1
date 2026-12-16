@@ -88,6 +88,7 @@ def apply_allocation_edits(full: pd.DataFrame, row_keys: list, changes: dict, *,
     if not parents:
         raise ValueError('부모 발주수량 원본을 확인할 수 없습니다.')
     pending = []
+    manual_products = set()
     for position, change in changes.items():
         if set(change) != {'실제 발주수량'} or not 0 <= int(position) < len(row_keys):
             raise ValueError('실제 배분수량만 수정할 수 있습니다.')
@@ -104,13 +105,18 @@ def apply_allocation_edits(full: pd.DataFrame, row_keys: list, changes: dict, *,
         code = service._text(row['배분 재고적용처코드'])
         if row['단가출처'] == '과거 기발주 참고' or row['실제 발주수량'] == 0 and row['현재발주수량'] < 0:
             raise ValueError('기발주 전용 참고행은 수정할 수 없습니다.')
-        if not selected and code == service.RESIDUAL_STOCK_APPLY_CODE:
+        manual_flag = row.get(service.MANUAL_RESIDUAL)
+        manual = (not selected and code == service.RESIDUAL_STOCK_APPLY_CODE
+                  and pd.notna(manual_flag) and bool(manual_flag))
+        if not selected and code == service.RESIDUAL_STOCK_APPLY_CODE and not manual:
             raise ValueError('기본 잔여처 수량은 다른 병원 수량의 변경에 따라 자동 조정됩니다.')
         value = service._quantity(change['실제 발주수량'], nonnegative=True)
         if selected and value > max(Decimal(0), service._quantity(row['현재발주수량'])):
             raise ValueError('선택 그룹의 추가 발주 필요수량을 초과할 수 없습니다.')
         if value == service._quantity(row['실제 발주수량'], nonnegative=True):
             continue
+        if manual:
+            manual_products.add(product)
         pending.append((mask, value, row['발주단가'], product))
     if not pending:
         return full
@@ -131,6 +137,11 @@ def apply_allocation_edits(full: pd.DataFrame, row_keys: list, changes: dict, *,
             if allocated > parents[product]:
                 raise ValueError('선택 그룹 배분 합계가 부모 발주수량을 초과합니다.')
             original_attrs.setdefault(service.UNALLOCATED_ATTR, {})[product] = parents[product] - allocated
+        elif product in manual_products:
+            if mask.sum() != 1:
+                raise ValueError('수동 입력은 기본 적용처 배분 1행에서만 가능합니다.')
+            parents[product] = allocated
+            result.loc[mask, '잔여배정수량'] = allocated
         else:
             residual_mask = mask & result['배분 재고적용처코드'].eq(service.RESIDUAL_STOCK_APPLY_CODE)
             old_residual = (service._quantity(result.loc[residual_mask, '실제 발주수량'].iloc[0], nonnegative=True)
@@ -156,6 +167,17 @@ def apply_allocation_edits(full: pd.DataFrame, row_keys: list, changes: dict, *,
         original_attrs[service.REFERENCE_ATTR] = [
             {**row, '미배분수량': remaining[code]} if (code := service._text(row['제품코드'])) in touched else row
             for row in full.attrs[service.REFERENCE_ATTR]]
+    elif manual_products:
+        def update_parent(row):
+            product = service._text(row['제품코드'])
+            if product not in manual_products:
+                return row
+            value = parents[product]
+            return {**row, '실제 발주수량': value,
+                    '추천대비수정수량': value - service._quantity(row['추천 발주수량']),
+                    **amounts_for_row(value, row)}
+
+        original_attrs[service.REFERENCE_ATTR] = [update_parent(row) for row in full.attrs[service.REFERENCE_ATTR]]
     result.attrs = original_attrs
     return result
 
@@ -244,7 +266,8 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
                   (r.get('계산상태') in ('수요/재고 사용자확인', '실제수량 확인') or
                    (r.get('계산상태') == '발주해당' and
                     (service.base.decimal_or_none(r.get('추천 발주수량')) or 0) > 0))]
-    page, page_count = render_order_toolbar(item, meta, original, len(full) + len(standalone), page_key)
+    page, page_count = render_order_toolbar(item, meta, original, len(full) + len(standalone), page_key,
+                                           vendor_controls=not meta.get('hospital_manual_only'))
     start, stop = (page - 1) * _PAGE_SIZE, page * _PAGE_SIZE
     visible = full.iloc[start:stop]
     visible_codes = set(visible['제품코드'])
@@ -327,7 +350,7 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
             product_label = '전월 매출 제품' if meta.get('allocation_selected') else '배분 대상 제품'
             meta['summary_md'] = (f'병원발주계산: 재고적용처 {scope} / '
                                   f'{product_label} {meta.get("parent_product_count", 0):,}개 / '
-                                  f'실제 배분 {len(updated):,}행 / 전체 배분수량 {total:,} / '
+                                  f'{service.allocation_row_summary(plain)} / 전체 배분수량 {total:,} / '
                                   f'미배분수량 {unallocated:,}. ERP에 등록되지 않았습니다.')
             meta['llm_summary_md'] = meta['summary_md']
             item.update(meta=meta, data=meta['summary_md'], message=meta['summary_md'])

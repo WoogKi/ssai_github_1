@@ -101,6 +101,9 @@ class _Cursor:
         self.state.sql_calls.append(sql)
         self.row = None
         self.rows = []
+        if "COL_LENGTH('snapshot.manifest','profile_fingerprint')" in sql:
+            self.row = (None,)  # This fixture represents the original legacy schema.
+            return self
         if "snapshot.operating.resolve_latest" in sql:
             candidates = [
                 item for item in self.state.manifests

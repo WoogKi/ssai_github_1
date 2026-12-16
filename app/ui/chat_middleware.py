@@ -10509,14 +10509,28 @@ def _render_expired_sims_table_fallback(item: Dict[str, Any], meta: Dict[str, An
 
 # 채팅 아이템 본문 렌더링. anchor/busy 체크 후 렌더링.
 # anchor가 있으면 그 안에 렌더링하고, busy 플래그로 중복 렌더링 방지.
-def _render_chat_item_body(item: Dict[str, Any]) -> None:
+def _is_active_order_card(item, meta):
+    table_key = meta.get("table_key") or item.get("table_key")
+    return (str(item.get("type") or "").lower() == "table"
+            and bool(meta.get("order_calculation_editable") or meta.get("hospital_order_calculation"))
+            and not meta.get("hospital_parent_only")
+            and bool(table_key) and table_key == st.session_state.get("__sims_current_table_source_key"))
+
+
+@st.fragment
+def _render_active_order_card(item):
+    if _is_active_order_card(item, item.get("meta") or {}):
+        _render_chat_item_body(item, order_fragment=True)
+
+
+def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> None:
     # 명시적 target 렌더 중이면 anchor가 가로채지 않게 한다.
     try:
         force_target = bool(st.session_state.get("__chat_render_force_target", False))
     except Exception:
         force_target = False
 
-    anchor = None if force_target else _get_chat_render_anchor()
+    anchor = None if force_target or order_fragment else _get_chat_render_anchor()
 
     try:
         busy = bool(st.session_state.get("__chat_render_anchor_busy", False))
@@ -10544,6 +10558,13 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
     title = item.get("title") or ""
     meta = item.get("meta") or {}
     data = item.get("data")
+
+    if not order_fragment and _is_active_order_card(item, meta):
+        # Claim this card once during the app run; widget reruns update that
+        # same card (including totals and downloads) without replaying history.
+        if _should_render_sims_message_once(item, meta, data):
+            _render_active_order_card(item)
+        return
 
     from app.services.erp_table_query_service import allow_result
     if not allow_result(item.get("action") or meta.get("action") or title, meta):
@@ -10575,7 +10596,7 @@ def _render_chat_item_body(item: Dict[str, Any]) -> None:
             render_dashboard_lite_chat_item(render_cache, render_mode=render_mode)
         return
 
-    if not _should_render_sims_message_once(item, meta, data):
+    if not order_fragment and not _should_render_sims_message_once(item, meta, data):
         return
 
     # 저장된 히스토리(DF 제거)에서도 표를 다시 그릴 수 있게 records/columns 지원

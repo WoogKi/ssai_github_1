@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import time
+from threading import Lock
 
 import pandas as pd
 import streamlit as st
@@ -15,12 +16,26 @@ from app.services.order_vendor_recalculation import (
 )
 
 
-def _binding():
-    from app.ui.ssai_login import get_current_user, get_selected_company
+def _binding(state=None):
+    from app.ui import ssai_login as login
 
-    user, company = get_current_user(), get_selected_company()
+    if state is None:
+        user, company = login.get_current_user(), login.get_selected_company()
+        state = st.session_state
+    else:
+        user, company = state.get(login.SESSION_AUTH_USER), state.get(login.SESSION_COMPANY)
     return (str(getattr(user, 'user_id', '') or ''), str((company or {}).get('company_id') or ''),
-            str(st.session_state.get('current_room') or ''))
+            str(state.get('current_room') or ''))
+
+
+def _delivery_state():
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+    ctx = get_script_run_ctx(suppress_warning=True)
+    if ctx is None:
+        raise PermissionError('다운로드 세션을 확인하지 못했습니다.')
+    # The deferred file callback runs outside the script thread.
+    return lambda: ctx.session_state.filtered_state
 
 
 def _source_frame(state, table_key):
@@ -94,6 +109,7 @@ def render_order_erp_export(frame, meta, *, action, table_key, key_suffix, sourc
     cached = ss.get(cache_key)
     if (not isinstance(cached, dict) or cached.get('signature') != signature
             or cached.get('scope') != expected_scope
+            or cached.get('delivered')
             or time.monotonic() - cached.get('prepared_at', 0) > 60):
         ss.pop(cache_key, None)
         cached = None
@@ -123,12 +139,35 @@ def render_order_erp_export(frame, meta, *, action, table_key, key_suffix, sourc
             if query_scope('IO_READ', expected=scope, export=True) != scope:
                 raise PermissionError
             check_current()
-            cached = dict(signature=signature, scope=scope, artifact=artifact, prepared_at=time.monotonic())
+            cached = dict(signature=signature, scope=scope, artifact=artifact,
+                          prepared_at=time.monotonic(), delivery_lock=Lock())
+        read_delivery_state = _delivery_state()
         artifact = cached['artifact']
-        st.download_button('ERP 발주등록 Excel 다운로드', data=artifact.data,
-            file_name=artifact.filename, mime=artifact.mime, key=f'order_erp_file::{key_suffix}',
-            on_click=lambda: ss.pop(cache_key, None))
+        source_pin = dict(meta)
+
+        def deliver():
+            from app.services.external_api_session import STATE_KEY
+            from app.ui import ssai_login as login
+
+            with cached['delivery_lock']:
+                live = read_delivery_state()
+                if (_binding(live) != binding or live.get(login.SESSION_COMPANY_PICK_MODE)
+                        or not {'IO_READ', 'EXPORT_EXCEL'}.issubset(live.get(login.SESSION_AUTH_PERMISSIONS) or ())
+                        or (live.get(STATE_KEY) or {}).get('epoch') != expected_scope.get('epoch')
+                        or live.get(cache_key) is not cached or cached.get('delivered')
+                        or time.monotonic() - cached['prepared_at'] > 60
+                        or _source_frame(live, table_key) is not original
+                        or live.get('__sims_export_table_provenance_by_key', {}).get(table_key) is not provenance
+                        or meta.get('quantity_edit_revision', 0) != revision or meta.get('actual_vendor_basis') != basis):
+                    raise PermissionError('현재 발주표 또는 다운로드 권한이 변경되었습니다. 다시 준비하세요.')
+                erp_export_source(source_pin, state=live, owner=binding)
+                cached['delivered'] = True
+                return artifact.data
+
         ss[cache_key] = cached
+        st.download_button('ERP 발주등록 Excel 다운로드', data=deliver,
+            file_name=artifact.filename, mime=artifact.mime, key=f'order_erp_file::{key_suffix}',
+            on_click='ignore')
     except PermissionError:
         ss.pop(cache_key, None)
         st.warning('현재 회사·사용자·다운로드 권한을 확인하세요.')

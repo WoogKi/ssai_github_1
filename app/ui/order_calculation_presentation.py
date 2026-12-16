@@ -135,7 +135,7 @@ def field_help(key, meta=None, reference=None):
     if key == '발주단가' and (meta or {}).get('hospital_order_calculation'):
         text = '부모는 참고용입니다. 실제 배분행은 병원별 연결 적용처의 계약·최근3개월/1년 발주 우선, 다음은 동일 실제발주처의 발주·정상입고 확정단가입니다. 부모/다른 병원 단가로 임의 대체하지 않습니다.'
     if key == '실제 발주수량' and (meta or {}).get('hospital_order_calculation'):
-        text = '실제 배분행만 편집합니다. 부모 참고행은 공란이며 중복 합산하지 않습니다. 전체 배분에서는 기본 잔여처가 자동 조정되고, 선택 범위에서는 필요수량을 초과할 수 없으며 배분+미배분=부모 발주예산입니다. ERP는 양수 실제 배분행만 사용합니다.'
+        text = '부모 참고행은 수정할 수 없습니다. 전체 배분의 일반 잔여처는 자동 조정되며, 배분행이 없는 수동입력 대상은 기본 적용처에 직접 입력합니다. 선택 범위에서는 필요수량을 초과할 수 없으며 배분+미배분=부모 발주예산입니다. ERP는 양수 실제 배분행만 사용합니다.'
     reference = reference or (meta or {}).get('order_header_metrics', {}).get('effective_business_date')
     if key in ('최근3개월평균', '이전3개월평균', '추세증감률', '수요조정률') and reference:
         d = date.fromisoformat(str(reference)[:10])
