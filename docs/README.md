@@ -8,6 +8,7 @@
 
 ## 현재 공식 문서
 
+- **최신 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제3판 (2026-12-20)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261220_v3.md) (56차 배포 기준, 이후 일정은 계획)
 - Knowledge 권한: [읽기·관리·회사격리·소스 최신성 계약](02_design/KNOWLEDGE_ACCESS_POLICY_CONTRACT.md)
 - 마스터·재고정보 사용자 안내: [일반 업무 설명](03_runbook/SIMS_AI_MASTER_INVENTORY_USER_GUIDE.md)
 - 마스터·계약단가·구매원가: [현재 조회 기술 계약](02_design/SIMS_MASTER_PRICE_QUERY_CONTRACT.md)
@@ -22,12 +23,12 @@
 - 발주 계산 1차 업무 정의: [발주 계산 업무 계약](02_design/ORDER_CALCULATION_PHASE1_BUSINESS_CONTRACT.md) (v1.5, 회사 공통 계약·회사별 사례 분리)
 - 발주 1차 운영 마감: [발주 계산/NLQ Closeout](04_test_results/ORDER_CALCULATION_PHASE1_CLOSEOUT_20260914.md)
 - 일반 사용자 Knowledge: [업무질문 사용 예시와 발주 업무 의미](03_runbook/SIMS_AI_업무질문_사용_예시.md)
-- **공식 마스터 로드맵**: [SIMS AI v2.5 (2026-10-27)](00_roadmap/SIMS_AI_PLATFORM_MASTER_ROADMAP_v2.5_20261027.md)
-- **공식 예상 일정**: [SIMS AI v1.4 (2026-10-27)](00_roadmap/SIMS_AI_PLATFORM_EXPECTED_SCHEDULE_v1.4_20261027.md)
+- 상위 Phase·88개 ID 추적 기준: [SIMS AI 마스터 로드맵 v2.5 (2026-10-27)](00_roadmap/SIMS_AI_PLATFORM_MASTER_ROADMAP_v2.5_20261027.md)
+- 이전 예상 일정: [SIMS AI v1.4 (2026-10-27)](00_roadmap/SIMS_AI_PLATFORM_EXPECTED_SCHEDULE_v1.4_20261027.md)
 - **ML 개발계획**: [30일 출고수요·과거월 백테스트·발주 Shadow](02_design/SIMS_AI_ML_DEVELOPMENT_PLAN_202611.md)
 - **ERP 업무 개발계획**: [매입·매출·입출금·거래처 장부·잔액관리](02_design/SIMS_AI_ERP_LEDGER_BALANCE_PLAN_202611.md)
 - **KPIS MCP 개발계획**: [의약품정보센터 OpenAPI·회사별 인증키 관리](02_design/SIMS_AI_KPIS_MCP_INTEGRATION_PLAN_202611.md)
-- **최신 실행 상태**: [TOP3 체크리스트](00_roadmap/SIMS_AI_PLATFORM_TOP3_EXECUTION_CHECKLIST_v1.1_20261102.md) · [통합 일정](00_roadmap/SIMS_AI_PLATFORM_TOP3_INTEGRATED_SCHEDULE_v1.0_20261027.md) (과거 절과 최신 절을 구분)
+- 이전 실행 이력: [TOP3 체크리스트](00_roadmap/SIMS_AI_PLATFORM_TOP3_EXECUTION_CHECKLIST_v1.1_20261102.md) · [통합 일정](00_roadmap/SIMS_AI_PLATFORM_TOP3_INTEGRATED_SCHEDULE_v1.0_20261027.md)
 - 계획 변경 이력: [v2.4→v2.5 공식 비교](00_roadmap/SIMS_AI_PLATFORM_ROADMAP_V24_V25_COMPARISON_v1_20261027.md) · [과거→v2.4 비교](00_roadmap/SIMS_AI_PLATFORM_ROADMAP_COMPARISON_v1_20261027.md) · [Phase 대응](00_roadmap/SIMS_AI_PLATFORM_PHASE_MAPPING_v1_20261027.md) · [88개 추적 항목](00_roadmap/SIMS_AI_PLATFORM_TRACEABILITY_v1_20261027.csv)
 - 이전 공식 기준선: [v2.4 로드맵](00_roadmap/SIMS_AI_PLATFORM_MASTER_ROADMAP_v2.4_20261027.md) · [v1.3 일정](00_roadmap/SIMS_AI_PLATFORM_EXPECTED_SCHEDULE_v1.3_20261027.md)
 - LM Studio Tool/MCP 계획: [MCP 현황·다음 단계](02_design/SIMS_AI_MCP_CURRENT_STATE_AND_NEXT_PHASE_20261027.md)
@@ -39,7 +40,29 @@
 - NLQ·현재고·현재표 계약: [SIMS NLQ·현재고·현재표 공식 계약](02_design/SIMS_NLQ_CURRENT_STOCK_CURRENT_TABLE_CONTRACT.md)
 - 공식 테스트 결과: [6c83962 NLQ·Dashboard·현재고 테스트 결과](04_test_results/TEST_RESULT_6C83962_NLQ_DASHBOARD_STOCK_20260809.md)
 
-## 2026-11-16 개발 기준선
+## 통합계획과 작업일 기록
+
+제3판의 기준은 `feat/dashboard-stock-extension-20260727`의 56차 배포본
+`d07e8397d42e522fcbcf99ea112b32b950bac09b`이다. 계획일과 실제 실적을 구분한다.
+
+57차 실제 작업일은 **2026-12-20**이다. 기존 산출물의 폴더·파일명에 쓰인
+`20261221`은 예정 착수일을 적용한 산출물 기준일이다. 기존 산출물과 검증 이력은
+그대로 보존하고, 이후 산출물은 **실제 작업일(KST)**을 기준으로 저장한다.
+
+## 58차 외부 보관 (2026-12-20)
+
+아래 11월 기록에서 보존하기로 한 ML 초안과 회사 13 종료 과제 도구는
+저장소 밖에 보관한다. KPIS 공식 계획은 Git 기준본을 유지하며, 계획에서
+언급한 v2.1 비교 초안과 11월 23일 미커밋 기록도 외부 보관 대상이다.
+KPIS·ML 자료는 해당 업무를 재개할 때 검토하고, 회사 13 도구는 실행하지 않는다.
+
+1호기 외부 산출물 폴더의 `20261220/git_wip_cleanup_58_final_inventory.csv`에서
+원래 경로를 확인한다. 복구가 필요하면 보관 권한자가 별도 폴더에
+`git_wip_cleanup_58_final_backup/remaining21.zip`을 풀고 `manifest.json`의
+SHA256을 대조한 뒤 필요한 파일만 검토한다. 현행 파일을 덮어쓰거나
+보관 자료를 Git·Knowledge에 일괄 등록하지 않는다.
+
+## 2026-11-16 개발 기준선 (당시 기록)
 
 최신 SIMS AI Git 기준은 `883f50f1bed2f14f8a69a333a27c8a4ddd272553`이다. 운영자가 확인한 1호기 Commit/Push·GitHub 동기화·2호기 Pull/동일 Commit, 2호기 `SIMS_AI_2HO_Streamlit` Running·HTTP `200 / ok`·clean 상태를 **배포 확인**으로 기록한다. 이는 개별 업무 기능의 2호기 Smoke 또는 현업 승인이 아니다. 특히 Dashboard 현재매출의 동일 시점 ERP 원천 독립 검산은 미완료다.
 
