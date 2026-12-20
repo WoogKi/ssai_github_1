@@ -16,7 +16,8 @@ try:
 except Exception:
     st = None
 
-from app.db.mssql_client import read_df, log_sql
+from functools import wraps
+from app.db.mssql_client import get_current_company_id, read_df, log_sql
 from app.db.schema_map import SCHEMA as S
 from app.db.schema_utils import al as _al_shared
 from app.db.sql_utils import sql_safe_int
@@ -128,10 +129,25 @@ ORDER BY {fields[2]}, {fields[0]}"""
 
 
 def _cache_data(ttl: int = 60, show_spinner: bool = False):
-    if st is not None and hasattr(st, "cache_data"):
-        return st.cache_data(ttl=ttl, show_spinner=show_spinner)
-    def _noop(fn): return fn
-    return _noop
+    def decorate(fn):
+        if st is None or not hasattr(st, "cache_data"):
+            return fn
+
+        @st.cache_data(ttl=ttl, show_spinner=show_spinner)
+        @wraps(fn)
+        def cached(*, company_id, **kwargs):
+            return fn(**kwargs)
+
+        @wraps(fn)
+        def scoped(**kwargs):
+            company_id = get_current_company_id()
+            if not company_id:
+                return fn(**kwargs)
+            return cached(company_id=company_id, **kwargs)
+
+        scoped.clear = cached.clear
+        return scoped
+    return decorate
 
 
 def _log_sql(sql: str, params: Any = None, tag: str = "[rddbc040]") -> None:
@@ -311,6 +327,7 @@ def search_goods_full(
     insu_cd: str = "",
     barcode: str = "",
     ven_nm_kw: str = "",
+    maker_cd: str = "",
     order_vendor_nm_kw: str = "",
     maker_manager_nm_kw: str = "",
     order_vendor_manager_nm_kw: str = "",
@@ -425,19 +442,17 @@ CROSS APPLY (
 
     from_join_calc = f"{from_join}\n{calc_apply}"
 
-    if order_vendor_nm_kw:
-        where.append(f"ISNULL({extra['order_vendor_nm']}, '') LIKE ?")
-        params.append(f"%{order_vendor_nm_kw}%")
-
     append_product_master_filter_clauses(
         where,
         params,
         {
             "physic_cd": physic_cd,
+            "maker_cd": maker_cd,
             "product_keyword": keyword,
             "insu_cd": insu_cd,
             "barcode": barcode,
             "maker_nm": ven_nm_kw,
+            "order_nm": order_vendor_nm_kw,
             "maker_manager_nm": maker_manager_nm_kw,
             "order_vendor_manager_nm": order_vendor_manager_nm_kw,
             "product_group_nm": group_name_kw,
@@ -457,12 +472,14 @@ CROSS APPLY (
         },
         expressions={
             "use_gu": f"a.{col_use}",
+            "maker_cd": f"a.{_al(C040, 'ven_cd', 'Rd04_Ven_Cd')}",
             "physic_cd": f"a.{col_physic_cd}",
             "insu_cd": f"a.{col_insu_cd}",
             "barcodes": tuple(
                 f"a.{column}" for column in (col_bar1, col_bar2, col_bar3, col_bar4, col_bar5)
             ),
             "maker_nm": extra["ven_nm"],
+            "order_vendor_nm": extra["order_vendor_nm"],
             "maker_manager_nm": extra["maker_manager_nm"],
             "order_vendor_manager_nm": extra["order_vendor_manager_nm"],
             "product_group_nm": extra["group_name"],

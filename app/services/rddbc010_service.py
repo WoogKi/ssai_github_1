@@ -12,6 +12,7 @@ import time
 from app.db.mssql_client import read_df, log_sql
 from app.db.schema_map import SCHEMA as S
 from app.db.schema_utils import al as _al_shared
+from app.services.erp_table_query_service import filter_predicate
 
 log = logging.getLogger("ssai.sims.rddbc010")
 
@@ -318,10 +319,8 @@ def search_rows(
         where.append(f"{_trim(f'Cd.{COL_TCODE}')} = ?")
         params.append(tcode)
 
-    kw_kind = _like(kind_name_kw)
-    if kw_kind:
-        where.append(f"{_trim(f'Kind.{COL_HNM}')} LIKE ?")
-        params.append(kw_kind)
+    if _clean_text(kind_name_kw):
+        where.append(filter_predicate(_trim(f'Kind.{COL_HNM}'), kind_name_kw, params))
 
     kw = _like(keyword)
     if kw:
@@ -342,20 +341,9 @@ def search_rows(
         )
         params.extend([kw] * 7)
 
-    kw_hnm = _like(hnm_kw)
-    if kw_hnm:
-        where.append(f"{_trim(f'Cd.{COL_HNM}')} LIKE ?")
-        params.append(kw_hnm)
-
-    kw_enm = _like(enm_kw)
-    if kw_enm:
-        where.append(f"{_trim(f'Cd.{COL_ENM}')} LIKE ?")
-        params.append(kw_enm)
-
-    kw_snm = _like(snm_kw)
-    if kw_snm:
-        where.append(f"{_trim(f'Cd.{COL_SNM}')} LIKE ?")
-        params.append(kw_snm)
+    for column, value in ((COL_HNM, hnm_kw), (COL_ENM, enm_kw), (COL_SNM, snm_kw)):
+        if _clean_text(value):
+            where.append(filter_predicate(_trim(f'Cd.{column}'), value, params))
 
     kw_other = _like(other_kw)
     if kw_other:
@@ -478,17 +466,14 @@ def find_group_codes_by_kind_name(kind_name: str, top: int = 50, only_active: bo
     예: '배송' 입력 시 9999 사전에서 해당 Tcode 목록 반환
     """
     top = _normalize_top(top, default=50, max_value=500)
-    kw = _like(kind_name)
-
     where = [f"{_trim(f'Cd.{COL_GCODE}')} = ?"]
     params = [GCODE_KIND]
 
     if only_active:
         where.append(_active_clause("Cd"))
 
-    if kw:
-        where.append(f"{_trim(f'Cd.{COL_HNM}')} LIKE ?")
-        params.append(kw)
+    if _clean_text(kind_name):
+        where.append(filter_predicate(_trim(f'Cd.{COL_HNM}'), kind_name, params))
 
     sql = f"""
     SELECT TOP {top}

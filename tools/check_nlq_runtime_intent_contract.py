@@ -18,6 +18,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 os.chdir(PROJECT_ROOT)
 
+from contextlib import nullcontext
+from tools.io_nlq_fixture import io_session
+
 from app.services.erp_table_nlq import resolve_registered_erp_table_nlq
 from app.services.io_nlq import (
     extract_nlq_natural_period,
@@ -96,7 +99,11 @@ def _run_router(
             }
         return {"status": unresolved_status, "params": resolved, "resolved_kind": "product"}
 
+    detail = (resolve_io_nlq(question) or {}).get("action") in {"입고명세 조회", "출고명세 조회"}
     with (
+        io_session() if detail else nullcontext(),
+        patch.object(nlq_router, "_get_io_detail_full_summary", return_value={}),
+        patch("app.services.ssai_analysis_profile_service.load_dashboard_profile", return_value={}),
         patch("app.services.datetime_tool.operating_now", return_value=FIXED_NOW),
         patch("app.services.rddbc110_service.get_rddbc110_result", service),
         patch("app.services.rddbc120_service.get_rddbc120_result", service),

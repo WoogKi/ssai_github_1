@@ -82,10 +82,13 @@ def main() -> int:
                          selected_now={"action": action}, has_selection=True, panel_active=True,
                          run_flag=False, inner_submit=False, already_rendered_this_run=True)
             exec(gate, scope)
-            expected = reason != "chat_room_change" and (
-                reason != "download_prepare" or action in {"매출처 잔고내역서", "매입처 잔고내역서"})
+            expected = reason != "chat_room_change"
             if scope["should_render"] != expected:
                 failures.append(f"panel gate mismatch: {action}/{reason}")
+            scope["panel_active"] = False
+            exec(gate, scope)
+            if scope["should_render"]:
+                failures.append(f"closed panel reopened: {action}/{reason}")
 
     if failures:
         print("RESULT: FAIL")

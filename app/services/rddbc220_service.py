@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 
 import pandas as pd
 
+from app.services.erp_table_query_service import filter_predicate
 from app.services.rddbc_io_common import (
     add_filter,
     build_result_payload,
@@ -237,15 +238,13 @@ def _base_filters(params: Dict[str, str]) -> str:
         add_filter(clauses, "Books_Stock.Rd22_Physic_Cd = %(physic_cd)s")
 
     if like_value(params.get("physic_nm")):
-        params["physic_nm_like"] = like_value(params.get("physic_nm"))
-        add_filter(clauses, "Physic_Cd.Rd04_Physic_Nm LIKE %(physic_nm_like)s")
+        add_filter(clauses, filter_predicate("Physic_Cd.Rd04_Physic_Nm", params["physic_nm"], params, key="physic_nm_like"))
 
     if clean_text(params.get("ven_cd")):
         add_filter(clauses, "Books_Stock.Rd22_Ven_Cd = %(ven_cd)s")
 
     if like_value(params.get("ven_nm")):
-        params["ven_nm_like"] = like_value(params.get("ven_nm"))
-        add_filter(clauses, "Ven_Cd.Rd03_Ven_Nm LIKE %(ven_nm_like)s")
+        add_filter(clauses, filter_predicate("Ven_Cd.Rd03_Ven_Nm", params["ven_nm"], params, key="ven_nm_like"))
 
     if clean_text(params.get("stock_cd")):
         stock_cd = clean_text(params.get("stock_cd"))
@@ -264,8 +263,7 @@ def _base_filters(params: Dict[str, str]) -> str:
         add_filter(clauses, "Books_Stock.Rd22_Stock_Apply_Cd = %(stock_apply_cd)s")
 
     if like_value(params.get("stock_apply_nm")):
-        params["stock_apply_nm_like"] = like_value(params.get("stock_apply_nm"))
-        add_filter(clauses, "Stock_Apply.Rd03_Ven_Nm LIKE %(stock_apply_nm_like)s")
+        add_filter(clauses, filter_predicate("Stock_Apply.Rd03_Ven_Nm", params["stock_apply_nm"], params, key="stock_apply_nm_like"))
 
     if clean_text(params.get("io_gu_prefix")):
         add_filter(clauses, "LEFT(Books_Stock.Rd22_Io_Gu, 1) = %(io_gu_prefix)s")
@@ -278,92 +276,92 @@ def _base_filters(params: Dict[str, str]) -> str:
 
     # 거래처그룹명
     if like_value(params.get("ven_group_nm")):
-        params["ven_group_nm_like"] = like_value(params.get("ven_group_nm"))
+        name_filter = filter_predicate("G.Rd01_Hnm", params["ven_group_nm"], params, key="ven_group_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc030 AS V
                 INNER JOIN dbo.Rddbc010 AS G
                     ON V.Rd03_Ven_Group_Gcode = G.Rd01_Gcode
                    AND V.Rd03_Ven_Group = G.Rd01_Tcode
                 WHERE V.Rd03_Ven_Cd = Books_Stock.Rd22_Ven_Cd
-                  AND G.Rd01_Hnm LIKE %(ven_group_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
     # 거래처종류명
     if like_value(params.get("ven_kind_nm")):
-        params["ven_kind_nm_like"] = like_value(params.get("ven_kind_nm"))
+        name_filter = filter_predicate("K.Rd01_Hnm", params["ven_kind_nm"], params, key="ven_kind_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc030 AS V
                 INNER JOIN dbo.Rddbc010 AS K
                     ON V.Rd03_Ven_Kind_Gcode = K.Rd01_Gcode
                    AND V.Rd03_Ven_Kind = K.Rd01_Tcode
                 WHERE V.Rd03_Ven_Cd = Books_Stock.Rd22_Ven_Cd
-                  AND K.Rd01_Hnm LIKE %(ven_kind_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
     # 제약사코드
     if clean_text(params.get("product_ven_cd")):
-        add_filter(clauses, "Physic_Cd.Rd04_Ven_Cd = %(product_ven_cd)s")
+        add_filter(clauses, filter_predicate("Physic_Cd.Rd04_Ven_Cd", params["product_ven_cd"], params, key="product_ven_cd", codes=True))
 
     # 제약사명
     if like_value(params.get("product_ven_nm")):
-        params["product_ven_nm_like"] = like_value(params.get("product_ven_nm"))
+        name_filter = filter_predicate("M.Rd03_Ven_Nm", params["product_ven_nm"], params, key="product_ven_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc030 AS M
                 WHERE M.Rd03_Ven_Cd = Physic_Cd.Rd04_Ven_Cd
-                  AND M.Rd03_Ven_Nm LIKE %(product_ven_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
     # 제품그룹명
     if like_value(params.get("product_group_nm")):
-        params["product_group_nm_like"] = like_value(params.get("product_group_nm"))
+        name_filter = filter_predicate("PG.Rd01_Hnm", params["product_group_nm"], params, key="product_group_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc010 AS PG
                 WHERE PG.Rd01_Gcode = Physic_Cd.Rd04_Physic_Group_Gcode
                   AND PG.Rd01_Tcode = Physic_Cd.Rd04_Physic_Group
-                  AND PG.Rd01_Hnm LIKE %(product_group_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
     # 제품구분명
     if like_value(params.get("product_di_nm")):
-        params["product_di_nm_like"] = like_value(params.get("product_di_nm"))
+        name_filter = filter_predicate("PD.Rd01_Hnm", params["product_di_nm"], params, key="product_di_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc010 AS PD
                 WHERE PD.Rd01_Gcode = Physic_Cd.Rd04_Physic_Di_Gcode
                   AND PD.Rd01_Tcode = Physic_Cd.Rd04_Physic_Di
-                  AND PD.Rd01_Hnm LIKE %(product_di_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
     # 제품분류명
     if like_value(params.get("product_class_nm")):
-        params["product_class_nm_like"] = like_value(params.get("product_class_nm"))
+        name_filter = filter_predicate("PF.Rd01_Hnm", params["product_class_nm"], params, key="product_class_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc010 AS PF
                 WHERE PF.Rd01_Gcode = Physic_Cd.Rd04_Physic_Flag_Gcode
                   AND PF.Rd01_Tcode = Physic_Cd.Rd04_Physic_Flag
-                  AND PF.Rd01_Hnm LIKE %(product_class_nm_like)s
+                  AND {name_filter}
             )""",
         )
 

@@ -45,11 +45,11 @@ def test_nullable_stock_numeric_contract():
         assert config['가용예정재고']['alignment'] == 'right'
         assert view['제품코드'].tolist() == source['제품코드'].tolist()
         assert view['발주일자'].iloc[0] == '2026-11-15'
-        if editing:
-            # Read-only cells use lossless presentation strings; only actual quantity is editable.
-            assert view['가용예정재고'].tolist() == ['10', '', '-2', '']
-        else:
-            assert view['가용예정재고'].iloc[1] == ''
+        for col in ('가용예정재고', '재고수량', '입고예정수량'):
+            assert pd.api.types.is_numeric_dtype(view[col])
+            assert view[col].isna().tolist() == [False, True, False, True]
+            assert config[col]['type_config']['type'] == 'number'
+        assert view['가용예정재고'].dropna().tolist() == [10, -2]
         assert 'color:#dc2626;' in editor._order_readonly_styles(view, editing=editing).loc[2, '가용예정재고']
     pd.testing.assert_frame_equal(source, saved)
 

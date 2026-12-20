@@ -233,7 +233,8 @@ class Contracts(unittest.TestCase):
         df,meta=r["df"],r["meta"]
         formatted,_,_,_=display.build_sims_table_display_config(df,action_name=TITLES["310"],meta=meta)
         self.assertEqual(formatted.loc[0,"금액"],format(int(AMOUNT),",d"))
-        self.assertEqual(formatted.loc[0,"입출금순번"],"0")
+        self.assertTrue(pd.api.types.is_integer_dtype(formatted["입출금순번"]))
+        self.assertEqual(formatted.loc[0,"입출금순번"], 0)
         self.assertEqual(formatted.loc[0,"거래처코드"],"00001")
         ctx=chat._build_sims_analysis_context_from_df(df,result=r,action_name=TITLES["310"],params={},meta=meta)
         self.assertNotIn("query_scope", facts.fit_analysis_context(ctx, 12000))
@@ -250,9 +251,13 @@ class Contracts(unittest.TestCase):
         self.assertIn(str(AMOUNT),data["csv_bytes"].decode("utf-8-sig"))
         sheet=load_workbook(BytesIO(data["excel_bytes"]),read_only=True).active
         rows=list(sheet.values)
+        sequence = sheet.cell(2, rows[0].index("입출금순번") + 1)
+        self.assertEqual((sequence.data_type, sequence.value), ("n", 0))
         self.assertEqual(rows[1][rows[0].index("금액")],str(AMOUNT))
         self.assertEqual(rows[1][rows[0].index("거래처코드")],"00001")
-        self.assertEqual(rows[1][rows[0].index("입출금일자")],"2026-11-26")
+        day = sheet.cell(2, rows[0].index("입출금일자") + 1)
+        self.assertTrue(day.is_date)
+        self.assertEqual(day.value.date(), date(2026, 11, 26))
         self.assertIn("2026-11-26",data["csv_bytes"].decode("utf-8-sig"))
         with patch.object(common,"query_scope",return_value=SCOPE),patch.object(chat.st,"session_state",{"__sims_llm_analysis_runner": lambda: None}),patch.object(chat.st,"button",return_value=True),patch.object(chat.st,"download_button"),patch.object(chat,"_run_clicked_sims_llm_analysis") as runner:
             chat._render_sims_result_actions_fragment.__wrapped__(**data)

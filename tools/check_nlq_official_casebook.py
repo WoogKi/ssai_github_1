@@ -172,6 +172,9 @@ def coverage(legacy, additions, *, ledger_registered=False, balance_registered=F
     if {"매출처 회전일보고서", "매입처 회전일보고서"} & required:
         from tools.check_vendor_turnover_l5_def import verify_registered_turnover_runtime
         supplementary = verify_registered_turnover_runtime()
+    if "발주·입고 비교" in required:
+        from tools.check_order_inbound_comparison_nlq import verify_comparison_runtime
+        supplementary.update(verify_comparison_runtime())
     # R030's dedicated detail card is panel-only in practice; record rather
     # than count a list delivery as a successful independent detail action.
     missing = required - (old.keys() | new.keys() | supplementary)
@@ -424,6 +427,16 @@ def main():
             except Exception as exc:
                 status, detail = "FAIL", f"{type(exc).__name__}: {exc}"
             result.append((f"NLQ-{int(row['순번']):04d}", status, detail))
+        # Keep historical workbook IDs and row counts immutable.
+        extra_count = 0
+        if args.casebook.resolve() == BOOK.resolve():
+            from tools.check_io_nlq_regression import io_action_boundary_cases, _evaluate_parser_case
+            boundary_cases = io_action_boundary_cases()
+            extra_count = len(boundary_cases)
+            for index, case in enumerate(boundary_cases, 1):
+                check = _evaluate_parser_case(case)
+                result.append((f"IO-BOUNDARY-{index:02d}", "PASS" if check.ok else "FAIL",
+                               f"{check.name}: {check.detail}"))
     if args.output:
         with args.output.open("w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
@@ -434,7 +447,7 @@ def main():
             print(case, status, detail)
     passed = sum(status == "PASS" for _, status, _ in result)
     print(f"official: {passed}/{len(result)} PASS")
-    return int(passed != len(rows))
+    return int(passed != len(rows) + extra_count)
 
 
 if __name__ == "__main__":

@@ -326,105 +326,6 @@ def _is_fast_numeric_column(df: pd.DataFrame, col: str) -> bool:
         return False
 
 
-def _fast_display_df(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    화면 표시용 빠른 DataFrame.
-    - 코드/명칭/일자는 문자 유지
-    - 숫자 컬럼만 numeric 유지
-    - 금액성 컬럼은 0자리 반올림
-    - 평균/단가/율/커버월수는 2자리 반올림
-    - Styler는 사용하지 않음
-    """
-    out = df.copy()
-
-    for col in out.columns:
-        s = str(col or "").strip()
-
-        if not _is_fast_numeric_column(out, col):
-            continue
-
-        num = pd.to_numeric(
-            out[col].astype(str).str.replace(",", "", regex=False),
-            errors="coerce",
-        )
-
-        int_cols = {
-            "완료월총매출",
-            "월평균매출",
-            "완료월평균매출",
-            "당월 현재매출",
-            "당월 예상매출",
-            "당월 잔여예상",
-            "전월대비매출",
-            "총매출공급가액",
-            "매출공급가액",
-            "매출세액",
-            "매출합계",
-            "평가월 현재매출",
-            "평가월 예상매출",
-            "평가월 잔여예상",
-            "다음월예상매출",
-            "3개월예상매출",
-            "6개월예상매출",
-            "부족예상금액",
-            "완료월수",
-            "매출발생월수",
-            "매입처수",
-            "총집계건수",
-        }
-        percent_cols = {
-            "당월 진척률",
-            "평가월 진척률",
-            "전월대비매출증감률",
-            "최근3개월증감률",
-            "월시점 최근3개월증감률",
-            "적용증감률",
-            "월시점 증감률",
-            "월시점 적용증감률",
-            "월시점 달성률",
-            "최근3개월수량증감률",
-            "수요증감률",
-            "수요적용증감률",
-            "평가월 수요진척률",
-            "당월 출고진척률",
-            "당월 재고충족률",
-        }
-        decimal_cols = {
-            "최근3개월평균매출",
-            "최근6개월평균매출",
-            "평균공급단가",
-            "완료월평균출고수량",
-            "최근3개월평균출고수량",
-            "최근6개월평균출고수량",
-            "당월 예상출고수량",
-            "당월 잔여예상출고수량",
-            "예상월말재고수량",
-            "부족예상수량",
-        }
-
-        if s in percent_cols:
-            out[col] = num
-        elif s in decimal_cols:
-            out[col] = num.round(2)
-        elif (
-            s in int_cols
-            or s in {"순번", "조회순번"}
-            or s.endswith("건수")
-            or "품목수" in s
-            or "거래처수" in s
-            or "매입처수" in s
-            or "재고적용처수" in s
-            or "금액" in s
-            or "매출" in s
-            or "공급가액" in s
-            or "세액" in s
-            or "가격" in s
-        ):
-            out[col] = num.round(0)
-        else:
-            out[col] = num.round(2)
-
-    return out
 
 
 def _fast_column_config(df: pd.DataFrame) -> dict:
@@ -459,8 +360,7 @@ def _fast_column_config(df: pd.DataFrame) -> dict:
         }:
             cfg[col] = st.column_config.NumberColumn(
                 s,
-                format="%.2f%%",
-                step=0.01,
+                format="%,.2f%%",
             )
         elif (
             s in {"순번", "조회순번"}
@@ -477,14 +377,12 @@ def _fast_column_config(df: pd.DataFrame) -> dict:
         ):
             cfg[col] = st.column_config.NumberColumn(
                 s,
-                format="localized",
-                step=1,
+                format="%,.0f",
             )
         else:
             cfg[col] = st.column_config.NumberColumn(
                 s,
-                format="localized",
-                step=0.01,
+                format="%,.2f",
             )
 
     return cfg
@@ -498,7 +396,7 @@ def _render_fast_dataframe(
     meta: Dict[str, Any] | None = None,
 ) -> None:
     """빠른 표 렌더링."""
-    view_df = normalize_display_df_for_streamlit(_fast_display_df(df))
+    view_df = df
     try:
         view_df, column_config, _table_width, table_height = build_sims_table_display_config(
             view_df,
@@ -517,7 +415,8 @@ def _render_fast_dataframe(
         log_sims_display_fields(df, view_df, action=action_name, render_path="panel", mode="fast")
         st.dataframe(
             view_df,
-            width="stretch",
+            placeholder="",
+            width="content",
             hide_index=True,
             height=table_height,
             column_config=column_config if column_config else None,
@@ -527,7 +426,8 @@ def _render_fast_dataframe(
         cfg = _fast_column_config(view_df)
         st.dataframe(
             view_df,
-            width="stretch",
+            placeholder="",
+            width="content",
             hide_index=True,
             height=height,
             column_config=cfg if cfg else None,
@@ -3861,232 +3761,14 @@ def _render_payload(payload: Dict[str, Any], action: str, *, submission_id: str 
                         title=title,
                     )
 
-                    # 분석/KPI 표는 최종 표시 직전에 숫자 포맷을 문자열로 확정한다.
-                    # Styler.format / column_config 경로가 안 먹는 경우를 우회한다.
-
-                def _clean_sample_text(v: Any) -> str:
-                    if v is None:
-                        return ""
-                    try:
-                        if pd.isna(v):
-                            return ""
-                    except Exception:
-                        pass
-                    s = str(v)
-                    s = s.replace("\u00a0", " ")
-                    s = re.sub(r"\s+", " ", s).strip()
-                    if s in {"None", "nan", "<NA>", "NaT"}:
-                        return ""
-                    return s
-
-                def _infer_width_px(df_src: pd.DataFrame, col_name: str) -> int:
-                    s = str(col_name or "").strip()
-                    header_len = len(s)
-
-                    if _is_large_table_for_fast_render(df_src):
-                        return _fast_width_px_for_large_table(df_src, col_name)
-
-                    try:
-                        sample = (
-                            df_src[col_name]
-                            .head(200)
-                            .map(_clean_sample_text)
-                            .tolist()
-                        )
-                        max_len = max([header_len] + [len(x) for x in sample])
-                    except Exception:
-                        max_len = header_len
-
-                    # 0) 컬럼명 기준 고정 우선폭
-                    fixed_width_map = {
-                        # 공통 코드/ID
-                        "순번": 60,
-                        "그룹코드": 90,
-                        "상세코드": 90,
-                        "항목코드": 90,
-                        "사용자코드": 95,
-                        "사용자ID": 150,
-                        "사번": 95,
-                        "제품코드": 95,
-                        "거래처코드": 95,
-                        "보험코드": 95,
-                        "바코드": 130,
-
-                        # 명칭/이름
-                        "사용자명": 180,
-                        "부서명": 120,
-                        "직책": 95,
-                        "영업지역": 120,
-                        "재고위치": 110,
-                        "거래처명": 220,
-                        "제품명": 220,
-                        "상품명": 220,
-                        "한글명": 220,
-                        "코드종류": 170,
-                        "영문명": 170,
-                        "약칭": 120,
-
-                        # 등록/수정
-                        "등록자": 120,
-                        "수정자": 120,
-                        "등록일자": 95,
-                        "수정일자": 95,
-                        "등록일시": 150,
-                        "수정일시": 150,
-
-                        # 연락처/기타
-                        "이메일": 220,
-                        "휴대폰": 120,
-                        "전화번호": 120,
-                        "사무실전화": 120,
-                        "기타1": 180,
-                        "기타2": 180,
-                        "기타3": 180,
-                        "비고": 260,
-                        "설명": 260,
-                        "메모": 260,
-                        "주소": 320,
-
-                        # 숫자성
-                        "계산단위": 90,
-                        "보험가격": 110,
-                        "보험단가": 110,
-                        "이전보험가격": 120,
-                        "이전보험단가": 120,
-                        "단가": 100,
-                    }
-
-                    if s in fixed_width_map:
-                        return fixed_width_map[s]
-
-                    # 1) 날짜/시간
-                    if any(k in s for k in ("등록일자", "수정일자", "일자", "날짜")):
-                        return 95
-                    if any(k in s for k in ("등록일시", "수정일시", "일시", "시간")):
-                        return 150
-
-                    # 2) 코드류
-                    if _is_code_col_name(s):
-                        return 90
-
-                    # 3) 숫자류
-                    if _is_numeric_col(df_src, col_name):
-                        if max_len <= 6:
-                            return 90
-                        if max_len <= 12:
-                            return 110
-                        return 130
-
-                    # 4) 이름/명칭류
-                    if any(k in s for k in ("명", "이름", "거래처", "사용자", "제품", "부서", "직책", "영업지역")):
-                        if max_len <= 8:
-                            return 110
-                        if max_len <= 16:
-                            return 150
-                        return 220
-
-                    # 5) 설명/주소/비고류
-                    if any(k in s for k in ("주소", "비고", "설명", "메모", "기타")):
-                        if max_len <= 20:
-                            return 180
-                        if max_len <= 40:
-                            return 260
-                        return 360
-
-                    # 6) 일반 텍스트
-                    px = 28 + max_len * 9
-                    if px < 85:
-                        px = 85
-                    if px > 320:
-                        px = 320
-                    return int(px)
-                
-                def _number_col_config(df_src: pd.DataFrame, name: str):
-                    s = str(name or "").strip()
-                    if not _is_numeric_col(df_src, name):
-                        return None
-
-                    width_px = _infer_width_px(df_src, name)
-
-                    if s == "계산단위":
-                        return st.column_config.NumberColumn(
-                            s,
-                            format="localized",
-                            step=0.001,
-                            width=width_px,
-                        )
-
-                    if s in {
-                        "당월 진척률",
-                        "최근3개월증감률",
-                        "적용증감률",
-                        "월시점 증감률",
-                        "월시점 적용증감률",
-                        "월시점 달성률",
-                        "최근3개월수량증감률",
-                        "수요증감률",
-                        "수요적용증감률",
-                        "평가월 수요진척률",
-                        "당월 출고진척률",
-                        "당월 재고충족률",
-                    }:
-                        return st.column_config.NumberColumn(
-                            s,
-                            format="%.2f%%",
-                            step=0.01,
-                            width=width_px,
-                        )
-
-                    if _is_decimal_col_name(s):
-                        return st.column_config.NumberColumn(
-                            s,
-                            format="localized",
-                            step=0.01,
-                            width=width_px,
-                        )
-
-                    return st.column_config.NumberColumn(
-                        s,
-                        format="localized",
-                        step=1,
-                        width=width_px,
-                    )
-
-                def _text_col_config(df_src: pd.DataFrame, name: str):
-                    return st.column_config.TextColumn(
-                        str(name or ""),
-                        width=_infer_width_px(df_src, name),
-                    )
-
+                # Keep trend-specific repeated labels, but share the column and null policy.
                 column_config = {}
-                for c in view_df.columns:
-                    num_cfg = _number_col_config(view_df, c)
-                    if num_cfg is not None:
-                        column_config[c] = num_cfg
-                    else:
-                        column_config[c] = _text_col_config(view_df, c)
-
-                # 품목별 매출 추세 분석 전용: 좌측 주요 컬럼 고정
-                if is_sales_trend_payload:
-                    pinned_widths = {
-                        "순번": 60,
-                        "기준월": 90,
-                        "제품코드": 95,
-                        "제품명": 260,
-                        "규격": 110,
-                        "제조사명": 160,
-                    }
-
-                    for c, w in pinned_widths.items():
-                        if c in view_df.columns:
-                            column_config[c] = _pinned_text_column_config(c, w)
-
-                table_width = int(
-                    min(
-                        max(sum(_infer_width_px(view_df, c) for c in view_df.columns) + 80, 900),
-                        2600,
+                table_width = 900
+                if not _is_large_table_for_fast_render(view_df, meta):
+                    view_df, column_config, table_width, _ = build_sims_table_display_config(
+                        view_df, action_name=action, meta=meta, add_row_no=False,
+                        min_width=900, max_width=2600,
                     )
-                )
 
                 if is_sales_trend_payload:
                     _render_simple_analysis_header(payload)
@@ -4138,6 +3820,7 @@ def _render_payload(payload: Dict[str, Any], action: str, *, submission_id: str 
                         try:
                             st.dataframe(
                                 view_df,
+                                placeholder="",
                                 width=table_width,
                                 hide_index=True,
                                 height=520,
@@ -4147,6 +3830,7 @@ def _render_payload(payload: Dict[str, Any], action: str, *, submission_id: str 
                             log.warning("[PANEL_SALES_TREND_STYLE_FAIL] fallback to plain dataframe")
                             st.dataframe(
                                 view_df,
+                                placeholder="",
                                 width=table_width,
                                 hide_index=True,
                                 height=520,
@@ -4173,6 +3857,7 @@ def _render_payload(payload: Dict[str, Any], action: str, *, submission_id: str 
                             )
                         st.dataframe(
                             table_value,
+                            placeholder="",
                             width=table_width,
                             hide_index=True,
                             height=420,
@@ -4363,6 +4048,7 @@ def _render_panel_result_actions_fragment(
         if can_export_excel:
             st.download_button(
                 "🧾 CSV로 저장",
+                on_click="ignore",
                 data=csv_bytes,
                 file_name=csv_name,
                 mime="text/csv",
@@ -4383,6 +4069,7 @@ def _render_panel_result_actions_fragment(
             if excel_bytes is not None:
                 st.download_button(
                     "⬇ Excel로 저장",
+                    on_click="ignore",
                     data=excel_bytes,
                     file_name=xlsx_name,
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -4647,6 +4334,9 @@ def _render_panel_result_actions_lazy(
     else:
         t0 = dt.datetime.now()
 
+        from app.services.utils import trim_result_text
+        from app.ui.sims_table_display import prepare_result_dates
+        download_df = prepare_result_dates(trim_result_text(download_df))
         csv_buf = io.StringIO()
         download_df.to_csv(csv_buf, index=False, encoding="utf-8-sig")
         csv_bytes = csv_buf.getvalue().encode("utf-8-sig")
@@ -4818,7 +4508,8 @@ def _write_supplier_stock_shortage_excel_if_any(writer: Any, df: pd.DataFrame, e
     if not isinstance(detail_df, pd.DataFrame) or detail_df.empty:
         return False
     summary_df = df.copy()
-    detail_excel_df = detail_df.copy()
+    from app.services.utils import trim_result_text
+    detail_excel_df = trim_result_text(detail_df)
     summary_df.to_excel(writer, index=False, sheet_name="매입처별요약")
     detail_excel_df.to_excel(writer, index=False, sheet_name="제품매입처상세")
     _apply_sims_excel_number_formats(writer, summary_df, "매입처별요약", engine)
@@ -4838,7 +4529,8 @@ def _xlsx_bytes(df: pd.DataFrame) -> Optional[bytes]:
         except Exception:
             return None
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine=engine) as w:
+    options = {"options": {"strings_to_formulas": False}} if engine == "xlsxwriter" else {}
+    with pd.ExcelWriter(buf, engine=engine, engine_kwargs=options) as w:
         if not _write_supplier_stock_shortage_excel_if_any(w, df, engine):
             df.to_excel(w, index=False, sheet_name="SIMS")
             _apply_sims_excel_number_formats(w, df, "SIMS", engine)
@@ -4846,6 +4538,8 @@ def _xlsx_bytes(df: pd.DataFrame) -> Optional[bytes]:
 
 
 def _apply_sims_excel_number_formats(writer: Any, df: pd.DataFrame, sheet_name: str, engine: str) -> None:
+    from app.services.utils import preserve_result_text_cells
+    preserve_result_text_cells(writer, sheet_name)
     money_cols = {
         "완료월총매출",
         "월평균매출",

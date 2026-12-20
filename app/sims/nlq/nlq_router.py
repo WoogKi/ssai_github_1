@@ -60,7 +60,7 @@ _DASHBOARD_STAFF_LABELS = {
     for label in filter_labels(ORDER_CALCULATION, key)
 }
 _DASHBOARD_NLQ_CONDITION_LABELS = (
-    *_DASHBOARD_STAFF_LABELS, "제약사", "제조사", "발주처", "담당자",
+    *_DASHBOARD_STAFF_LABELS, "제약사명", "제조사명", "제약사", "제조사", "발주처", "담당자",
     "재고기준", "재고위치", "제품그룹", "제품구분", "제품분류",
     "거래처그룹", "거래처종류", "입출고구분",
 )
@@ -1384,15 +1384,20 @@ def _is_explicit_codes_master_intent(txt: str) -> bool:
 
 
 def _registered_detail_titles():
+    from app.sims.meta.erp_table_feature_registry import ORDER_INBOUND_COMPARISON as comparison
     from app.services.erp_table_nlq import _LEDGER_ACTIONS
     from app.services.vendor_balance_nlq import TITLES
     from app.sims.meta.rddbc_payment_meta import ACTION_TITLES
     from app.services.vendor_turnover_report import TITLES as TURNOVER_TITLES
     return {**ACTION_TITLES, **_LEDGER_ACTIONS, **TITLES, **TURNOVER_TITLES,
+            comparison.table_key: comparison.actions[0].action,
             "balance_unspecified": "잔고내역서 조회 안내", "turnover_unspecified": "회전일보고서 조회 안내"}
 
 
 def _registered_detail_request(text, state, room):
+    from app.services.order_inbound_comparison_nlq import match_comparison
+    if match_comparison(text):
+        return "order_inbound_comparison", text, {}
     from app.services.payment_nlq import is_detail_edit, match_payment, revision
     from app.services.erp_table_nlq import ledger_mode_edit, match_ledger_nlq
     from app.services.vendor_balance_nlq import condition_edit, match_balance
@@ -1631,7 +1636,7 @@ def _run_registered_detail(request, room, state):
             plan = dict(plan, params=dict(plan["params"], filters=filters))
         else:
             phase = "parse"
-            want_pick = bool(re.search(r"\s거래처\s*후보선택$", phrase))
+            want_pick = table != "order_inbound_comparison" and bool(re.search(r"\s거래처\s*후보선택$", phrase))
             if want_pick:
                 phrase = re.sub(r"\s거래처\s*후보선택$", "", phrase)
             plan = resolve_registered_erp_table_nlq(
@@ -1656,6 +1661,12 @@ def _run_registered_detail(request, room, state):
                     feature.required_permission, expected=previous.get("query_scope")
                 )
             _clear_pending_product_pick(state)
+            if table == "order_inbound_comparison":
+                from app.services.order_inbound_comparison_nlq import resolve_conditions
+                phase = "candidate"
+                condition_hint = resolve_conditions(plan, scope)
+                if condition_hint:
+                    raise ValueError("비교 조건 확인 필요")
             if table.endswith(("_balance", "_turnover")):
                 from app.services.vendor_balance_nlq import resolve_entities
                 phase = "candidate"
@@ -1752,11 +1763,18 @@ def _run_registered_detail(request, room, state):
                 )
         phase = "verify_source"
         meta = source["meta"]
+        if table == "order_inbound_comparison" and plan.get("dc_first"):
+            from app.services.order_inbound_comparison import DC_PRIORITY
+            meta["display_priority"] = DC_PRIORITY
         if (
             meta.get("query_scope") != scope
             or meta.get("full_source_verified") is not True
         ):
             raise PermissionError
+        # The comparison panel intentionally omits df on a verified empty result.
+        if (table == "order_inbound_comparison" and "df" not in source
+                and meta.get("result_status") == "no_data" and meta["row_count_total"] == 0):
+            source["df"] = pd.DataFrame()
         full = source["df"]
         if len(full) != meta["row_count_total"]:
             raise ValueError("전체 원본 건수를 확인할 수 없습니다.")
@@ -2236,7 +2254,7 @@ def _strip_analytics_tail(value: Any) -> str:
     if not s:
         return ""
 
-    for sep in [",", "/", " / ", " , "]:
+    for sep in ["/", " / "]:
         if sep in s:
             s = s.split(sep, 1)[0].strip()
 
@@ -2395,8 +2413,13 @@ def _cleanup_analytics_named_params(
             maker = ""
         if product_maker == "별":
             product_maker = ""
-        out["maker_nm"] = maker
-        out["product_ven_nm"] = product_maker
+        # Group-label cleanup must not turn a parsed manufacturer code into a name LIKE.
+        if (out.get("maker_cd") or out.get("product_ven_cd")) and not explicit_named.get("maker_nm"):
+            out.pop("maker_nm", None)
+            out.pop("product_ven_nm", None)
+        else:
+            out["maker_nm"] = maker
+            out["product_ven_nm"] = product_maker
 
     # 제조사명은 서비스 쪽에서 product_ven_nm을 주로 사용하므로 동기화
     if out.get("maker_nm") and not out.get("product_ven_nm"):
@@ -2573,6 +2596,7 @@ def _extract_analytics_shortage_grade(txt: str) -> str:
 
 
 def _build_analytics_params(txt: str, action: str) -> Dict[str, Any]:
+    from app.services.erp_table_query_service import FilterInputError
     from app.services.product_master_filter_contract import (
         extract_product_prescription_semantic,
         has_product_prescription_semantic_conflict,
@@ -2584,6 +2608,8 @@ def _build_analytics_params(txt: str, action: str) -> Dict[str, Any]:
     try:
         from app.services.io_nlq import extract_params
         params = extract_params(semantic_text)
+    except FilterInputError:
+        raise
     except Exception:
         params = {}
 
@@ -2893,15 +2919,19 @@ def _analytics_nlq_option_codes(field: str) -> list[str]:
         return []
 
 
-def _context_business_code_pairs(text: str, labels: tuple[str, ...]) -> list[tuple[str, str]]:
-    """Read only pairs directly adjacent to a condition label."""
+def _business_pair_patterns(labels: tuple[str, ...]):
     label_pattern = "|".join(re.escape(label) for label in labels)
     code_pattern = r"([A-Za-z0-9_-]+)\s*:\s*([A-Za-z0-9_-]+)"
-    found: list[tuple[str, str]] = []
-    for pattern in (
+    return (
         rf"(?<![A-Za-z0-9_-]){code_pattern}\s*(?:{label_pattern})",
         rf"(?:{label_pattern})\s*{code_pattern}(?![A-Za-z0-9_-])",
-    ):
+    )
+
+
+def _context_business_code_pairs(text: str, labels: tuple[str, ...]) -> list[tuple[str, str]]:
+    """Read only pairs directly adjacent to a condition label."""
+    found: list[tuple[str, str]] = []
+    for pattern in _business_pair_patterns(labels):
         for match in re.finditer(pattern, str(text or "")):
             gcode = normalize_business_code(match.group(1))
             tcode = normalize_business_code(match.group(2))
@@ -2912,6 +2942,18 @@ def _context_business_code_pairs(text: str, labels: tuple[str, ...]) -> list[tup
 
 def _resolve_explicit_product_di_contract(text: str) -> list[str]:
     return [f"{gcode}:{tcode}" for gcode, tcode in _context_business_code_pairs(text, ("제품구분",)) if gcode == "0004"]
+
+
+def _matching_business_codes(gcode, names):
+    from app.services.erp_table_query_service import split_filter_values
+    from app.sims.views.analytics_views import _load_code_options
+
+    terms = [term.casefold() for name in names for term in split_filter_values(name)]
+    return list(dict.fromkeys(
+        code for option in _load_code_options(gcode)
+        if (code := normalize_business_code(option.get("code")))
+        and any(term in str(option.get("name") or "").casefold() for term in terms)
+    ))
 
 
 def _resolve_explicit_product_class_contract(params: Dict[str, Any], text: str) -> dict[str, Any]:
@@ -2939,19 +2981,9 @@ def _resolve_explicit_product_class_contract(params: Dict[str, Any], text: str) 
     name_values = _analytics_nlq_name_values(params, "product_class_list")
     if not name_values:
         return {}
-    try:
-        from app.sims.views.analytics_views import _load_code_options
-
-        options = _load_code_options("0031")
-    except Exception:
-        return {}
-    name = name_values[0]
-    for option in options:
-        if str(option.get("name") or "").strip() != name:
-            continue
-        tcode = normalize_business_code(option.get("code"))
-        if tcode:
-            return {"tax_pairs": [f"0031:{tcode}"], "legacy_codes": []}
+    matches = _matching_business_codes("0031", name_values)
+    if matches:
+        return {"tax_pairs": [f"0031:{code}" for code in matches], "legacy_codes": []}
     return {}
 
 
@@ -3157,6 +3189,30 @@ def _apply_company_default_to_analytics_nlq(
     product_di_name_values = _analytics_nlq_name_values(out, "product_di_list")
     semantic_product_di = str(out.get("product_prescription_semantic") or "").strip()
     explicit_product_di_pairs = _resolve_explicit_product_di_contract(text)
+    explicit_product_class = _resolve_explicit_product_class_contract(out, text)
+    # Only a second, independently labelled name restricts an explicit
+    # business-code pair. A Panel selection caption is not another filter.
+    if explicit_product_di_pairs or explicit_product_class:
+        from app.services.io_nlq import _extract_io_compound_named_values
+
+        remaining = _strip_analytics_action_phrases(text, action)
+        for pattern in reversed(_business_pair_patterns(("제품구분", "제품분류", "특수관리제품"))):
+            remaining = re.sub(pattern, " ", remaining)
+        names = _extract_io_compound_named_values(remaining)
+        for key, gcode, selected in (
+            ("product_di_nm", "0004", explicit_product_di_pairs),
+            ("product_class_nm", "0031", explicit_product_class.get("tax_pairs")),
+            ("product_class_nm", "0028", explicit_product_class.get("legacy_codes")),
+        ):
+            if not selected or not names.get(key) or not _context_business_code_pairs(
+                text, ("제품구분",) if key == "product_di_nm" else ("제품분류", "특수관리제품")
+            ):
+                continue
+            matches = set(_matching_business_codes(gcode, [names[key]]))
+            selected[:] = [pair for pair in selected if pair.split(":")[-1] in matches]
+            if not selected:
+                out["__analytics_filter_error"] = "제품구분·분류 코드와 명칭에 동시에 일치하는 후보가 없습니다."
+                return out
     if semantic_product_di:
         explicit_keys.add("product_di_list")
         out["product_di_list"] = []
@@ -3174,7 +3230,6 @@ def _apply_company_default_to_analytics_nlq(
     if product_di_code_values and not explicit_product_di_pairs:
         out["product_di_list"] = list(product_di_code_values)
         out["dashboard_product_di_list"] = list(product_di_code_values)
-    explicit_product_class = _resolve_explicit_product_class_contract(out, text)
     product_class_code_values = _analytics_nlq_code_values(out, "product_class_list")
     product_class_name_values = _analytics_nlq_name_values(out, "product_class_list")
     if explicit_product_class:
@@ -3758,7 +3813,17 @@ def _try_handle_analytics_nlq(
     if not callable(fn):
         return False
 
-    params = _build_analytics_params(t, action)
+    from app.services.erp_table_query_service import FilterInputError
+    try:
+        params = _build_analytics_params(t, action)
+    except FilterInputError as exc:
+        push_sims_result_to_chat({
+            "final": True, "type": "text", "title": action, "action": action,
+            "data": str(exc), "message": str(exc),
+            "meta": {"nlq": True, "result_status": "input_required",
+                     "service_call_skipped": True, "source_call_count": 0},
+        }, action)
+        return True
     unsupported_filters = _unsupported_customer_forecast_filters(action, params, t)
     if unsupported_filters:
         payload = _customer_forecast_filter_guard_payload(t, action, params, unsupported_filters)
@@ -3833,6 +3898,14 @@ def _try_handle_analytics_nlq(
         session_state=session_state,
         logger=logger,
     )
+    if message := params.get("__analytics_filter_error"):
+        push_sims_result_to_chat({
+            "final": True, "type": "text", "title": action, "action": action,
+            "data": message, "message": message,
+            "meta": {"nlq": True, "result_status": "input_required",
+                     "service_call_skipped": True, "source_call_count": 0},
+        }, action)
+        return True
     from app.services.analytics_sales_trend_service import normalize_analytics_stock_source_params
     params = normalize_analytics_stock_source_params(params)
     adapter_sources = dict(params.pop("__analysis_default_sources", {}) or {})
@@ -6374,6 +6447,8 @@ def _extract_dashboard_nlq_conditions(text: str) -> tuple[dict[str, str], str]:
         residual_parts.append(source[cursor:match.start()])
         label = str(match.group("label") or "").strip()
         label = _DASHBOARD_STAFF_LABELS.get(label, label)
+        if label in ("제약사명", "제조사명"):
+            label = label[:-1]
         value = _dashboard_nlq_residual(str(match.group("value") or ""))
         # A bare supplier label (for example, "발주처 담당자 김") still
         # explicitly selects the Dashboard supplier mode.  Keep it even when
@@ -7235,10 +7310,10 @@ def _try_handle_io_nlq(
     params = dict(parsed.get("params") or {})
     if not action:
         return False
-    if action == "발주 계산" and params.get("_ambiguous_order_type"):
+    if action == "조회조건 확인" or (action == "발주 계산" and params.get("_ambiguous_order_type")):
         message = parsed["condition_hint"]
         push_sims_result_to_chat({
-            "final": True, "type": "text", "title": "발주 유형 확인", "action": action,
+            "final": True, "type": "text", "title": action if action == "조회조건 확인" else "발주 유형 확인", "action": action,
             "params": {}, "data": message, "message": message,
             "meta": {"nlq": True, "nlq_query": txt, "result_status": "input_required",
                      "service_call_skipped": True, "source_call_count": 0},
@@ -7405,6 +7480,24 @@ def _try_handle_io_nlq(
                source_call_count=0)
         logger.info("[sims.help] reason=unconsumed_detail_condition action=%s erp_call_count=0", action)
         return True
+
+    if action in {"입고명세 조회", "출고명세 조회"}:
+        # These legacy services do not use the registered ERP query wrapper.
+        from app.services.erp_table_query_service import query_scope
+        from app.services.ssai_permission_policy import get_required_permission
+
+        try:
+            query_scope(get_required_permission(action=action), fresh=False)
+        except PermissionError as exc:
+            push_sims_result_to_chat({
+                "final": True, "type": "text", "action": action, "title": "SIMS 조회 권한 확인",
+                "data": str(exc), "message": str(exc),
+                "meta": {"nlq": True, "result_status": "permission_denied",
+                         "service_call_skipped": True, "source_call_count": 0},
+            }, action)
+            _trace("finish", trace_action=action, result_status="permission_denied",
+                   rows=0, source_stage="authorization", source_call_count=0)
+            return True
 
     try:
         from app.sims.meta.erp_table_feature_registry import get_action_spec

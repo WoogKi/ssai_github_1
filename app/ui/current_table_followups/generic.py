@@ -366,13 +366,14 @@ def _first_series_for_column(df: pd.DataFrame, col: str) -> pd.Series:
         return pd.Series(dtype="object")
 
 
+def _filter_value_start(value: str, *, strip_particle=True) -> str:
+    raw = re.sub(r"^[=:：]+\s*", "", value.strip())
+    return re.sub(r"^(?:은|는|이|가|을|를|의)\s+", "", raw) if strip_particle else raw
+
+
 def _strip_common_filter_value(value: str, *, known_values: pd.Series | None = None) -> str:
     """컬럼명 뒤에 붙은 값에서 실행어/조사/구분자를 제거한다."""
-    raw = str(value or "").strip()
-    raw = re.sub(r"^[=:：]+\s*", "", raw)
-    # A particle after the column label has a token boundary. Never strip
-    # particle-like syllables from the beginning of an entity name.
-    raw = re.sub(r"^(?:은|는|이|가|을|를|의)(?=\s)", "", raw).strip()
+    raw = _filter_value_start(str(value or ""), strip_particle=False)
     v = _norm_col_name(raw)
     if not v:
         return ""
@@ -395,6 +396,9 @@ def _strip_common_filter_value(value: str, *, known_values: pd.Series | None = N
                 break
 
     v = re.sub(r"[?？!！,.。]+$", "", v).strip()
+    # "제품명 가 상세조회": only consume a particle when there is a value after it.
+    if len(v) > 1 and _filter_value_start(raw) != raw:
+        v = v[1:]
     if command_removed and v:
         # Prefer the literal source value when a name itself ends in a particle.
         literal_match = known_values is not None and _series_compact_for_filter(known_values).str.contains(
@@ -649,7 +653,7 @@ def _explicit_common_filter_conditions(df: pd.DataFrame, query: str) -> list[str
     return conditions
 
 
-def _find_common_column_filter(df: pd.DataFrame, query: str) -> tuple[str, str]:
+def _find_common_column_filter(df: pd.DataFrame, query: str, *, literal=False) -> tuple[str, str]:
     """
     '현재표 <컬럼명> <값> 상세히 보여줘' 형태를 찾아
     (실제 컬럼명, 정규화된 필터값)을 반환한다.
@@ -723,6 +727,16 @@ def _find_common_column_filter(df: pd.DataFrame, query: str) -> tuple[str, str]:
             continue
         if value in {"전체", "전부", "모두", "자료", "데이터"}:
             continue
+        if literal and col.endswith(("명", "코드")):
+            # Use the normalized match only for syntax; retain punctuation, case and separators.
+            tail = _filter_value_start(str(query)[raw_end:], strip_particle=len(value) > 1)
+            consumed = 0
+            for end, char in enumerate(tail, start=1):
+                consumed += len(_norm_col_name(char))
+                if consumed >= len(value):
+                    break
+            if consumed and _norm_col_name(tail[:end]) == value:
+                value = tail[:end] + re.match(r"[)\]},]*", tail[end:])[0]
         return col, value
 
     return "", ""
@@ -842,8 +856,10 @@ def _resolve_unlabeled_current_table_value(df: pd.DataFrame, query: str) -> dict
 
     matches: list[tuple[str, str, int, int]] = []
     for authority, col, priority in approved:
-        values = _series_compact_for_filter(_first_series_for_column(df, col))
-        mask = values.str.contains(re.escape(value_norm), na=False, regex=True)
+        source = _first_series_for_column(df, col)
+        values = _series_compact_for_filter(source)
+        mask = (source.astype("string").str.strip().eq(candidate).fillna(False)
+                if authority.endswith("_code") else values.str.contains(value_norm, na=False, regex=False))
         if not bool(mask.any()):
             continue
         exact_count = int(values.eq(value_norm).sum())
@@ -1285,7 +1301,8 @@ def _build_common_group_summary(
                 nums = [int(v) for v in selected[exact_amount].dropna()]
                 row.extend((len(selected), sum(nums) if nums else None if len(selected) else 0))
             records.append(row)
-        return pd.DataFrame(records, columns=columns, dtype=object)
+        from app.ui.current_table_followups.time_grouping import sort_time_groups
+        return sort_time_groups(pd.DataFrame(records, columns=columns, dtype=object), group_col)
     out = g.size().reset_index(name="행수")
 
     distinct_col, distinct_label = _distinct_label_for_group(work, group_col=group_col)
@@ -1350,7 +1367,10 @@ def _build_common_group_summary(
         "당월 진척률",
         "평가월 진척률",
     ]
-    if group_col == "추세판정":
+    if group_col in {"일자", "요일", "주", "월", "연도"}:
+        from app.ui.current_table_followups.time_grouping import sort_time_groups
+        out = sort_time_groups(out, group_col)
+    elif group_col == "추세판정":
         out["_sort"] = out[group_col].map(_trend_sort_key)
         out = out.sort_values(["_sort", group_col], ascending=[True, True]).drop(columns=["_sort"])
     else:
@@ -1494,6 +1514,16 @@ def _common_rank_limit(query: str, top_n: int) -> tuple[bool, int]:
     return bool(direction), limit
 
 
+def _text_predicate(series, value, *, code=False, quoted=False):
+    from app.services.erp_table_query_service import split_filter_values
+
+    values = [value] if quoted else split_filter_values(value, codes=code)
+    strings = series.astype("string").str.strip()
+    if code:
+        return strings.isin(values)
+    return strings.str.contains("|".join(map(re.escape, values)), case=False, na=False)
+
+
 def _apply_role_predicates(df, body, roles, aliases):
     """Consume explicit predicates, leaving group/rank tokens for the same source."""
     from datetime import datetime
@@ -1520,13 +1550,8 @@ def _apply_role_predicates(df, body, roles, aliases):
         if not value or (not quoted and value.upper() in
                 {"별","조회","조히","검색","집계","합계","순위","목록","상세","TOP","LOW","금액","상위","하위"}):
             raise ValueError("검색할 컬럼과 값을 함께 입력해 주세요.")
-        if m[2].strip() or col in codes or col == roles.get("split"):
-            mask = work[col].astype("string").str.strip().eq(value).fillna(False)
-        else:
-            needle = _norm_col_name(value)
-            if not needle:
-                raise ValueError("검색할 명칭을 확인해 주세요.")
-            mask = _series_compact_for_filter(work[col]).str.contains(needle, regex=False, na=False)
+        exact = col in codes or col == roles.get("split") or (m[2].strip() and not col.endswith("명"))
+        mask = _text_predicate(work[col], value, code=exact, quoted=quoted)
         work = work.loc[mask]
         filtered = True
         return " "
@@ -1537,7 +1562,7 @@ def _apply_role_predicates(df, body, roles, aliases):
     # not take the rest of 거래처 담당자명별 as a literal search value.
     if fields:
         body = re.sub(rf"(?<!\S)(?:(?:{labels})\s*(?:별|기준)(?=\s|$)|"
-                      rf"({labels})(\s*[:=]\s*|\s+)('[^']+'|\"[^\"]+\"|[^\s,]+))",
+                      rf"({labels})(\s*[:=]\s*|\s+)('[^']+'|\"[^\"]+\"|[^\s,]+(?:(?:\s*,\s*|\s+\+\s+)[^\s,]+)*))",
                       lambda m: text_value(m) if m[1] else m[0], body)
     for term, predicates in roles.get("literal_codes", {}).items():
         body, count = re.subn(r"(?<!\S)" + re.escape(term) + r"(?:만)?(?=\s|$)", " ", body)
@@ -2095,7 +2120,8 @@ def handle_common_column_filter_followup(
         ))
 
     # 2) 문자/코드값 포함 필터: 현재표 제조사명 한미 상세히 보여줘
-    col, value_norm = _find_common_column_filter(df, t)
+    col, value_norm = _find_common_column_filter(df, t, literal=True)
+    code = col.endswith("코드")
     if not col or col not in df.columns or not value_norm:
         if callable(push_notice) and _has_common_filter_intent(t):
             candidate = _extract_common_filter_candidate(t)
@@ -2104,6 +2130,9 @@ def handle_common_column_filter_followup(
                 if unlabeled.get("status") == "resolved":
                     col = str(unlabeled.get("column") or "")
                     value_norm = str(unlabeled.get("value_norm") or "")
+                    code = unlabeled["authority"].endswith("_code")
+                    if code:
+                        value_norm = unlabeled["value"]
                 elif unlabeled.get("status") == "ambiguous":
                     columns = [str(v) for v in unlabeled.get("columns") or []]
                     return bool(push_notice(
@@ -2168,9 +2197,16 @@ def handle_common_column_filter_followup(
             return False
 
     try:
-        compact_values = _series_compact_for_filter(_first_series_for_column(df, col))
-        mask = compact_values.str.contains(re.escape(value_norm), na=False, regex=True)
+        series = _first_series_for_column(df, col)
+        if code or col.endswith("명"):
+            quoted = len(value_norm) >= 2 and value_norm[0] in ("'", '"') and value_norm[-1] == value_norm[0]
+            mask = _text_predicate(series, value_norm[1:-1] if quoted else value_norm, code=code, quoted=quoted)
+        else:
+            mask = _series_compact_for_filter(series).str.contains(value_norm, na=False, regex=False)
         filtered = df.loc[mask].copy()
+    except ValueError as exc:
+        return bool(push_notice(title="검색조건 확인", action="조회 안내", message=str(exc),
+                                query_summary="현재표 / 검색조건 확인", source_query=t))
     except Exception:
         try:
             log.exception("[chat.followup_table] common column filter failed col=%r value=%r", col, value_norm)

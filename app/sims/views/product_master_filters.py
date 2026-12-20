@@ -137,6 +137,12 @@ def render_product_master_filters(
             current = next((i for i, label in enumerate(labels) if options[label] == values.get(key)), 0)
             choice = col.selectbox('보험 구분' if col is a else '전문/일반', labels, index=current, key=f'{prefix}_{key}_{ns}')
             extra[key] = options[choice]
+    if not compact:
+        from app.services.product_master_filter_contract import extract_manufacturer_code
+        maker_cd = extract_manufacturer_code(maker_nm or "", value_only=True)
+        if maker_cd:
+            extra["maker_cd"] = maker_cd
+            maker_nm = ""
     return {
         **extra,
         "physic_cd": str(physic_cd or "").strip(),

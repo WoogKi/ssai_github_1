@@ -33,6 +33,7 @@ from app.services.product_master_filter_contract import (
     add_named_product_prescription_filter,
 )
 
+from app.services.erp_table_query_service import filter_predicate
 from app.services.rddbc_io_common import (
     build_result_payload,
     clean_text,
@@ -766,48 +767,42 @@ def _build_filters(params: Dict[str, Any]) -> str:
         _add_filter(clauses, supplier_scope_sql)
 
     if like_value(params.get("physic_nm")):
-        params["physic_nm_like"] = like_value(params.get("physic_nm"))
-        _add_filter(clauses, "Physic_Cd.Rd04_Physic_Nm LIKE %(physic_nm_like)s")
+        _add_filter(clauses, filter_predicate("Physic_Cd.Rd04_Physic_Nm", params["physic_nm"], params, key="physic_nm_like"))
 
     # 거래처
     if clean_text(params.get("ven_cd")):
         _add_filter(clauses, "Out_Put.Rd12_Ven_Cd = %(ven_cd)s")
 
     if like_value(params.get("ven_nm")):
-        params["ven_nm_like"] = like_value(params.get("ven_nm"))
-        _add_filter(clauses, "Ven_Cd.Rd03_Ven_Nm LIKE %(ven_nm_like)s")
+        _add_filter(clauses, filter_predicate("Ven_Cd.Rd03_Ven_Nm", params["ven_nm"], params, key="ven_nm_like"))
 
     # 매입처
     if clean_text(params.get("buy_cd")):
         _add_filter(clauses, "Out_Put.Rd12_In_Ven_Cd = %(buy_cd)s")
 
     if like_value(params.get("buy_nm")):
-        params["buy_nm_like"] = like_value(params.get("buy_nm"))
-        _add_filter(clauses, "In_Ven_Cd.Rd03_Ven_Nm LIKE %(buy_nm_like)s")
+        _add_filter(clauses, filter_predicate("In_Ven_Cd.Rd03_Ven_Nm", params["buy_nm"], params, key="buy_nm_like"))
 
     # 실납처
     if clean_text(params.get("real_ven_cd")):
         _add_filter(clauses, "Out_Put.Rd12_Real_Ven_Cd = %(real_ven_cd)s")
 
     if like_value(params.get("real_ven_nm")):
-        params["real_ven_nm_like"] = like_value(params.get("real_ven_nm"))
-        _add_filter(clauses, "Real_Ven_Cd.Rd03_Ven_Nm LIKE %(real_ven_nm_like)s")
+        _add_filter(clauses, filter_predicate("Real_Ven_Cd.Rd03_Ven_Nm", params["real_ven_nm"], params, key="real_ven_nm_like"))
 
     # 제조사 / 제약사
     if clean_text(params.get("product_ven_cd")):
-        _add_filter(clauses, "Physic_Cd.Rd04_Ven_Cd = %(product_ven_cd)s")
+        _add_filter(clauses, filter_predicate("Physic_Cd.Rd04_Ven_Cd", params["product_ven_cd"], params, key="product_ven_cd", codes=True))
 
     if like_value(params.get("product_ven_nm")):
-        params["product_ven_nm_like"] = like_value(params.get("product_ven_nm"))
-        _add_filter(clauses, "Make_Ven.Rd03_Ven_Nm LIKE %(product_ven_nm_like)s")
+        _add_filter(clauses, filter_predicate("Make_Ven.Rd03_Ven_Nm", params["product_ven_nm"], params, key="product_ven_nm_like"))
 
     # 제품그룹 / 제품구분 / 제품분류
-    # 코드값이 있으면 코드로 우선 필터링하고, 명칭은 보조 LIKE 조건으로 사용한다.
+    # Panel 제품그룹명은 선택 코드의 표시명이다. 별도 구분·분류명은 AND 조건이다.
     if clean_text(params.get("product_group")):
         _add_filter(clauses, "Physic_Cd.Rd04_Physic_Group = %(product_group)s")
     elif like_value(params.get("product_group_nm")):
-        params["product_group_nm_like"] = like_value(params.get("product_group_nm"))
-        _add_filter(clauses, "Physic_Group_Nm.Rd01_Hnm LIKE %(product_group_nm_like)s")
+        _add_filter(clauses, filter_predicate("Physic_Group_Nm.Rd01_Hnm", params["product_group_nm"], params, key="product_group_nm_like"))
 
     if _add_in_filter(
         clauses,
@@ -819,9 +814,8 @@ def _build_filters(params: Dict[str, Any]) -> str:
         pass
     elif clean_text(params.get("product_di")):
         _add_filter(clauses, "Physic_Cd.Rd04_Physic_Di = %(product_di)s")
-    elif like_value(params.get("product_di_nm")):
-        params["product_di_nm_like"] = like_value(params.get("product_di_nm"))
-        _add_filter(clauses, "Physic_Di_Nm.Rd01_Hnm LIKE %(product_di_nm_like)s")
+    if like_value(params.get("product_di_nm")):
+        _add_filter(clauses, filter_predicate("Physic_Di_Nm.Rd01_Hnm", params["product_di_nm"], params, key="product_di_nm_like"))
 
     add_named_product_prescription_filter(
         clauses,
@@ -847,9 +841,8 @@ def _build_filters(params: Dict[str, Any]) -> str:
         pass
     elif clean_text(params.get("product_class")):
         _add_filter(clauses, "Physic_Cd.Rd04_Physic_Gu = %(product_class)s")
-    elif like_value(params.get("product_class_nm")):
-        params["product_class_nm_like"] = like_value(params.get("product_class_nm"))
-        _add_filter(clauses, "Physic_Gu_Nm.Rd01_Hnm LIKE %(product_class_nm_like)s")
+    if like_value(params.get("product_class_nm")):
+        _add_filter(clauses, filter_predicate("Physic_Gu_Nm.Rd01_Hnm", params["product_class_nm"], params, key="product_class_nm_like"))
 
     _add_dashboard_code_pair_filter(clauses, params, gcode_sql="Physic_Cd.Rd04_Physic_Group_Gcode", tcode_sql="Physic_Cd.Rd04_Physic_Group", key="dashboard_product_group_list")
     _add_dashboard_code_pair_filter(clauses, params, gcode_sql="Physic_Cd.Rd04_Physic_Di_Gcode", tcode_sql="Physic_Cd.Rd04_Physic_Di", key="dashboard_product_di_list")
@@ -875,33 +868,27 @@ def _build_filters(params: Dict[str, Any]) -> str:
         _add_filter(clauses, "Out_Put.Rd12_Stock_Cd = %(stock_cd)s")
 
     if like_value(params.get("stock_nm")):
-        params["stock_nm_like"] = like_value(params.get("stock_nm"))
-        _add_filter(clauses, "Stock_Cd.Rd01_Hnm LIKE %(stock_nm_like)s")
+        _add_filter(clauses, filter_predicate("Stock_Cd.Rd01_Hnm", params["stock_nm"], params, key="stock_nm_like"))
 
     # 영업사원
     if clean_text(params.get("sales_man")):
         _add_filter(clauses, "Out_Put.Rd12_Sales_Man = %(sales_man)s")
 
     if like_value(params.get("sales_man_nm")):
-        params["sales_man_nm_like"] = like_value(params.get("sales_man_nm"))
-        _add_filter(clauses, "Sales_Man.Rd06_User_Nm LIKE %(sales_man_nm_like)s")
+        _add_filter(clauses, filter_predicate("Sales_Man.Rd06_User_Nm", params["sales_man_nm"], params, key="sales_man_nm_like"))
 
     # 지역 조건: 거래처 도로명주소 기준
     if like_value(params.get("sido_nm")):
-        params["sido_nm_like"] = like_value(params.get("sido_nm"))
-        _add_filter(clauses, "Road1.Rd021_Sido LIKE %(sido_nm_like)s")
+        _add_filter(clauses, filter_predicate("Road1.Rd021_Sido", params["sido_nm"], params, key="sido_nm_like"))
 
     if like_value(params.get("gugun_nm")):
-        params["gugun_nm_like"] = like_value(params.get("gugun_nm"))
-        _add_filter(clauses, "Road1.Rd021_Gugun LIKE %(gugun_nm_like)s")
+        _add_filter(clauses, filter_predicate("Road1.Rd021_Gugun", params["gugun_nm"], params, key="gugun_nm_like"))
 
     if like_value(params.get("dong_nm")):
-        params["dong_nm_like"] = like_value(params.get("dong_nm"))
-        _add_filter(clauses, "Road1.Rd021_DongNm LIKE %(dong_nm_like)s")
+        _add_filter(clauses, filter_predicate("Road1.Rd021_DongNm", params["dong_nm"], params, key="dong_nm_like"))
 
     if like_value(params.get("road_nm")):
-        params["road_nm_like"] = like_value(params.get("road_nm"))
-        _add_filter(clauses, "Road1.Rd021_RoadNm LIKE %(road_nm_like)s")
+        _add_filter(clauses, filter_predicate("Road1.Rd021_RoadNm", params["road_nm"], params, key="road_nm_like"))
 
     if like_value(params.get("road_addr_kw")):
         params["road_addr_kw_like"] = like_value(params.get("road_addr_kw"))
@@ -1086,22 +1073,19 @@ def _build_monthly_filters(params: Dict[str, Any], spec: Dict[str, str]) -> str:
         pass
 
     if like_value(params.get("physic_nm")):
-        params["physic_nm_like"] = like_value(params.get("physic_nm"))
-        _add_filter(clauses, "Physic_Cd.Rd04_Physic_Nm LIKE %(physic_nm_like)s")
+        _add_filter(clauses, filter_predicate("Physic_Cd.Rd04_Physic_Nm", params["physic_nm"], params, key="physic_nm_like"))
 
     if clean_text(params.get("product_ven_cd")):
-        _add_filter(clauses, "Physic_Cd.Rd04_Ven_Cd = %(product_ven_cd)s")
+        _add_filter(clauses, filter_predicate("Physic_Cd.Rd04_Ven_Cd", params["product_ven_cd"], params, key="product_ven_cd", codes=True))
 
     if like_value(params.get("product_ven_nm")):
-        params["product_ven_nm_like"] = like_value(params.get("product_ven_nm"))
-        _add_filter(clauses, "Make_Ven.Rd03_Ven_Nm LIKE %(product_ven_nm_like)s")
-#   제품그룹 / 제품구분 / 제품분류는 코드값이 있으면 코드로 우선 필터링하고, 명칭은 보조 LIKE 조건으로 사용한다.
+        _add_filter(clauses, filter_predicate("Make_Ven.Rd03_Ven_Nm", params["product_ven_nm"], params, key="product_ven_nm_like"))
+    # 상세와 동일하게 Panel 그룹 표시명과 별도 검색 명칭을 구분한다.
 
     if clean_text(params.get("product_group")):
         _add_filter(clauses, "Physic_Cd.Rd04_Physic_Group = %(product_group)s")
     elif like_value(params.get("product_group_nm")):
-        params["product_group_nm_like"] = like_value(params.get("product_group_nm"))
-        _add_filter(clauses, "Physic_Group_Nm.Rd01_Hnm LIKE %(product_group_nm_like)s")
+        _add_filter(clauses, filter_predicate("Physic_Group_Nm.Rd01_Hnm", params["product_group_nm"], params, key="product_group_nm_like"))
 
     if _add_in_filter(
         clauses,
@@ -1113,9 +1097,8 @@ def _build_monthly_filters(params: Dict[str, Any], spec: Dict[str, str]) -> str:
         pass
     elif clean_text(params.get("product_di")):
         _add_filter(clauses, "Physic_Cd.Rd04_Physic_Di = %(product_di)s")
-    elif like_value(params.get("product_di_nm")):
-        params["product_di_nm_like"] = like_value(params.get("product_di_nm"))
-        _add_filter(clauses, "Physic_Di_Nm.Rd01_Hnm LIKE %(product_di_nm_like)s")
+    if like_value(params.get("product_di_nm")):
+        _add_filter(clauses, filter_predicate("Physic_Di_Nm.Rd01_Hnm", params["product_di_nm"], params, key="product_di_nm_like"))
 
     add_named_product_prescription_filter(
         clauses,
@@ -1141,9 +1124,8 @@ def _build_monthly_filters(params: Dict[str, Any], spec: Dict[str, str]) -> str:
         pass
     elif clean_text(params.get("product_class")):
         _add_filter(clauses, "Physic_Cd.Rd04_Physic_Gu = %(product_class)s")
-    elif like_value(params.get("product_class_nm")):
-        params["product_class_nm_like"] = like_value(params.get("product_class_nm"))
-        _add_filter(clauses, "Physic_Gu_Nm.Rd01_Hnm LIKE %(product_class_nm_like)s")
+    if like_value(params.get("product_class_nm")):
+        _add_filter(clauses, filter_predicate("Physic_Gu_Nm.Rd01_Hnm", params["product_class_nm"], params, key="product_class_nm_like"))
 
     if _add_in_filter(
         clauses,
@@ -1161,16 +1143,14 @@ def _build_monthly_filters(params: Dict[str, Any], spec: Dict[str, str]) -> str:
     _add_dashboard_code_pair_filter(clauses, params, gcode_sql="Physic_Cd.Rd04_Physic_Tax_Gcode", tcode_sql="Physic_Cd.Rd04_Physic_Tax", key="dashboard_product_class_list")
 
     if like_value(params.get("stock_nm")):
-        params["stock_nm_like"] = like_value(params.get("stock_nm"))
-        _add_filter(clauses, "Stock_Cd.Rd01_Hnm LIKE %(stock_nm_like)s")
+        _add_filter(clauses, filter_predicate("Stock_Cd.Rd01_Hnm", params["stock_nm"], params, key="stock_nm_like"))
 
     # 월집계의 Ven_Cd는 매입처 scope로 사용
     if clean_text(params.get("buy_cd")):
         _add_filter(clauses, f"{a}.{p}_Ven_Cd = %(buy_cd)s")
 
     if like_value(params.get("buy_nm")):
-        params["buy_nm_like"] = like_value(params.get("buy_nm"))
-        _add_filter(clauses, "Buy_Ven.Rd03_Ven_Nm LIKE %(buy_nm_like)s")
+        _add_filter(clauses, filter_predicate("Buy_Ven.Rd03_Ven_Nm", params["buy_nm"], params, key="buy_nm_like"))
 
     return ("\n      AND " + "\n      AND ".join(clauses)) if clauses else ""
 

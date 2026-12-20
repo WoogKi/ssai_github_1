@@ -492,7 +492,8 @@ def _extract_owner_keyword(txt: str) -> str | None:
 def _extract_vendorname_keyword(txt: str) -> str | None:
     # "거래처명"이 명시된 경우만 강하게 처리
     if "거래처명" in txt:
-        return _extract_quoted_or_token(txt, r"(?:거래처명)")
+        from app.services.erp_table_query_service import labelled_name_list
+        return labelled_name_list(txt, "거래처명") or _extract_quoted_or_token(txt, r"(?:거래처명)")
 
     if "거래처" not in txt:
         return None
@@ -779,7 +780,9 @@ def _extract_loose_region_vendor_keyword(txt: str) -> tuple[str | None, str | No
 def _extract_salesman_keyword(txt: str) -> str | None:
     if "영업사원" not in txt:
         return None
-    return _extract_quoted_or_token(txt, r"(?:영업사원명|영업사원)")
+    from app.services.erp_table_query_service import labelled_name_list
+    labels = r"(?:영업사원명|영업사원)"
+    return labelled_name_list(txt, labels) or _extract_quoted_or_token(txt, labels)
 
 
 def _extract_bizno_keyword(txt: str) -> str | None:
@@ -962,6 +965,7 @@ def try_handle_vendors_nlq(
         return ""
 
     def _contains_no_space(series: pd.Series, kw: str) -> pd.Series:
+        from app.services.erp_table_query_service import split_filter_values
         needle = _norm_kw(kw or "")
         if not needle:
             return pd.Series([True] * len(series), index=series.index)
@@ -969,7 +973,7 @@ def try_handle_vendors_nlq(
             series.fillna("")
             .astype(str)
             .str.replace(" ", "", regex=False)
-            .str.contains(needle, na=False)
+            .str.contains("|".join(map(re.escape, split_filter_values(needle))), na=False, case=False)
         )
 
     def _apply_date_range(df_src: pd.DataFrame, col_name: str, date_from: str | None, date_to: str | None) -> pd.DataFrame:

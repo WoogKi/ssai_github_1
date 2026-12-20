@@ -204,7 +204,7 @@ def render_reference_table(frame, label, key, meta, *, hospital=True, record_cou
         render_help(meta, columns, hospital=hospital)
         view, config, height = _order_table_display_config(source, editing=False, business_view=True, hospital=hospital, meta=meta)
         st.dataframe(_style_order_table(view, editing=False), column_config=config,
-                     height=height, hide_index=True, width='stretch')
+                     height=height, hide_index=True, width='content', placeholder='')
         st.caption(f'{page} / {count}페이지 · 전체 {total:,}개 / 현재 {len(view):,}개. 참고행은 실제 발주 합계에 포함되지 않습니다.')
 
 
@@ -246,7 +246,7 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
         view, config, height = _order_table_display_config(source, editing=False, business_view=True,
                                                           hospital=True, meta=meta)
         st.dataframe(_style_order_table(view, editing=False), column_config=config, height=height,
-                     hide_index=True, width='stretch')
+                     hide_index=True, width='content', placeholder='')
         st.caption(f'{page} / {pages}페이지 · 부모 계산 {len(full):,}개 · 실제 배분 0행')
         render_bound_references(full, page_key, meta)
         return True
@@ -364,13 +364,13 @@ def render_hospital_order_table(item: dict, meta: dict, *, download_uid: str = '
         st.data_editor(_style_order_table(view, editing=True), key=widget_key,
                        on_change=commit, hide_index=True, placeholder=' ',
                        disabled=[column for column in view if column != '실제 발주수량'],
-                       column_config=config, num_rows='fixed', height=height, width='stretch')
+                       column_config=config, num_rows='fixed', height=height, width='content')
         error = ss.get(f'hospital_edit_error::{key}')
         if error:
             st.error(error)
     else:
-        st.dataframe(_style_order_table(view, editing=False), hide_index=True, width='stretch',
-                     height=height, column_config=config)
+        st.dataframe(_style_order_table(view, editing=False), hide_index=True, width='content',
+                     height=height, column_config=config, placeholder='')
     log.info('[hospital.table] submitted seconds=%.3f total_seconds=%.3f',
              time.perf_counter() - prepared, time.perf_counter() - started)
     from app.ui.order_calculation_presentation import quantity_text

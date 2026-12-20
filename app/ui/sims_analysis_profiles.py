@@ -366,7 +366,10 @@ def build_sims_analysis_profile(
     purpose = "현재 조회 조건과 결과 컬럼을 기준으로 주요 분포·수치·결측을 요약"
     focus = ["주요 분포", "중요 수치", "결측 또는 이상값", "확인할 점"]
 
-    if action_name in {"매출처 회전일보고서", "매입처 회전일보고서"}:
+    if action_name == "발주·입고 비교":
+        profile_id, purpose = "order_inbound_comparison", "선택한 결과표의 기간 실적 비교"
+        focus = ["유상 수량·금액과 기간 비율", "기준금액 가중 DC율", "한쪽 실적과 비교 불가 구분"]
+    elif action_name in {"매출처 회전일보고서", "매입처 회전일보고서"}:
         profile_id, purpose = "vendor_turnover", "같은 기준일의 회전일·잔고·미도래어음 및 검증상태 해석"
         focus = ["현재 유효 거래처 범위", "총잔고와 미도래어음", "회전일은 합계·단순평균하지 않음",
                  "REVIEW 소계와 미검증 어음 구분", "독립 ERP 대사와 구분; 연체·회수·미래 예측 금지"]

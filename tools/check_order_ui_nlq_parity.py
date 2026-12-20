@@ -25,6 +25,56 @@ def stock_authority_fixture():
     return stack
 
 
+class OrderPanelMenu(TestCase):
+    script = 'from app.ui.sims_entry import _panel_sidebar\n_panel_sidebar()'
+    orders = (
+        ('발주 계산', '발주 계산', 'view_order_calculation'),
+        ('병원발주계산', '병원발주계산', 'view_hospital_order_calculation'),
+        ('발주', '발주조회', 'view_order_query'),
+        ('발주', '입고예정조회', 'view_expected_inbound_query'),
+        ('발주', '발주·입고 비교', 'view_order_inbound_comparison'),
+    )
+
+    def assert_order(self, app, category, action, view):
+        from app.services.ssai_permission_policy import get_required_permission
+        from app.ui.sims_panel import _CATEGORIES
+
+        self.assertFalse(list(app.exception))
+        self.assertEqual(app.selectbox[1].value, '발주관리')
+        selected = app.session_state['__sims_selected']
+        self.assertEqual(selected, {'category': category, 'action': action})
+        self.assertEqual(get_required_permission(**selected), 'IO_READ')
+        self.assertEqual(_CATEGORIES[category]['actions'][action].__name__, view)
+
+    def test_order_display_and_routes(self):
+        app = AppTest.from_string(self.script, default_timeout=20).run()
+        app.selectbox[0].select('재고관리').run()
+        self.assertEqual(app.selectbox[1].options, ['재고', '발주관리'])
+        self.assertEqual(app.selectbox[2].options, ['최종 매입단가 조회', '제품정보 조회'])
+        app.selectbox[1].select('발주관리').run()
+        self.assertEqual(app.selectbox[2].options, ['일반발주계산', '병원발주계산', '발주조회', '입고예정조회', '발주·입고 비교'])
+        for index in (0, 1, 2, 3, 4, 0):
+            app.selectbox[2].select_index(index).run()
+            self.assert_order(app, *self.orders[index])
+        app.selectbox[1].select('재고').run()
+        app.selectbox[2].select('제품정보 조회').run()
+        self.assertEqual(app.session_state['__sims_selected'], {'category': '재고', 'action': '제품정보 조회'})
+
+    def test_order_legacy_widget_and_selection_restore(self):
+        for category, action, view in self.orders:
+            for widgets in (True, False):
+                with self.subTest(action=action, widgets=widgets):
+                    app = AppTest.from_string(self.script, default_timeout=20)
+                    if widgets:
+                        app.session_state['__sims_business_group'] = '재고관리'
+                        app.session_state['__sims_inventory_target'] = category
+                        app.session_state['__sims_action_inventory_registered'] = action
+                    else:
+                        app.session_state['__sims_selected'] = {'category': category, 'action': action}
+                    self.assert_order(app.run(), category, action, view)
+                    self.assert_order(app.run(), category, action, view)
+
+
 class OrderQueryParity(TestCase):
     def test_hospital_consumes_only_parsed_product_scope(self):
         q = resolve_io_nlq('병원발주계산 제품 01047 조회구분 전체', today=TODAY)['params']

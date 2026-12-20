@@ -58,6 +58,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.chdir(PROJECT_ROOT)
 
+from tools.io_nlq_fixture import io_session
+
 
 # ---------------------------------------------------------------------
 # Logging
@@ -581,8 +583,42 @@ def _evaluate_parser_case(case: ParserCase) -> CheckResult:
     return _ok(name, f"action={action!r}, params={params!r}")
 
 
+def io_action_boundary_cases() -> list[ParserCase]:
+    day = date(2026, 12, 20)
+    not_order = ("has_outstanding", "_outstanding_period_required", "mode")
+    cases = [
+        ParserCase(q, "입고명세 조회", {"maker_nm": name, "product_ven_nm": name}, not_order, day)
+        for q, name in (
+            ("제약사 한미 입고현황", "한미"),
+            ("제약사 새미   입고 현황", "새미"),
+            ("제약사 미래미 입고조회", "미래미"),
+            ("입고 현황 제약사 새미", "새미"),
+            ("제약사 새미 입고 조회", "새미"),
+        )
+    ]
+    month = dict(mode="order", has_outstanding=True, date_from="20261101", date_to="20261130")
+    cases.extend([
+        ParserCase("거래처 알미 입고 현황", "입고명세 조회", {"ven_nm": "알미"}, not_order, day),
+        ParserCase("제약사 새미 입고예정 조회", "입고예정조회",
+                   {"maker_nm": "새미", "mode": "expected"}, not_order[:2], day),
+        ParserCase("입고 예정 자료 조회", "입고예정조회", {"mode": "expected"}, not_order[:2], day),
+        ParserCase("미입고 현황", "발주조회", {"has_outstanding": True, "_outstanding_period_required": True},
+                   ("date_from", "date_to"), day),
+        ParserCase("미입고조회 20261209", "발주조회",
+                   dict(month, date_from="20261209", date_to="20261209"), ("_outstanding_period_required",), day),
+        ParserCase("지난달미입고현황", "발주조회", month, ("_registered_unlabeled_entity",), day),
+        ParserCase("202611미입고현황", "발주조회", month, ("_registered_unlabeled_entity",), day),
+        ParserCase("11월미입고현황", "발주조회", month, ("_outstanding_period_required",), day),
+        ParserCase("12월9일미입고조회", "발주조회",
+                   dict(month, date_from="20261209", date_to="20261209"), ("_outstanding_period_required",), day),
+        ParserCase("제약사 새미 미입고현황 202611", "발주조회", dict(month, maker_nm="새미"),
+                   ("_outstanding_period_required",), day),
+    ])
+    return cases
+
+
 def run_parser_checks() -> list[CheckResult]:
-    return [_evaluate_parser_case(case) for case in _parser_cases()]
+    return [_evaluate_parser_case(case) for case in _parser_cases() + io_action_boundary_cases()]
 
 
 def run_sales_condition_semantics_checks() -> list[CheckResult]:
@@ -645,6 +681,7 @@ def run_sales_condition_semantics_checks() -> list[CheckResult]:
         }
 
     with (
+        io_session(),
         patch.object(rddbc120_service, "get_rddbc120_result", side_effect=_fake_service),
         patch.object(chat_middleware, "push_sims_result_to_chat", side_effect=lambda payload, _action: deliveries.append(payload) or dict(payload.get("meta") or {})),
     ):
@@ -1318,16 +1355,18 @@ def run_unlabeled_io_entity_resolution_checks() -> list[CheckResult]:
     )
     for query, expected_action in status_name_cases:
         parsed_status = io_nlq.resolve_io_nlq(query) or {}
-        resolved_status = io_nlq.resolve_unlabeled_io_entity_condition(
-            query,
-            action=str(parsed_status.get("action") or ""),
-            params=dict(parsed_status.get("params") or {}),
-        )
+        # Detail LIKE filtering must never enter the master-candidate/DB path.
+        with patch.object(io_nlq, "_lookup_unlabeled_io_entity_candidates", return_value={}) as lookup:
+            resolved_status = io_nlq.resolve_unlabeled_io_entity_condition(
+                query,
+                action=str(parsed_status.get("action") or ""),
+                params=dict(parsed_status.get("params") or {}),
+            )
         expected_name = "한미" if "한미" in query else "삼진"
         results.append(
             CheckResult(
                 f"status-style IO action preserves unlabeled condition: {query}",
-                parsed_status.get("action") == expected_action
+                not lookup.called and parsed_status.get("action") == expected_action
                 and resolved_status.get("status") == "resolved"
                 and resolved_status.get("params", {}).get("nlq_unlabeled_name") == expected_name,
                 f"parsed={parsed_status!r}, resolved={resolved_status!r}",
@@ -1552,6 +1591,7 @@ def run_unlabeled_io_entity_resolution_checks() -> list[CheckResult]:
             },
         ),
         patch("app.ui.chat_middleware.push_sims_result_to_chat", side_effect=lambda payload, _action: pushed.append(payload)),
+        io_session(),
     ):
         stopped = nlq_router._try_handle_io_nlq(
             "fixture unresolved outbound",
@@ -2300,17 +2340,19 @@ def run_unlabeled_io_entity_resolution_checks() -> list[CheckResult]:
     )
 
     router_source = inspect.getsource(nlq_router._try_handle_io_nlq)
-    with patch.object(logging.getLogger("offline.io.trace"), "info") as sink:
-        trace = nlq_router._make_nlq_trace(logging.getLogger("offline.io.trace"), "조회", "test")
+    trace_logger = logging.Logger("offline.io.trace", level=logging.DEBUG)
+    with patch.object(trace_logger, "handle") as sink:
+        trace = nlq_router._make_nlq_trace(trace_logger, "조회", "test")
         trace("error", trace_action="출고명세 조회",
               trace_params={"ven_cd": "private-fixture", "date_from": "20261001"},
               error=RuntimeError("SQL Server (1205) private-driver-detail"), source_call_count=1)
-        fmt, *values = sink.call_args.args
-        trace_line = fmt % tuple(values)
+        records = [call.args[0] for call in sink.call_args_list]
+        trace_line = "\n".join(record.getMessage() for record in records)
     results.append(
         CheckResult(
             "NLQ trace classifies SQL Server deadlock 1205 without exposing service parameters",
             "_make_nlq_trace(" in router_source
+            and [record.levelno for record in records] == [logging.ERROR]
             and all(token in trace_line for token in
                     ("[nlq.trace.error]", "sql_error_number=1205", "source_call_count=1", "date_from=20261001"))
             and "private-" not in trace_line,
@@ -2566,6 +2608,7 @@ def run_unlabeled_io_entity_resolution_checks() -> list[CheckResult]:
                 ],
             },
         ),
+        io_session(),
         patch("app.ui.chat_middleware.push_sims_result_to_chat", side_effect=lambda payload, _action: candidate_pushes.append(payload)),
     ):
         nlq_router._try_handle_io_nlq(
@@ -2733,6 +2776,7 @@ def _patch_push_function(capture: PayloadCapture) -> None:
             pass
 
 
+@io_session()
 def run_default_period_policy_checks() -> list[CheckResult]:
     """Exercise canonical period policy without a service or database call."""
     from app.services.io_nlq import apply_nlq_default_period_policy
@@ -4559,12 +4603,10 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
     small_display_missing_ok = (
         small_view_df.loc[0, "제품코드"] == "05136"
         and small_view_df.loc[0, "이월수량"] == 0
-        and small_view_df.loc[0, "이월금액"] == "0"
-        and small_view_df.loc[0, "이월단가"] == ""
-        and small_view_df.loc[0, "이월DC율"] == ""
-        and str(small_view_df["이월금액"].dtype) == "string"
-        and str(small_view_df["이월단가"].dtype) == "string"
-        and str(small_view_df["이월DC율"].dtype) == "string"
+        and small_view_df.loc[0, "이월금액"] == 0
+        and pd.isna(small_view_df.loc[0, "이월단가"])
+        and pd.isna(small_view_df.loc[0, "이월DC율"])
+        and all(pd.api.types.is_numeric_dtype(small_view_df[c]) for c in ("이월금액", "이월단가", "이월DC율"))
         and "None" not in small_view_df.astype("string").fillna("").to_string()
         and "nan" not in small_view_df.astype("string").fillna("").to_string().lower()
     )
@@ -4582,7 +4624,7 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
         and not is_sims_numeric_display_col(display, "제품코드")
         and resolve_sims_excel_number_format("이월수량") == "#,##0"
         and resolve_sims_excel_number_format("이월금액") == "#,##0"
-        and resolve_sims_excel_number_format("이월DC율") == "#,##0.##"
+        and resolve_sims_excel_number_format("이월DC율") == "#,##0.00"
     )
     results.append(
         CheckResult(
@@ -4711,10 +4753,10 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
         )
     results.append(
         CheckResult(
-            "product inventory partial download warning labels displayed rows explicitly",
+            "product inventory blocks downloads when only display rows are available",
             partial_notice
             and warnings == ["전체 원본을 찾지 못했습니다."]
-            and "CSV/EXCEL은 현재 화면 데이터 300건만 포함합니다." in captions
+            and "전체 원본을 확인할 때까지 CSV/EXCEL 다운로드를 제공하지 않습니다." in captions
             and "전체 예상 결과는 542건입니다." in captions,
             f"warnings={warnings!r}, captions={captions!r}",
         )
@@ -5089,12 +5131,10 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
         and len(rendered_frames[0]) == 300
         and len(full_df) == 542
         and full_df["제품코드"].tolist() == source["제품코드"].tolist() * 271
-        and rendered_frames[0].loc[rendered_frames[0].index[0], "이월단가"] == ""
-        and rendered_frames[0].loc[rendered_frames[0].index[0], "이월DC율"] == ""
-        and str(rendered_frames[0]["이월단가"].dtype) == "string"
-        and str(rendered_frames[0]["이월DC율"].dtype) == "string"
-        and rendered_frames[0].loc[rendered_frames[0].index[1], "이월단가"] == "100.50"
-        and rendered_frames[0].loc[rendered_frames[0].index[1], "이월DC율"] == "12.50"
+        and rendered_kwargs[0].get("placeholder") == ""
+        and all(pd.api.types.is_numeric_dtype(rendered_frames[0][c]) for c in ("이월단가", "이월DC율"))
+        and rendered_frames[0].iloc[0][["이월단가", "이월DC율"]].isna().all()
+        and rendered_frames[0].iloc[1][["이월단가", "이월DC율"]].tolist() == [100.5, 12.5]
         and bool(rendered_kwargs[0].get("column_config"))
     )
 
@@ -5106,12 +5146,16 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
         and "이월DC율" in config
         and config.get("제품코드", {}).get("type_config", {}).get("type") == "text"
         and config.get("이월수량", {}).get("type_config", {}).get("type") == "number"
-        and config.get("이월단가", {}).get("type_config", {}).get("type") == "text"
-        and config.get("이월DC율", {}).get("type_config", {}).get("type") == "text"
+        and all(
+            config[c]["type_config"]["type"] == "number"
+            and config[c]["type_config"]["format"] == "%,.2f"
+            and config[c]["alignment"] == "right"
+            for c in ("이월단가", "이월DC율")
+        )
     )
     results.append(
         CheckResult(
-            "product inventory converts only missing numeric columns to formatted text",
+            "product inventory keeps nullable numeric columns and two-decimal formats",
             column_config_ok,
             f"config_keys={sorted(config) if isinstance(config, dict) else []}",
         )
@@ -5212,7 +5256,9 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
             and ws.cell(2, index["이월금액"]).value is None
             and ws.cell(2, index["이월수량"]).number_format == "#,##0"
             and ws.cell(2, index["이월금액"]).number_format == "#,##0"
-            and ws.cell(2, index["이월DC율"]).number_format == "#,##0.##"
+            and ws.cell(2, index["이월DC율"]).number_format == "#,##0.00"
+            and ws.cell(3, index["이월DC율"]).value == 12.5
+            and ws.cell(3, index["이월DC율"]).data_type == "n"
         )
         results.append(_ok("product inventory full Excel and common formats", f"formats_ok={formats_ok}") if formats_ok else _fail("product inventory full Excel and common formats", "unexpected full export or number format"))
     except Exception as exc:
@@ -5738,23 +5784,24 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
     inventory_config = inventory_rendered_kwargs[0].get("column_config", {}) if inventory_rendered_kwargs else {}
     inventory_renderer_contract_ok = (
         len(inventory_rendered_frames) == 1
+        and inventory_rendered_kwargs[0].get("placeholder") == ""
         and rendered_31768.get("입고수량") == 0.0
         and rendered_31768.get("입고금액") == 0.0
-        and rendered_31768.get("입고단가") == ""
-        and rendered_31768.get("입고DC율") == ""
+        and pd.isna(rendered_31768.get("입고단가"))
+        and pd.isna(rendered_31768.get("입고DC율"))
         and rendered_31768.get("출고수량") == -1.0
-        and rendered_31768.get("출고단가") == "6,281.00"
-        and rendered_31768.get("출고DC율") == "-8.29"
+        and rendered_31768.get("출고단가") == 6281
+        and rendered_31768.get("출고DC율") == -8.29
         and rendered_31768.get("재고수량") == 10.0
-        and str(inventory_final_frame["입고단가"].dtype) == "string"
-        and str(inventory_final_frame["입고DC율"].dtype) == "string"
-        and inventory_config.get("입고단가", {}).get("type_config", {}).get("type") == "text"
-        and inventory_config.get("입고DC율", {}).get("type_config", {}).get("type") == "text"
+        and pd.api.types.is_numeric_dtype(inventory_final_frame["입고단가"])
+        and pd.api.types.is_numeric_dtype(inventory_final_frame["입고DC율"])
+        and inventory_config.get("입고단가", {}).get("type_config", {}).get("type") == "number"
+        and inventory_config.get("입고DC율", {}).get("type_config", {}).get("type") == "number"
         and inventory_config.get("출고수량", {}).get("type_config", {}).get("type") == "number"
     )
     results.append(
         CheckResult(
-            "product inventory 31768 keeps values while formatting missing numeric columns as text",
+            "product inventory 31768 keeps values with nullable numeric columns",
             inventory_renderer_contract_ok,
             f"rows={len(inventory_final_frame)}, config_count={len(inventory_config)}, 31768={rendered_31768.to_dict() if not rendered_31768.empty else {}}",
         )
@@ -5858,12 +5905,13 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
         and flow_final_frame.loc[flow_final_frame.index[0], "입출고일자"] == ""
         and flow_final_frame.loc[flow_final_frame.index[1], "입출고일자"] == "2026/07/02"
         and flow_final_frame.loc[flow_final_frame.index[1], "명세서일자"] == "2026/07/01"
-        and flow_final_frame.loc[flow_final_frame.index[0], "출고수량"] == ""
-        and flow_final_frame.loc[flow_final_frame.index[0], "입고수량"] == "480"
-        and flow_final_frame.loc[flow_final_frame.index[1], "입고수량"] == ""
-        and flow_final_frame.loc[flow_final_frame.index[1], "출고수량"] == "413"
-        and str(flow_final_frame["입고수량"].dtype) == "string"
-        and str(flow_final_frame["출고수량"].dtype) == "string"
+        and pd.isna(flow_final_frame.loc[flow_final_frame.index[0], "출고수량"])
+        and flow_final_frame.loc[flow_final_frame.index[0], "입고수량"] == 480
+        and pd.isna(flow_final_frame.loc[flow_final_frame.index[1], "입고수량"])
+        and flow_final_frame.loc[flow_final_frame.index[1], "출고수량"] == 413
+        and pd.api.types.is_numeric_dtype(flow_final_frame["입고수량"])
+        and pd.api.types.is_numeric_dtype(flow_final_frame["출고수량"])
+        and flow_rendered_kwargs[0].get("placeholder") == ""
         and "입고수량" in flow_rendered_kwargs[0].get("column_config", {})
         and "출고수량" in flow_rendered_kwargs[0].get("column_config", {})
         and flow_final_frame.loc[flow_final_frame.index[0], "단가적용거래처"] == ""
@@ -5961,17 +6009,17 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
     )
     def _numeric_display_values(column: str) -> list[float | None]:
         return [
-            None if value == "" else float(str(value).replace(",", "").removesuffix("%"))
+            None if pd.isna(value) else value
             for value in common_display[column].tolist()
         ]
 
     numeric_contract_ok = (
-        all(str(common_display[column].dtype) == "string" for column in ("단가", "DC율", "수량", "공급가액"))
+        all(pd.api.types.is_numeric_dtype(common_display[column]) for column in ("단가", "DC율", "수량", "공급가액"))
         and _numeric_display_values("단가") == [None, None, 1234.5, None, -10.0]
         and _numeric_display_values("DC율") == [None, None, 0.0, None, -8.5]
         and _numeric_display_values("수량") == [0.0, -1.0, None, None, 2.0]
         and _numeric_display_values("공급가액") == [0.0, -100.0, None, None, 1000.0]
-        and all(_common_config_type(column) == "text" for column in ("단가", "DC율", "수량", "공급가액"))
+        and all(_common_config_type(column) == "number" for column in ("단가", "DC율", "수량", "공급가액"))
     )
     text_and_date_contract_ok = (
         all(_common_config_type(column) == "text" for column in ("거래처명", "단가적용처명", "재고적용처명", "제품코드"))
@@ -6095,14 +6143,15 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
         config = rendered_kwargs[0].get("column_config", {}) if rendered_kwargs else {}
         values_are_blank_or_numeric = (
             not rendered_df.empty
-            and all(rendered_df.loc[rendered_df.index[0], column] == "" for column in missing_numeric_columns)
+            and rendered_kwargs[0].get("placeholder") == ""
+            and rendered_df.iloc[0][missing_numeric_columns].isna().all()
             and rendered_df.loc[rendered_df.index[0], factual_numeric_column] == 0.0
             and rendered_df.loc[rendered_df.index[1], factual_numeric_column] == -1.0
-            and all(str(rendered_df[column].dtype) == "string" for column in missing_numeric_columns)
+            and all(pd.api.types.is_numeric_dtype(rendered_df[column]) for column in missing_numeric_columns)
             and pd.api.types.is_numeric_dtype(rendered_df[factual_numeric_column])
             and all(isinstance(config.get(column), dict) for column in numeric_columns)
             and all(
-                config.get(column, {}).get("type_config", {}).get("type") == "text"
+                config.get(column, {}).get("type_config", {}).get("type") == "number"
                 for column in missing_numeric_columns
             )
             and config.get(factual_numeric_column, {}).get("type_config", {}).get("type") == "number"
@@ -6116,8 +6165,8 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
                 dataframe_util.convert_pandas_df_to_arrow_bytes(rendered_df[numeric_columns])
             ).read_all()
             arrow_values_ok = all(
-                pa.types.is_string(arrow_table.schema.field(column).type)
-                and None not in arrow_table[column].to_pylist()
+                pa.types.is_floating(arrow_table.schema.field(column).type)
+                and arrow_table[column].to_pylist() == [None, source_before[column].iloc[1]]
                 for column in missing_numeric_columns
             ) and pa.types.is_floating(arrow_table.schema.field(factual_numeric_column).type)
         case_ok = (
@@ -6133,7 +6182,7 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
         )
     results.append(
         CheckResult(
-            "inbound and outbound fast renderers serialize numeric missing values as blank strings",
+            "inbound and outbound preserve Arrow numeric nulls with blank placeholders",
             numeric_null_render_ok,
             "; ".join(numeric_null_render_details),
         )
@@ -6169,12 +6218,14 @@ def run_product_inventory_display_export_checks() -> list[CheckResult]:
     small_config = small_render_kwargs[0].get("column_config", {}) if small_render_kwargs else {}
     small_renderer_boundary_ok = bool(
         not small_rendered_df.empty
-        and small_rendered_df.iloc[0, 0] == ""
-        and str(small_rendered_df.iloc[:, 0].dtype) == "string"
+        and pd.isna(small_rendered_df.iloc[0, 0])
+        and small_rendered_df.iloc[1, 0] == 100
+        and small_render_kwargs[0].get("placeholder") == ""
+        and pd.api.types.is_numeric_dtype(small_rendered_df.iloc[:, 0])
         and small_rendered_df.iloc[0, 1] == 0.0
         and small_rendered_df.iloc[1, 1] == -1.0
         and all(isinstance(small_config.get(column), dict) for column in small_source.columns)
-        and small_config.get("numeric_missing", {}).get("type_config", {}).get("type") == "text"
+        and small_config.get("numeric_missing", {}).get("type_config", {}).get("type") == "number"
         and small_config.get("numeric_factual", {}).get("type_config", {}).get("type") == "number"
         and small_source.equals(
             pd.DataFrame(
@@ -7561,26 +7612,25 @@ def run_current_stock_nlq_contract_checks() -> list[CheckResult]:
             )
         )
         stock_fast_number_config_ok = all(
-            isinstance(stock_fast_config.get(column), dict)
+            pd.api.types.is_numeric_dtype(stock_fast_view[column])
             and stock_fast_config[column].get("type_config", {}).get("type") == "number"
-            and stock_fast_config[column].get("type_config", {}).get("format") == "localized"
-            for column in ("재고수량",)
-        ) and all(
-            stock_fast_config.get(column, {}).get("type_config", {}).get("type") == "text"
+            and stock_fast_config[column].get("type_config", {}).get("format") == fmt
             and stock_fast_config.get(column, {}).get("alignment") == "right"
-            for column in ("순번", "현보험약가", "보험금액")
+            for column, fmt in {
+                "순번": "%,.0f", "재고수량": "%,.0f", "현보험약가": "%,.2f", "보험금액": "%,.0f",
+            }.items()
         )
         results.append(
-            _ok("current stock fast display column contract", "numeric stock / right-aligned blank-safe text")
+            _ok("current stock fast display column contract", "right-aligned numeric values with price precision")
             if stock_fast_number_config_ok
             else _fail("current stock fast display column contract", repr(stock_fast_config))
         )
         stock_fast_blank_cells_ok = (
-            stock_fast_view.loc[1, "현보험약가"] == ""
-            and stock_fast_view.loc[1, "보험금액"] == ""
-            and stock_fast_view.loc[2, "현보험약가"] == ""
-            and stock_fast_view.loc[2, "보험금액"] == "200"
-            and stock_fast_view.loc[0, "현보험약가"] == "10.00"
+            pd.isna(stock_fast_view.loc[1, "현보험약가"])
+            and pd.isna(stock_fast_view.loc[1, "보험금액"])
+            and pd.isna(stock_fast_view.loc[2, "현보험약가"])
+            and stock_fast_view.loc[2, "보험금액"] == 200
+            and stock_fast_view.loc[0, "현보험약가"] == 10
             and not any(
                 isinstance(value, str) and value.strip() in {"None", "<NA>", "NaN", "nan"}
                 for value in stock_fast_view.to_numpy().ravel()
@@ -7755,11 +7805,10 @@ def run_current_stock_nlq_contract_checks() -> list[CheckResult]:
         rendered_current_stock_cfg = dict(captured_fast_render.get("kwargs") or {}).get("column_config") or {}
         renderer_blank_contract_ok = (
             isinstance(rendered_current_stock_df, pd.DataFrame)
-            and rendered_current_stock_df.loc[1, "순번"] in ("", None)
-            and rendered_current_stock_df.loc[1, "현보험약가"] == ""
-            and rendered_current_stock_df.loc[1, "보험금액"] == ""
-            and rendered_current_stock_df.loc[2, "현보험약가"] == ""
-            and rendered_current_stock_df.loc[2, "보험금액"] == "200"
+            and captured_fast_render["kwargs"].get("placeholder") == ""
+            and rendered_current_stock_df.loc[1, ["순번", "현보험약가", "보험금액"]].isna().all()
+            and pd.isna(rendered_current_stock_df.loc[2, "현보험약가"])
+            and rendered_current_stock_df.loc[2, "보험금액"] == 200
             and not any(
                 isinstance(value, str) and value.strip() in {"None", "<NA>", "NaN", "nan"}
                 for value in rendered_current_stock_df.to_numpy().ravel()
@@ -7770,13 +7819,13 @@ def run_current_stock_nlq_contract_checks() -> list[CheckResult]:
                 for column in ("재고수량",)
             )
             and all(
-                rendered_current_stock_cfg.get(column, {}).get("type_config", {}).get("type") == "text"
+                rendered_current_stock_cfg.get(column, {}).get("type_config", {}).get("type") == "number"
                 and rendered_current_stock_cfg.get(column, {}).get("alignment") == "right"
                 for column in ("순번", "현보험약가", "보험금액")
             )
         )
         results.append(
-            _ok("current stock final Streamlit fast dataframe", "blank-safe text cells and numeric stock passed to st.dataframe")
+            _ok("current stock final Streamlit fast dataframe", "nullable numeric cells and numeric stock passed to st.dataframe")
             if renderer_blank_contract_ok
             else _fail("current stock final Streamlit fast dataframe", repr(rendered_current_stock_df.loc[:2, ["순번", "현보험약가", "보험금액"]].to_dict("records") if isinstance(rendered_current_stock_df, pd.DataFrame) else captured_fast_render))
         )

@@ -770,12 +770,14 @@ def build_structured_analysis_options(facts: dict | None) -> list[dict]:
         options.append({"evidence_id": evidence_id, "topic": topic,
                         "statement": statement, "check_id": check_id, "check": check})
 
-    turnover = facts.get("turnover_facts")
-    if isinstance(turnover, list):
-        for item in turnover:
+    for feature in ("comparison", "turnover"):
+        statements = facts.get(feature + "_facts")
+        if not isinstance(statements, list):
+            continue
+        for item in statements:
             if isinstance(item, dict) and item.get("topic") and item.get("statement"):
-                add(f"turnover_{len(options)}", item["topic"], item["statement"],
-                    f"check_turnover_{len(options)}", facts["interpretation_limits"])
+                add(f"{feature}_{len(options)}", item["topic"], item["statement"],
+                    f"check_{feature}_{len(options)}", facts["interpretation_limits"])
         return options
     balance = facts.get("balance_facts")
     if isinstance(balance, dict):
@@ -960,7 +962,7 @@ def compose_structured_analysis_output(table: str, model_text: str,
         lines = ["**확인된 특징과 확인사항**"]
         for item in ordered:
             shared_check = ((facts or {}).get("interpretation_limits")
-                            if (facts or {}).get("balance_facts") or (facts or {}).get("turnover_facts") else None)
+                            if any((facts or {}).get(k) for k in ("balance_facts", "turnover_facts", "comparison_facts")) else None)
             lines.append(f"- {item['statement']}" + ("" if shared_check else f" {item['check']}"))
         if shared_check:
             lines.append("\n" + shared_check)

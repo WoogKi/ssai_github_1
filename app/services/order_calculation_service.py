@@ -25,6 +25,7 @@ from app.services.order_calculation_contract import (
     horizon_dates, infer_order_unit, missing_grade_review, order_unit_observations, period_forecasts,
 )
 from app.services.saved_io_scope import resolve_saved_io_scope
+from app.services.erp_table_query_service import filter_predicate, split_filter_values
 from app.services.order_short_term_demand import decide as short_term_decision
 
 ACTION = "발주 계산"
@@ -496,17 +497,14 @@ def _master(params):
         product_di_code_expression="P.Rd04_Physic_Di",
     )
     if params.get("physic_nm"):
-        clauses.append("P.Rd04_Physic_Nm LIKE ?")
-        binds.append(f"%{params['physic_nm']}%")
-    if params.get("maker_cd"):
-        clauses.append("P.Rd04_Ven_Cd = ?")
-        binds.append(params["maker_cd"])
+        clauses.append(filter_predicate("P.Rd04_Physic_Nm", params["physic_nm"], binds))
     if params.get("order_vendor_cd"):
         clauses.append("LTRIM(RTRIM(P.Rd04_Orven_Cd)) = ?")
         binds.append(str(params["order_vendor_cd"]).strip())
     if params.get("order_vendor_nm"):
-        clauses.append("CHARINDEX(?, POV.Rd03_Ven_Nm) > 0")
-        binds.append(str(params["order_vendor_nm"]).strip())
+        terms = split_filter_values(params["order_vendor_nm"])
+        clauses.append("(" + " OR ".join("CHARINDEX(?, POV.Rd03_Ven_Nm) > 0" for _ in terms) + ")")
+        binds.extend(terms)
     for field, gcode, column in (
         ('product_group', '0013', 'Physic_Group'),
         ('product_di', '0004', 'Physic_Di'),
@@ -1362,19 +1360,20 @@ def filter_base_by_order_scope(
     order_filter = scope_text(params.get("order_staff_nm"))
     pharma_filter = scope_text(params.get("pharma_staff_nm"))
     order_vendor_code = params.get("order_vendor_cd")
-    order_vendor_name = params.get("order_vendor_nm")
     if order_filter:
         mask &= aligned["_order_staff_code"].eq(order_filter) | aligned["_order_staff_name"].str.contains(order_filter, regex=False, na=False)
     if pharma_filter:
         mask &= aligned["_pharma_staff_code"].eq(pharma_filter) | aligned["_pharma_staff_name"].str.contains(pharma_filter, regex=False, na=False)
     if order_vendor_code:
         mask &= aligned["_vendor_code"].eq(order_vendor_code)
-    if order_vendor_name:
-        mask &= aligned["_vendor_name"].str.contains(order_vendor_name, regex=False, na=False)
+    for key, column in (("order_vendor_nm", "_vendor_name"), ("major_vendor_nm", "_major_name")):
+        if params.get(key):
+            found = pd.Series(False, index=base.index)
+            for term in split_filter_values(params[key]):
+                found |= aligned[column].str.contains(term, regex=False, na=False)
+            mask &= found
     if params.get('major_vendor_cd'):
         mask &= aligned['_major_code'].eq(params['major_vendor_cd'])
-    if params.get('major_vendor_nm'):
-        mask &= aligned['_major_name'].str.contains(params['major_vendor_nm'], regex=False, na=False)
     if params.get('purchase_vendor_cd') or params.get('purchase_vendor_nm'):
         mask &= aligned['_purchase_match'].isin(('1', '1.0', 'True'))
     # The former ``DataFrame(rows, ...)`` construction also reset the index.
@@ -1405,11 +1404,12 @@ def order_scope_row_matches(params: Mapping[str, Any], supplier: Mapping[str, An
         return False
     if params.get("order_vendor_cd") and params["order_vendor_cd"] != vendor_code:
         return False
-    if params.get("order_vendor_nm") and params["order_vendor_nm"] not in vendor_name:
+    if params.get("order_vendor_nm") and not any(term in vendor_name for term in split_filter_values(params["order_vendor_nm"])):
         return False
     if params.get('major_vendor_cd') and params['major_vendor_cd'] != str(supplier.get('recent_inbound_vendor_code') or '').strip():
         return False
-    if params.get('major_vendor_nm') and params['major_vendor_nm'] not in str(supplier.get('recent_inbound_vendor_name') or ''):
+    if params.get('major_vendor_nm') and not any(term in str(supplier.get('recent_inbound_vendor_name') or '')
+                                                 for term in split_filter_values(params['major_vendor_nm'])):
         return False
     if (params.get('purchase_vendor_cd') or params.get('purchase_vendor_nm')) and str(supplier.get('purchase_vendor_match')) not in ('1', '1.0', 'True'):
         return False

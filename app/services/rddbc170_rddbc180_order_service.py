@@ -10,7 +10,9 @@ from xml.etree import ElementTree
 import pandas as pd
 
 from app.services.business_calendar_service import RecentBusinessDaysResult, kst_today, recent_business_days
-from app.services.erp_table_query_service import build_feature_result, execute_bound_select, registered_query_limits
+from app.services.erp_table_query_service import (
+    build_feature_result, execute_bound_select, filter_predicate, registered_query_limits,
+)
 from app.services.product_master_filter_contract import (
     append_product_master_filter_clauses,
     build_product_master_enrichment_sql,
@@ -430,8 +432,7 @@ def _filters(params: dict[str, Any], *, mode: str) -> tuple[list[str], list[Any]
     _append_order_stock_filter(clauses, values, params)
     for key, expression in likes:
         if params.get(key):
-            clauses.append(f"{expression} LIKE ?")
-            values.append(f"%{params[key]}%")
+            clauses.append(filter_predicate(expression, params[key], values))
     if params.get("order_staff_nm"):
         clauses.append("(RTRIM(H.Rd17_DamDang) = ? OR U.Rd06_User_Nm LIKE ?)")
         values.extend((params["order_staff_nm"], f"%{params['order_staff_nm']}%"))
@@ -662,8 +663,11 @@ def get_expected_inbound_product_totals(
         for name, column in app_filters.items():
             if value := qparams.get(name):
                 by_name = name.endswith('_nm')
-                app_clauses.append(f'{column} {"LIKE" if by_name else "="} ?')
-                app_values.append(f'%{value}%' if by_name else value)
+                if by_name:
+                    app_clauses.append(filter_predicate(column, value, app_values))
+                else:
+                    app_clauses.append(f'{column} = ?')
+                    app_values.append(value)
     filter_params = {key: val for key, val in qparams.items() if key not in app_filters} if capture_guard else qparams
     pending_products = qparams['pending_product_code_list']
     post_filter = capture_guard and _EXPECTED_DIRECT_PRODUCT_LIMIT < len(pending_products) <= _ORDER_PRICE_SCOPE_MAX_CODES
@@ -787,6 +791,10 @@ def _result(params: Optional[dict[str, Any]], *, mode: str, title: str) -> dict[
     )
     if mode == "order" and qparams.get("stock_cd_list"):
         query_summary += " / 재고위치 " + ",".join(qparams["stock_cd_list"])
+    if qparams.get("maker_cd") or qparams.get("maker_nm"):
+        parts = [query_summary]
+        _append_query_condition(parts, "제약사", qparams.get("maker_cd"), qparams.get("maker_nm"))
+        query_summary = " / ".join(parts)
     summary = f"조회조건: {query_summary}\n\n결과: {len(df):,}건"
     payload = build_feature_result(table=TABLE, title=title, params=qparams, df=df, summary_md=summary)
     payload.update({"df": df, "df_display": display, "records": display.to_dict(orient="records"), "columns": list(display.columns)})

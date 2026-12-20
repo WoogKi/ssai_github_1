@@ -73,7 +73,8 @@ def main() -> int:
                 },
             })
             return True
-        return {"_try_handle_current_table_dataframe_followup": followup}
+        return {"_try_handle_current_table_dataframe_followup": followup,
+                "_ANALYTICS_KPI_SOURCE_ACTIONS": {"매입처별 재고부족 현황"}}
 
     contract = {"rank_contract_pass": True, "requested_metric": "", "requested_top": 10,
                 "result_columns": "", "metric_order_pass": True}

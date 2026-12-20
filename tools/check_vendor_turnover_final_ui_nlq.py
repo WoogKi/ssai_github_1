@@ -123,7 +123,11 @@ class FinalUiNlq(TestCase):
                 self.assertEqual(config['약정회전일']['alignment'], 'right')
                 self.assertEqual(config['실회전일']['alignment'], 'right')
                 if dimension != '거래처별':
-                    self.assertEqual(set(view['약정회전일']), {''})
+                    self.assertFalse(view.empty)
+                    self.assertTrue(pd.api.types.is_numeric_dtype(view['약정회전일']))
+                    self.assertTrue(view['약정회전일'].isna().all())
+                    self.assertEqual(config['약정회전일']['type_config']['type'], 'number')
+                    self.assertEqual(config['약정회전일']['type_config']['format'], '%,.0f')
                 styled = _build_io_display_styler(view, add_row_no=False,
                     prepared_exact_columns=set(result['meta']['integer_columns']) | set(result['meta']['exact_columns']) | {'실회전일'})
                 styles = styled._compute().ctx

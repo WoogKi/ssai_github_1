@@ -103,6 +103,10 @@ def _clean_master_token(s: str) -> str:
 
 
 def _extract_quoted_or_token(txt: str, label_patterns: str) -> str | None:
+    from app.services.erp_table_query_service import labelled_name_list
+    multiple = labelled_name_list(txt, label_patterns)
+    if multiple:
+        return multiple
     m = re.search(
         rf"{label_patterns}\s*(?:에|이|가|은|는)?\s*([^\s,?.!]+?)(?:이|가|을|를|은|는)?\s*(?:포함|들어간|있는|인|같은)",
         txt,

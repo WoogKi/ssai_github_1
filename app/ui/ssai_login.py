@@ -190,6 +190,7 @@ def _clear_company_dependent_state() -> None:
         "__sims_last_table_key",
         "__sims_last_table_action",
         "__sims_current_table_source_key",
+        "__sims_comparison_input",
         "__sims_current_table_source_action",
 
         "__sims_flash",

@@ -74,7 +74,7 @@ def main() -> int:
             except Exception as exc:
                 failures.append(f"callable failed: {target}: {type(exc).__name__}")
     menu = menu_actions(business_group="재고관리", target="발주")
-    if menu != ("발주조회", "입고예정조회"):
+    if menu != ("발주조회", "입고예정조회", "발주·입고 비교"):
         failures.append(f"menu mismatch: {menu}")
 
     monday = date(2026, 9, 7)

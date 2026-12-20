@@ -10,6 +10,7 @@ import time
 from app.db.mssql_client import read_df
 from app.db.schema_map import SCHEMA as S
 from app.db.schema_utils import al as _al_shared
+from app.services.erp_table_query_service import filter_predicate
 
 log = logging.getLogger("ssai.sims.rddbc030")
 
@@ -285,12 +286,10 @@ def _vendor_identity_filters(scope, ven_cd, ven_nm_kw, only_active):
         where.append(clause)
     code = _clean_text(ven_cd)
     if code:
-        where.append(f"{_trim(f'V.{COL_VEN_CD}')} = ?")
-        params.append(code)
-    name = _like(ven_nm_kw)
+        where.append(filter_predicate(_trim(f'V.{COL_VEN_CD}'), code, params, codes=True))
+    name = _clean_text(ven_nm_kw)
     if name:
-        where.append(f"{_trim(f'V.{COL_VEN_NM}')} LIKE ?")
-        params.append(name)
+        where.append(filter_predicate(_trim(f'V.{COL_VEN_NM}'), name, params))
     return where, params
 
 
@@ -317,8 +316,7 @@ def search_vendor_candidates(company_id: int, *, scope="", ven_cd="", ven_nm_kw=
         where.append(f"{_trim(f'V.{COL_SALES_MAN}')} = ?")
         params.append(staff_cd)
     if staff_nm_kw:
-        where.append(f"{_trim(f'U.{COL060_USERNM}')} LIKE ?")
-        params.append(_like(staff_nm_kw))
+        where.append(filter_predicate(_trim(f'U.{COL060_USERNM}'), staff_nm_kw, params))
     if unassigned:
         where.append(f"NULLIF({_trim(f'V.{COL_SALES_MAN}')}, '') IS NULL")
     columns = ["ERP 거래처코드", "ERP 거래처명", "사업자번호"]
@@ -671,12 +669,9 @@ def search_rows(
         where.append(f"{_trim(f'StockApply.{COL_VEN_NM}')} LIKE ?")
         params.append(kw_stock_apply_nm)
 
-    kw_sales_man_nm = _like(sales_man_nm_kw)
-    if kw_sales_man_nm:
-        where.append(
-            f"ISNULL(NULLIF({_trim(f'SalesMan.{COL060_USERNM}')}, ''), {_trim(f'V.{COL_SALES_MAN}')}) LIKE ?"
-        )
-        params.append(kw_sales_man_nm)
+    if _clean_text(sales_man_nm_kw):
+        staff = f"ISNULL(NULLIF({_trim(f'SalesMan.{COL060_USERNM}')}, ''), {_trim(f'V.{COL_SALES_MAN}')})"
+        where.append(filter_predicate(staff, sales_man_nm_kw, params))
 
     kw_add_user = _like(add_user_nm_kw)
     if kw_add_user:

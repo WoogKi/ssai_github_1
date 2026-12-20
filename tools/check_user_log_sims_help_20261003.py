@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools.io_nlq_fixture import io_session
+
 from app.services.datetime_tool import operating_llm_context
 from app.services.io_nlq import has_unconsumed_detail_condition, resolve_io_nlq
 from app.services.nlq_case_log_service import _result_status
@@ -78,7 +80,7 @@ def main() -> None:
         source_result = {"final": True, "type": "text", "data": "조회 결과 없음", "message": "조회 결과 없음",
                          "meta": {"result_status": "no_data", "source_call_count": 1, "row_count": 0}}
         with (patch("app.ui.chat_middleware.push_sims_result_to_chat"),
-              patch(source_path, return_value=source_result) as source):
+              io_session(), patch(source_path, return_value=source_result) as source):
             assert _try_handle_io_nlq(question, room={}, session_state={}, make_ts=lambda: "",
                                       next_seq=lambda: 1, logger=logging.getLogger(__name__))
         source.assert_called_once()
@@ -94,7 +96,7 @@ def main() -> None:
     for question in ("제품코드 63431 오가논 매입조회", "제품코드 63431 단가적용처 50002 매입조회",
                      "재고위치 00001,00002 제품코드 63431 매입조회"):
         with (patch("app.ui.chat_middleware.push_sims_result_to_chat"),
-              patch("app.services.rddbc110_service.get_rddbc110_result") as source):
+              io_session(), patch("app.services.rddbc110_service.get_rddbc110_result") as source):
             assert _try_handle_io_nlq(question, room={}, session_state={}, make_ts=lambda: "",
                                       next_seq=lambda: 1, logger=logging.getLogger(__name__))
         source.assert_not_called()

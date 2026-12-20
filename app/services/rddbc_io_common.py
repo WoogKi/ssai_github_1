@@ -408,13 +408,16 @@ def enrich_rddbc010_pairs(df_raw: pd.DataFrame, df_disp: pd.DataFrame) -> pd.Dat
     if df_raw is None or df_disp is None or len(df_raw.columns) == 0:
         return df_disp
 
+    pairs = _find_rddbc010_pairs(df_raw)
+    if not pairs:
+        return df_disp
     kind_by_gcode, code_name_by_pair = _load_rddbc010_lookup()
     if not kind_by_gcode and not code_name_by_pair:
         return df_disp
 
     out = df_disp.copy()
 
-    for gcol, tcol in _find_rddbc010_pairs(df_raw):
+    for gcol, tcol in pairs:
         gvals = _norm_series(df_raw[gcol]) if gcol in df_raw.columns else pd.Series([""] * len(df_raw), index=df_raw.index)
         tvals = _norm_series(df_raw[tcol]) if tcol in df_raw.columns else pd.Series([""] * len(df_raw), index=df_raw.index)
 
@@ -499,6 +502,8 @@ def build_result_payload(
     except Exception:
         pass
 
+    from app.services.utils import trim_result_text
+    df_disp = trim_result_text(df_disp)
     payload = {
         "title": title,
         "action": action,

@@ -168,9 +168,18 @@ class ContractAndDisplay(unittest.TestCase):
     def test_ma110_shared_numeric_format_blanks_negatives_no_source_mutation(self):
         frame = pd.DataFrame({name: ["1234567", "-1234", None, float("nan")] for name in ui.SUPPLY_COLUMNS.values()})
         before = frame.copy(deep=True)
-        view, config, _, _ = display.build_sims_table_display_config(frame, add_row_no=False)
+        with patch.object(display.st, "dataframe") as render:
+            view = display.render_sims_table(frame, add_row_no=False)
+        config = render.call_args.kwargs["column_config"]
+        self.assertEqual(render.call_args.kwargs["placeholder"], "")
         for name in frame:
-            self.assertEqual(list(view[name]), ["1,234,567", "-1,234", "", ""])
+            self.assertTrue(pd.api.types.is_numeric_dtype(view[name]))
+            self.assertEqual(config[name]["type_config"]["type"], "number")
+            self.assertEqual(config[name]["type_config"]["format"], "%,.0f")
+            self.assertEqual(view[name].iloc[:2].tolist(), [1234567, -1234])
+            self.assertTrue(view[name].iloc[2:].isna().all())
+            self.assertEqual(["" if pd.isna(v) else f"{v:,.0f}" for v in view[name]],
+                             ["1,234,567", "-1,234", "", ""])
             self.assertEqual(config[name]["alignment"], "right")
             self.assertEqual(display.resolve_sims_excel_number_format(name), "#,##0")
         pd.testing.assert_frame_equal(frame, before)

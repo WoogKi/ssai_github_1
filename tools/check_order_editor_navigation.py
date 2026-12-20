@@ -200,8 +200,17 @@ class Navigation(TestCase):
                     samples.append((perf_counter() - started) * 1000)
                 timings.append((result, median(samples)))
             (left, old_ms), (right, new_ms) = timings
-            pd.testing.assert_frame_equal(left[0], right[0])
-            self.assertEqual(left[1:], right[1:])
+            self.assertEqual(list(left[0]), list(right[0]))
+            self.assertEqual(left[2], right[2])
+            for col in right[0]:
+                for key in ('label','help','pinned','alignment'):
+                    self.assertEqual(left[1][col].get(key), right[1][col].get(key), col)
+                if right[1][col]['type_config']['type'] == 'number':
+                    self.assertTrue(pd.api.types.is_numeric_dtype(right[0][col]))
+                    expected = pd.to_numeric(page[col], errors='coerce')
+                    pd.testing.assert_series_equal(expected, right[0][col], check_dtype=False)
+                else:
+                    pd.testing.assert_series_equal(left[0][col], right[0][col])
             print(f'PAGE_FORMAT mode={mode} rows={count} before_ms={old_ms:.1f} after_ms={new_ms:.1f}')
 
 

@@ -106,6 +106,7 @@ def _build_goods_params(
     keyword: str = "",
     insu_cd: str = "",
     barcode: str = "",
+    maker_cd: str = "",
     ven_nm_kw: str = "",
     group_name_kw: str = "",
     di_name_kw: str = "",
@@ -128,6 +129,7 @@ def _build_goods_params(
         "제품명": keyword,
         "보험코드": insu_cd,
         "바코드": barcode,
+        "제약사코드": maker_cd,
         "제약사명": ven_nm_kw,
         "제품그룹명": group_name_kw,
         "구분명": di_name_kw,
@@ -156,6 +158,7 @@ def _build_goods_query_summary(
     keyword: str = "",
     insu_cd: str = "",
     barcode: str = "",
+    maker_cd: str = "",
     ven_nm_kw: str = "",
     group_name_kw: str = "",
     di_name_kw: str = "",
@@ -180,6 +183,8 @@ def _build_goods_query_summary(
         parts.append(f"보험코드 {insu_cd}")
     if barcode:
         parts.append(f"바코드 {barcode}")
+    if maker_cd:
+        parts.append(f"제약사코드 {maker_cd}")
     if ven_nm_kw:
         parts.append(f"제약사명 {ven_nm_kw}")
     if group_name_kw:
@@ -217,6 +222,7 @@ def _build_goods_query_condition(params: Dict[str, Any], total: int, display_cou
         ("text", "제품명", "제품명"),
         ("text", "보험코드", "보험코드"),
         ("text", "바코드", "바코드"),
+        ("text", "제약사코드", "제약사코드"),
         ("text", "제약사명", "제약사명"),
         ("text", "제품그룹명", "제품그룹명"),
         ("text", "구분명", "구분명"),
@@ -286,7 +292,7 @@ def view_goods_list(widget_ns: str = "0") -> Dict[str, Any]:
     title = "제품코드 목록"
     panel_display_max_rows = _panel_display_max_rows()
     st.subheader("제품코드(040) 목록")
-    st.caption("제약사명/제품그룹명/구분명/제품분류명은 업무코드 기준 선택형 필터를 사용합니다.")
+    st.caption("제약사명은 부분 일치, 5자리 숫자는 제약사코드 정확 일치로 조회합니다.")
 
     with st.form(
         f"goods_list_form_{widget_ns}",
@@ -318,6 +324,7 @@ def view_goods_list(widget_ns: str = "0") -> Dict[str, Any]:
     insu_cd = product_filters["insu_cd"]
     barcode = product_filters["barcode"]
     ven_nm_kw = product_filters["maker_nm"]
+    maker_cd = product_filters.get("maker_cd", "")
     group_name_kw = product_filters["product_group_nm"]
     di_name_kw = product_filters["product_di_nm"]
     physic_gu_name_kw = product_filters["product_class_nm"]
@@ -340,6 +347,7 @@ def view_goods_list(widget_ns: str = "0") -> Dict[str, Any]:
         physic_cd=physic_cd,
         insu_cd=insu_cd,
         barcode=barcode,
+        maker_cd=maker_cd,
         ven_nm_kw=ven_nm_kw,
         group_name_kw=group_name_kw,
         di_name_kw=di_name_kw,
@@ -369,6 +377,7 @@ def view_goods_list(widget_ns: str = "0") -> Dict[str, Any]:
         keyword=keyword,
         insu_cd=insu_cd,
         barcode=barcode,
+        maker_cd=maker_cd,
         ven_nm_kw=ven_nm_kw,
         group_name_kw=group_name_kw,
         di_name_kw=di_name_kw,
@@ -397,6 +406,7 @@ def view_goods_list(widget_ns: str = "0") -> Dict[str, Any]:
         keyword=keyword,
         insu_cd=insu_cd,
         barcode=barcode,
+        maker_cd=maker_cd,
         ven_nm_kw=ven_nm_kw,
         group_name_kw=group_name_kw,
         di_name_kw=di_name_kw,
@@ -438,6 +448,7 @@ def view_goods_list(widget_ns: str = "0") -> Dict[str, Any]:
 
                 "only_use": only_use,
                 "keyword": keyword,
+                "maker_cd": maker_cd,
                 "ven_nm_kw": ven_nm_kw,
                 "physic_cd": physic_cd,
                 "insu_cd": insu_cd,
@@ -506,6 +517,7 @@ def view_goods_list(widget_ns: str = "0") -> Dict[str, Any]:
         "화면표시상한": display_top,
         "only_use": only_use,
         "keyword": keyword,
+        "maker_cd": maker_cd,
         "ven_nm_kw": ven_nm_kw,
         "physic_cd": physic_cd,
         "insu_cd": insu_cd,

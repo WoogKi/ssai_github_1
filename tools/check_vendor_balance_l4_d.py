@@ -68,10 +68,13 @@ class BalanceNLQ(unittest.TestCase):
         self.assertEqual([v for _, _, v in p["display"]["where"]], [50000000, 100000000])
         self.assertEqual(nlq.display_request("이월잔고 대비 잔고 증가액 상위 10개"),
                          {"sort": "기간장부변동", "limit": 10})
-        unresolved = plan("담당자 표본 매출처 잔고")
-        with patch.object(balance, "current_vendor_staff_options", return_value={"01": "표본", "02": "표본"}):
+        report = plan("담당자 표본 매출처 잔고")
+        catalog = {"01": "표본", "02": "표본", "03": "표본추가", "04": "무관"}
+        with patch.object(balance, "current_vendor_staff_options", return_value=catalog):
+            nlq.resolve_entities(report, "sales", SCOPE)
+            self.assertEqual(report["params"]["filters"], {"staff_codes": ["01", "02", "03"]})
             with self.assertRaises(ValueError):
-                nlq.resolve_entities(unresolved, "sales", SCOPE)
+                nlq.resolve_entities(plan("담당자 미일치 매출처 잔고"), "sales", SCOPE)
 
     def test_registered_dispatch_rank_on_full_source(self):
         q = "기말장부잔고가 많은 매출처 상위 10개"

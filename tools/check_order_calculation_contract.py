@@ -903,8 +903,8 @@ def test_editor_callback_ownership_and_cache():
         assert "실제 발주수량" not in captured["disabled"]
         assert "계산 발주수량" in captured["disabled"] and "추천 발주수량" in captured["disabled"]
         assert str(captured["frame"]["실제 발주수량"].dtype) == "Int64"
-        assert captured["frame"].iloc[0]["계산 발주수량"] == ''
-        assert captured['frame']['추천 발주수량'].iloc[0] == str(int(full['추천 발주수량'].iloc[0]))
+        assert pd.isna(captured["frame"].iloc[0]["계산 발주수량"])
+        assert captured['frame']['추천 발주수량'].iloc[0] == int(full['추천 발주수량'].iloc[0])
         state[captured["key"]] = {"edited_rows": {0: {"실제 발주수량": "55"}}}
         company.return_value = 4
         captured["on_change"]()
@@ -997,7 +997,8 @@ render_actual_quantity_editor({'meta': {'table_key': 'widget'}}, {'table_key': '
     import json
     config = json.loads(proto.columns)
     for column in ('계산 발주수량', '추천 발주수량', '재고수량', '입고예정수량', '발주단가', '발주금액(부가세포함)', '월 기준 예상수량', '안전재고 기준수량', '적용 필요예정수량'):
-        assert config[column]['type_config']['type'] == 'text'
+        assert config[column]['type_config']['type'] == 'number'
+        assert pd.api.types.is_numeric_dtype(at.dataframe[0].value[column])
         assert config[column]['alignment'] == 'right'
     assert config['실제 발주수량']['type_config']['type'] == 'number'
     assert not config["실제 발주수량"].get("disabled", False)
@@ -1047,10 +1048,10 @@ def test_panel_download_render_policy():
     branch = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and
         any(isinstance(v, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'should_render' for t in v.targets)
             and isinstance(v.value, ast.Constant) and v.value.value is False for v in n.body)
-        and {'chat_room_change', 'download_prepare'}.issubset(
+        and {'chat_room_change'}.issubset(
             {v.value for v in ast.walk(n.test) if isinstance(v, ast.Constant) and isinstance(v.value, str)}))
     expression = compile(ast.Expression(branch.test), 'panel-policy', 'eval')
-    for reason, action, blocked in [('download_prepare', '발주 계산', True), ('download_prepare', '제품정보 조회', True), ('chat_room_change', '발주 계산', True), ('order_edit', '발주 계산', False)]:
+    for reason, action, blocked in [('download_prepare', '발주 계산', False), ('download_prepare', '제품정보 조회', False), ('chat_room_change', '발주 계산', True), ('order_edit', '발주 계산', False)]:
         assert eval(expression, {'reason': reason, 'selected_now': {'action': action}}) == blocked
     for action in ('매출처 잔고내역서', '매입처 잔고내역서', '매출처 회전일보고서', '매입처 회전일보고서'):
         assert not eval(expression, {'reason': 'download_prepare', 'selected_now': {'action': action}})
@@ -1235,45 +1236,42 @@ if __name__ == "__main__":
                 if pd.api.types.is_bool_dtype(display[col]):
                     assert shown[col].tolist() == ['예' if bool(v) else '아니오' for v in display[col]]
                 elif numeric:
-                    values = []
-                    for value in display[col]:
-                        if value is None or pd.isna(value):
-                            values.append('')
-                        else:
-                            number = D(str(value)) * (100 if col == '추정손익률' else 1)
-                            if col in ('추세증감률','수요조정률','추정손익률'):
-                                values.append(f'{number:,.2f}%')
-                            elif col in ('발주공급가액','발주세액','발주금액(부가세포함)','추천 발주수량','발주단위'):
-                                values.append(f'{number:,.0f}')
-                            else:
-                                values.append(f'{number:,.2f}'.rstrip('0').rstrip('.'))
                     if col == '발주단위':
-                        assert values == [''] and shown[col].tolist() == ['미확정']
+                        assert shown[col].tolist() == ['미확정']
                     else:
-                        assert shown[col].tolist() == values
+                        assert pd.api.types.is_numeric_dtype(shown[col]), col
+                        assert captured['column_config'][col]['type_config']['type'] == 'number'
+                        for value, actual in zip(display[col], shown[col]):
+                            if pd.isna(value):
+                                assert pd.isna(actual)
+                            else:
+                                number = D(str(value)) * (100 if col == '추정손익률' else 1)
+                                assert abs(float(number) - actual) < 1e-8, col
                 else:
                     pd.testing.assert_series_equal(shown[col], expected[col])
                 assert captured['column_config'][col]['label'] == LABELS.get(col, col)
         for col in ('발주단가', '발주금액(부가세포함)'):
-            assert shown[col].eq('').all()
+            assert shown[col].isna().all()
             assert captured['column_config'][col]['alignment'] == 'right'
         assert captured['column_config']['실제 발주수량']['alignment'] == 'right'
         for col in ('월 기준 예상수량', '안전재고 기준수량'):
-            assert shown[col].tolist() == ['12.35']
+            assert shown[col].tolist() == [12.34567]
+            assert captured['column_config'][col]['type_config']['format'] == '%,.2f'
             assert captured['column_config'][col]['alignment'] == 'right'
         forecast = pd.DataFrame({'월 기준 예상수량': [D('8.8742225'), D('54.4848484848')]})
         for editing in (True, False):
             forecast_view, forecast_config, _ = ui._order_table_display_config(forecast, editing=editing)
-            assert forecast_view['월 기준 예상수량'].tolist() == ['8.87', '54.48']
+            assert forecast_view['월 기준 예상수량'].tolist() == [8.8742225, 54.4848484848]
+            assert forecast_config['월 기준 예상수량']['type_config']['format'] == '%,.2f'
             assert forecast_config['월 기준 예상수량']['alignment'] == 'right'
         pd.testing.assert_frame_equal(forecast, pd.DataFrame({'월 기준 예상수량': [D('8.8742225'), D('54.4848484848')]}))
         prior = display.copy()
         prior.loc[prior.index[0], '월 기준 예상수량'] = None
         prior_view, prior_config, _ = ui._order_table_display_config(prior, editing=False)
         assert prior_config['월 기준 예상수량']['alignment'] == 'right'
-        assert prior_view['월 기준 예상수량'].iloc[0] == ''
+        assert pd.isna(prior_view['월 기준 예상수량'].iloc[0])
         null_editor, null_config, _ = ui._order_table_display_config(prior, editing=True)
-        assert null_editor['월 기준 예상수량'].iloc[0] == ''
+        assert pd.isna(null_editor['월 기준 예상수량'].iloc[0])
         assert null_config['월 기준 예상수량']['alignment'] == 'right'
         assert ui._ORDER_QUANTITY_COLORS['계산 발주수량'] in captured['df'].to_html()
         assert ui._ORDER_QUANTITY_COLORS['추천 발주수량'] in captured['df'].to_html()
@@ -1357,7 +1355,7 @@ if __name__ == "__main__":
                 assert len(edits[-1][0]) == count and list(edits[-1][0]) == editor_columns
                 assert len(edits[-1][0].columns) == 32 and len(display_columns) == 39
                 assert edits[-1][1]['column_config']['출고빈도등급']['label'] == '출고빈도등급'
-                assert edits[-1][1]['column_config']['추천 발주수량']['width'] == 100
+                assert 105 <= edits[-1][1]['column_config']['추천 발주수량']['width'] <= 150
                 assert all(edits[-1][1]['column_config'][c]['pinned'] for c in ('제품코드', '제품명', '규격'))
                 assert edits[-1][1]['column_config']['발주단위']['alignment'] == 'right'
                 assert '수량조정단위' not in edits[-1][0].columns

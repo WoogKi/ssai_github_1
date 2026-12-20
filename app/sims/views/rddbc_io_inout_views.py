@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 from datetime import date, datetime
 from app.db.mssql_client import read_df
+from app.services.product_supplier_scope_service import lookup_manufacturer_candidates
 
 
 from app.services.rddbc110_service import get_rddbc110_export_df, get_rddbc110_screen_result
@@ -384,40 +385,6 @@ ORDER BY LTRIM(RTRIM(Rd01_Hnm))
 
         return ["전체"] + vals
 
-    @st.cache_data(ttl=300, show_spinner=False)
-    def _search_maker_candidates(keyword: str) -> list[dict[str, str]]:
-        kw = str(keyword or "").strip()
-        if not kw:
-            return []
-
-        sql = """
-SELECT TOP 100
-    LTRIM(RTRIM(Rd03_Ven_Cd)) AS ven_cd,
-    LTRIM(RTRIM(Rd03_Ven_Nm)) AS ven_nm
-FROM dbo.Rddbc030 WITH (NOLOCK)
-WHERE Rd03_Ven_Cd >= '10001'
-  AND Rd03_Ven_Cd <= '18999'
-  AND LTRIM(RTRIM(Rd03_Ven_Nm)) LIKE ?
-ORDER BY LTRIM(RTRIM(Rd03_Ven_Nm)), LTRIM(RTRIM(Rd03_Ven_Cd))
-""".strip()
-
-        try:
-            df = read_df(sql, (f"%{kw}%",))
-        except Exception:
-            return []
-
-        if df is None or df.empty:
-            return []
-
-        out: list[dict[str, str]] = []
-        for _, row in df.iterrows():
-            ven_cd = str(row.get("ven_cd") or "").strip()
-            ven_nm = str(row.get("ven_nm") or "").strip()
-            if not ven_cd and not ven_nm:
-                continue
-            out.append({"ven_cd": ven_cd, "ven_nm": ven_nm})
-        return out
-
     def _pick_index(options: list[str], value: Any) -> int:
         v = str(value or "").strip()
         if not v:
@@ -698,14 +665,20 @@ ORDER BY LTRIM(RTRIM(Rd03_Ven_Nm)), LTRIM(RTRIM(Rd03_Ven_Cd))
 
 
     if maker_vendor_search:
-        found = _search_maker_candidates(product_ven_nm)
-        st.session_state[maker_candidates_key] = found
-
         # 새로 후보검색하면 이전 선택은 반드시 초기화
+        st.session_state[maker_candidates_key] = []
         st.session_state[maker_selected_cd_key] = ""
         st.session_state[maker_selected_nm_key] = ""
         st.session_state[maker_pick_reset_pending_key] = True
 
+        try:
+            found = lookup_manufacturer_candidates(product_ven_nm, limit=100)
+        except Exception:
+            st.error("제약사 후보를 조회하지 못했습니다. 조회 조건과 회사 연결을 확인해 주세요.")
+            st.stop()
+        st.session_state[maker_candidates_key] = [
+            {"ven_cd": code, "ven_nm": name} for code, name in found
+        ]
         _rerun_panel_for_inner_submit()
 
     if maker_choice != "선택하세요":

@@ -117,12 +117,20 @@ def _panel_sidebar() -> Dict[str, str]:
             if registered_action not in target_actions:
                 target_actions.append(registered_action)
 
-    inventory_target_options = list(menu_targets(business_group="재고관리"))
     inventory_action_options_map = {
         target: list(menu_actions(business_group="재고관리", target=target))
-        for target in inventory_target_options
+        for target in menu_targets(business_group="재고관리")
     }
     inventory_action_options_map.setdefault("재고", []).append("제품정보 조회")
+    # 패널에서만 묶는다. 등록부의 실행 category와 action은 이력·권한·NLQ가 공유한다.
+    order_targets = {
+        target: inventory_action_options_map.pop(target)
+        for target in ("발주 계산", "병원발주계산", "발주")
+    }
+    inventory_action_options_map["발주관리"] = [
+        action for actions in order_targets.values() for action in actions
+    ]
+    inventory_target_options = list(inventory_action_options_map)
 
     io_action_group_map = {
         "명세/공통": [
@@ -231,7 +239,7 @@ def _panel_sidebar() -> Dict[str, str]:
         for actions in inventory_action_options_map.values():
             if action in actions:
                 return "재고관리"
-        if cat in inventory_target_options:
+        if cat in inventory_target_options or cat in order_targets:
             return "재고관리"
         if cat == "입출고/명세서/재고":
             return "입출고/명세서/재고"
@@ -264,6 +272,14 @@ def _panel_sidebar() -> Dict[str, str]:
         "category": current_category,
         "action": current_action,
     })
+
+    # 패널을 다시 열면 위젯 키 없이 실행 선택만 남을 수 있다.
+    target_key = "__sims_inventory_target"
+    action_key = "__sims_action_inventory_registered"
+    if default_business_group == "재고관리":
+        st.session_state.setdefault("__sims_business_group", default_business_group)
+    elif not current_category and st.session_state.get(target_key) in order_targets:
+        st.session_state.setdefault("__sims_business_group", "재고관리")
 
     _ensure_select_value(
         "__sims_business_group",
@@ -308,37 +324,36 @@ def _panel_sidebar() -> Dict[str, str]:
             )
 
         elif business_group == "재고관리":
-            default_target = (
-                current_category
-                if current_category in inventory_target_options
-                else (inventory_target_options[0] if inventory_target_options else "")
+            old_target = st.session_state.get(target_key, current_category)
+            if old_target in order_targets:
+                st.session_state[target_key] = "발주관리"
+                old_actions = order_targets[old_target]
+                if st.session_state.get(action_key) not in old_actions:
+                    st.session_state[action_key] = current_action if current_action in old_actions else old_actions[0]
+            default_target = _find_group_by_action(
+                current_action, inventory_action_options_map, inventory_target_options[0]
             )
-            _ensure_select_value(
-                "__sims_inventory_target",
-                inventory_target_options,
-                default_target,
-            )
+            st.session_state.setdefault(target_key, default_target)
+            _ensure_select_value(target_key, inventory_target_options, default_target)
 
-            category = st.selectbox(
+            target = st.selectbox(
                 "관리대상",
                 inventory_target_options,
-                key="__sims_inventory_target",
+                key=target_key,
             )
 
-            action_options = inventory_action_options_map.get(category) or []
-            action_key = "__sims_action_inventory_registered"
-            default_action = (
-                current_action
-                if current_action in action_options
-                else (action_options[0] if action_options else "")
-            )
+            action_options = inventory_action_options_map[target]
+            default_action = current_action if current_action in action_options else action_options[0]
+            st.session_state.setdefault(action_key, default_action)
             _ensure_select_value(action_key, action_options, default_action)
 
             action = st.selectbox(
                 "작업선택",
                 action_options,
                 key=action_key,
+                format_func=lambda value: "일반발주계산" if value == "발주 계산" else value,
             )
+            category = get_action_spec(action)[0].category if target == "발주관리" else target
 
         elif business_group == "입출고/명세서/재고":
             category = "입출고/명세서/재고"

@@ -9,10 +9,10 @@ import streamlit as st
 from app.services.order_calculation_contract import amounts_for_row, order_stock_risk
 from app.services.order_calculation_service import ROW_KEY, _order_reason, decimal_or_none
 from app.ui.sims_table_display import (
-    _format_numeric_null_columns_for_display,
-    _format_numeric_display_value,
-    _infer_width_px,
     _make_column_config,
+    _infer_width_px,
+    numeric_width_override,
+    display_unsigned_zero,
     is_sims_numeric_display_col,
     prepare_sims_table_display_df,
 )
@@ -24,12 +24,7 @@ _ORDER_VIEW_LABELS = {
     "재고수량": "현재재고", "당월 정상출고수량": "당월출고",
     "최근3개월평균": "최근3개월", "이전3개월평균": "이전3개월",
 }
-_ORDER_VIEW_WIDTHS = {
-    "제품코드": 82, "제품명": 230, "규격": 100, "발주처": 155,
-    "출고빈도등급": 112, "추세판정": 105, "발주단위": 88,
-    "계산 발주수량": 100, "추천 발주수량": 100, "실제 발주수량": 104,
-    "입고예정수량": 92, "재고수량": 92, "당월 정상출고수량": 92,
-}
+_ORDER_VIEW_WIDTHS = {"제품명": 230, "발주사유/계산근거": 350, "조달주의": 300}
 _PAGE_SIZE = 300
 _ORDER_AFTER_OUTBOUND = ("발주단가", "발주금액(부가세포함)", "계산상태")
 _ORDER_QUANTITY_COLORS = {
@@ -58,7 +53,7 @@ def _select_order_page(row_count: int, page_key: str) -> tuple[int, int]:
 def _order_table_display_config(source: pd.DataFrame, *, editing: bool, business_view=False, hospital=False, meta=None) -> tuple[pd.DataFrame, dict, int]:
     from app.ui.order_calculation_presentation import (
         LABELS, INTERNAL_NUMERIC_COLUMNS, boolean_column,
-        boolean_text, explanation, PERCENT_COLUMNS, display_columns, field_help, numeric_text,
+        boolean_text, explanation, INTEGER_COLUMNS, PERCENT_COLUMNS, RATIO_COLUMNS, display_columns, field_help,
     )
     original = source
     risk_rows = original.attrs.get('_order_stock_risks')
@@ -67,67 +62,58 @@ def _order_table_display_config(source: pd.DataFrame, *, editing: bool, business
     if business_view:
         source = source.loc[:, display_columns(source.columns, hospital=hospital)].copy()
     view = prepare_sims_table_display_df(source, action_name="발주 계산")
-    if "발주단위" in view:
-        units = view["발주단위"].replace("", pd.NA)
-        numeric_units = pd.to_numeric(units, errors="coerce")
-        view["발주단위"] = (
-            numeric_units if numeric_units.notna().sum() == units.notna().sum()
-            else units.astype("string").fillna("")
-        )
-    forecast_column = "월 기준 예상수량"
-    if forecast_column in view:
-        numeric = pd.to_numeric(view[forecast_column], errors="coerce")
-        if numeric.notna().sum() == view[forecast_column].notna().sum():
-            view[forecast_column] = numeric.round(2)
-    formatted = set()
-    if not editing:
-        view, formatted = _format_numeric_null_columns_for_display(view)
-    if forecast_column in view and view[forecast_column].isna().any():
-        view[forecast_column] = view[forecast_column].map(
-            lambda value: _format_numeric_display_value(value, "decimal2")
-        ).astype("string")
-        formatted.add(forecast_column)
     config = {}
     dates = original['발주일자'].dropna() if '발주일자' in original else ()
     reference = next(iter(dates), None)
     for column in view.columns:
-        numeric = is_sims_numeric_display_col(source, column) or column in INTERNAL_NUMERIC_COLUMNS or column in PERCENT_COLUMNS or column in ('월 기준 예상수량', '안전재고 기준수량', '발주단위')
-        if boolean_column(source[column]):
+        numeric = (is_sims_numeric_display_col(source, column) or column in INTERNAL_NUMERIC_COLUMNS
+                   or column in PERCENT_COLUMNS or column in ('월 기준 예상수량', '안전재고 기준수량', '발주단위'))
+        places = None
+        is_boolean = boolean_column(source[column])
+        if is_boolean:
             numeric = False
             view[column] = source[column].map(boolean_text).astype('string')
-            formatted.add(column)
-        if numeric and column != '실제 발주수량':
+        elif column == '발주단위':
+            # The unit includes the business label 미확정, unlike a nullable quantity.
+            from app.ui.order_calculation_presentation import numeric_text
             view[column] = source[column].map(lambda value: numeric_text(column, value)).astype('string')
-            formatted.add(column)
-        if column == '발주단위':
             missing_unit = source[column].isna() | source[column].eq('').fillna(False)
             if hospital and '제품코드' in source:
                 missing_unit &= source['제품코드'].notna() & source['제품코드'].ne('')
             view.loc[missing_unit, column] = '미확정'
+        elif numeric:
+            values = pd.to_numeric(source[column], errors="coerce")
+            if column in RATIO_COLUMNS:
+                values = values * 100
+            view[column] = values.astype("Float64")
+            whole = column in INTEGER_COLUMNS or (
+                column not in PERCENT_COLUMNS and '단가' not in column
+                and column not in ('계산 발주수량', '월 기준 예상수량')
+                and values.dropna().mod(1).eq(0).all())
+            places = 0 if whole else 2
+            view[column] = display_unsigned_zero(view[column], places)
         if column in ('발주사유/계산근거', '조달주의', '발주단위 근거'):
             view[column] = view[column].map(explanation)
         if column == '조달주의' and risk_rows:
             view[column] = [' / '.join(filter(None, (explanation(value) if isinstance(value, str) else '', reason)))
                             for value, (_, _, reason) in zip(source[column], risk_rows)]
-        width = _ORDER_VIEW_WIDTHS.get(column)
-        if width is None:
-            width = _infer_width_px(view, column)
+        label = LABELS.get(column, column)
+        width = (_infer_width_px(view, column, label=label, cap=_ORDER_VIEW_WIDTHS.get(column))
+                 if places is None else numeric_width_override(
+                     view[column], label, places, percent=column in PERCENT_COLUMNS,
+                     editable=editing and column == "실제 발주수량"))
         cell = _make_column_config(
-            view, column, width=width, pinned=column in {"제품코드", "제품명", "규격", "발주처", "배분 재고적용처"},
-            force_text=column in formatted, align_numbers=True,
+            view, column, width=width,
+            pinned=column in {"제품코드", "제품명", "규격", "발주처", "배분 재고적용처"},
+            force_text=is_boolean or column == '발주단위', force_number=places is not None,
+            align_numbers=True, places=places,
         )
-        cell["label"] = LABELS.get(column, column)
+        cell["label"] = label
         cell['help'] = field_help(column, meta, reference)
+        if column in PERCENT_COLUMNS:
+            cell["type_config"]["format"] = "%,.2f%%"
         if numeric:
             cell['alignment'] = 'right'
-        if editing and column == "계산 발주수량" and cell.get("type_config", {}).get("type") == "number":
-            cell["type_config"]["format"] = "%,.2f"
-        if column == "월 기준 예상수량":
-            if cell.get("type_config", {}).get("type") == "number":
-                cell["type_config"]["format"] = "%,.2f"
-            cell["alignment"] = "right"
-        if column == "발주단위":
-            cell["alignment"] = "right"
         config[column] = cell
     view.attrs['_order_numeric_columns'] = tuple(c for c in view if config[c].get('alignment') == 'right')
     view.attrs['_order_negative_rows'] = {c: [number is not None and number < 0
@@ -344,8 +330,8 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
         view, column_config, height = _order_table_display_config(display_source, editing=False, business_view=True, meta=meta)
         _log_order_table_render(path=render_path, mode="view", renderer="st.dataframe", page=page,
                                 page_count=page_count, full=full, visible=view, editable=False)
-        st.dataframe(_style_order_table(view, editing=False), hide_index=True, width="stretch", height=height,
-                     column_config=column_config)
+        st.dataframe(_style_order_table(view, editing=False), hide_index=True, width="content", height=height,
+                     column_config=column_config, placeholder="")
         render_bound_references(full, page_key, meta)
         return True
     editor, column_config, height = _order_table_display_config(display_source, editing=True, business_view=True, meta=meta)
@@ -399,7 +385,7 @@ def render_actual_quantity_editor(item: dict, meta: dict, *, download_uid: str):
     st.data_editor(_style_order_table(editor, editing=True), key=widget_key, on_change=commit, hide_index=True,
         placeholder=" ",
         disabled=[c for c in editor if c != "실제 발주수량"], column_config=column_config,
-        num_rows="fixed", height=height, width="stretch")
+        num_rows="fixed", height=height, width="content")
     error = ss.get(f"order_edit_error::{key}")
     if error:
         st.error(error)

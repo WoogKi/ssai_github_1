@@ -228,7 +228,7 @@ def _query_summary(params: dict[str, Any], row_count: int) -> str:
         ("cost_apply_cd", "단가적용코드"), ("cost_apply_nm", "단가적용처"),
         ("unit_cost", "실입고단가"), ("fin_unit_cost", "장부입고단가"),
         ("in_quantity", "입고수량"), ("out_quantity", "출고수량"),
-        ("maker_nm", "제약사"), ("product_group_nm", "제품그룹"),
+        ("maker_cd", "제약사코드"), ("maker_nm", "제약사"), ("product_group_nm", "제품그룹"),
         ("product_di_nm", "제품구분"),
         ("product_di_semantic_group", "상위 제품구분"),
         ("product_prescription_semantic", "전문/일반"),

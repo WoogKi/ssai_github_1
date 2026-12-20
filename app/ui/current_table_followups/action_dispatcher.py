@@ -2088,6 +2088,25 @@ def handle_current_table_followup_by_action(
         elif re.fullmatch(r"(?:현재\s*표\s*)?(?:전체\s*)?(?:건수|행수|몇\s*건)(?:\s*알려줘)?[?\s]*", query.strip()):
             count = meta.get("turnover_result_rows", len(df)) if meta.get("turnover_detail") else len(df)
             message, status = f"현재표의 전체 행수는 {count:,}건입니다.", "success"
+        elif source_action == "발주·입고 비교" and meta.get("full_source_verified") is True:
+            from app.services.order_inbound_comparison_nlq import followup
+            from app.ui.chat_middleware import st
+            try:
+                state = st.session_state
+                cached = state.get("__sims_comparison_input")
+                evidence = None
+                if (cached and table_key == state.get("__sims_current_table_source_key")
+                        and cached[:3] == (table_key, meta["query_scope"], state.get("current_room"))):
+                    evidence = cached[3]
+                frame, summary, display = followup(query, df, evidence=evidence)
+                return bool(helpers["push_table"](
+                    title=query, action=source_action, df=frame, query_summary=summary,
+                    source_query=query, source_rows=len(df), source_table_key=table_key,
+                    display_limit=300, extra_meta=dict(display, query_scope=meta["query_scope"],
+                        source_room_id=meta.get("source_room_id") or meta.get("room_id"),
+                        full_source_verified=True, source_call_count=0)))
+            except ValueError as exc:
+                message = str(exc)
         elif source_action in ("매출처 회전일보고서", "매입처 회전일보고서") and meta.get("full_source_verified") is True:
             from app.services.vendor_turnover_nlq import followup
             from app.ui.chat_middleware import push_sims_result_to_chat

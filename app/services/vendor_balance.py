@@ -107,6 +107,18 @@ def normalize(side, raw=None, *, today=None):
                        "unassigned", "vendor_scope", "vendor_group", "vendor_kind"}
     if not isinstance(requested, dict) or requested.keys() - allowed_filters:
         raise ValueError("지원하지 않는 거래처 조건입니다.")
+    requested = requested.copy()
+    for key, plural in (("vendor_cd", "vendor_codes"), ("vendor_name", "vendor_names")):
+        value = requested.get(key)
+        if isinstance(value, str) and value.strip():
+            parts = common.split_filter_values(value, codes=key == "vendor_cd")
+            if len(parts) > 1:
+                if requested.get(plural):
+                    raise ValueError("거래처 조건을 중복 지정할 수 없습니다.")
+                del requested[key]
+                requested[plural] = parts
+            else:
+                requested[key] = parts[0]
     filters = {}
     for key in ("vendor_cd", "vendor_name", "staff_name", "vendor_scope"):
         value = requested.get(key)
@@ -214,7 +226,7 @@ def vendor_select(side, params, limit, *, after_vendor=None):
             clauses.append(f"LTRIM(RTRIM({col})) IN ({','.join('?' for _ in values)})")
             args.extend(values)
     if f.get("vendor_codes"):
-        clauses.append(f"V.Rd03_Ven_Cd IN ({','.join('?' for _ in f['vendor_codes'])})")
+        clauses.append(f"LTRIM(RTRIM(V.Rd03_Ven_Cd)) IN ({','.join('?' for _ in f['vendor_codes'])})")
         args.extend(f["vendor_codes"])
     for key, col in (("vendor_name", "V.Rd03_Ven_Nm"), ("staff_name", f"U.{COL060_USERNM}")):
         if key in f:
@@ -749,7 +761,8 @@ def aggregate(frame, dimension="전체"):
     if frame["조회종료일"].nunique() != 1 or frame["거래처코드"].duplicated().any():
         raise ValueError("기준일 또는 거래처 원본키가 중복되었습니다.")
     key = roles[dimension]
-    groups = [("전체", frame)] if key is None else frame.groupby(key, dropna=False, sort=True)
+    # The same unassigned key is used when narrowing a ranked group back to vendors.
+    groups = [("전체", frame)] if key is None else frame.groupby(frame[key].fillna(""), sort=True)
     rows = []
     for value, part in groups:
         result = {"집계기준": dimension, "집계값": _text(value) or "미등록",
@@ -890,7 +903,7 @@ def build_view_result(side, source, params, *, dimension="거래처별",
     shown = full.loc[:, _view_columns(full, side, view_mode, dimension)].head(300)
     filters = params.get("filters") or {}
     filter_names = {"vendor_cd": "거래처코드", "vendor_name": "거래처명", "vendor_names": "거래처명(OR)",
-                    "staff_codes": "담당자코드", "staff_name": "담당자명",
+                    "vendor_codes": "거래처코드", "staff_codes": "담당자코드", "staff_name": "담당자명",
                     "unassigned": "담당자 미등록", "vendor_scope": "거래처구분",
                     "vendor_group": "거래처그룹", "vendor_kind": "거래처종류"}
     conditions = ", ".join(f"{filter_names.get(k, k)} {CLASS_LABELS.get(v, v) if k == 'vendor_scope' else v}"

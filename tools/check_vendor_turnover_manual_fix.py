@@ -1,7 +1,8 @@
 """L5 manual-test regressions through shared chat, rendering and analysis paths."""
+import csv
 import json
 from decimal import Decimal
-from io import BytesIO
+from io import BytesIO, StringIO
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from openpyxl import load_workbook
 from app.services import vendor_turnover_report as report
 from app.services import vendor_turnover_nlq as nlq
 from app.ui import chat_middleware as chat
-from app.ui.sims_table_display import build_sims_table_display_config
+from app.ui import sims_table_display as display
 from app.sims.views.rddbc_io_shared import _build_io_display_styler
 from tools.check_vendor_turnover_l5_def import TurnoverReport
 from tools import check_payment_chat_runtime as runtime_tools
@@ -79,23 +80,50 @@ class ManualFix(TestCase):
     def test_shared_small_fast_display_arrow_and_precision(self):
         frame = self.display_fixture()
         original = frame.copy(deep=True)
-        for copies in (1, 100):
+        meta = {"exact_columns": ["총잔고"]}
+        for copies in (1, 150):
             source = pd.concat([frame]*copies, ignore_index=True)
-            view, config, _, _ = build_sims_table_display_config(source, meta={"exact_columns": ["총잔고"]})
-            self.assertEqual(view["실회전일"].iloc[:4].tolist(), ["63.25", "0.00", "", "-1.24"])
-            self.assertEqual(config["실회전일"]["alignment"], "right")
-            self.assertEqual(pa.Table.from_pandas(view).num_rows, len(source))
-            styled = _build_io_display_styler(view, add_row_no=False, prepared_exact_columns={"총잔고", "실회전일"})
-            html = styled.to_html()
-            self.assertIn("63.25", html)
-            self.assertIn("text-align: right", html)
-            self.assertIn("color: #d92d20", html)
+            before = source.copy(deep=True)
+            with patch.dict("os.environ", {"SIMS_CHAT_FAST_TABLE_CELL_THRESHOLD": "2000"}):
+                mode = display.resolve_sims_table_mode(source, render_path="chat", meta=meta)["mode"]
+            self.assertEqual(mode, "small" if copies == 1 else "fast")
+            if mode == "small":
+                view, config, _, _ = display.build_sims_table_display_config(source, meta=meta)
+                styled = _build_io_display_styler(view, add_row_no=False, prepared_exact_columns={"총잔고", "실회전일"})
+            else:
+                with patch.object(display.st, "dataframe") as show:
+                    view = display.render_sims_table(source, meta=meta)
+                styled = show.call_args.args[0]
+                config = show.call_args.kwargs["column_config"]
+                self.assertEqual(show.call_args.kwargs["placeholder"], "")
+            cfg = config["실회전일"]
+            self.assertEqual(cfg["alignment"], "right")
+            self.assertEqual(cfg["type_config"]["type"], "number")
+            self.assertEqual(cfg["type_config"]["format"], "%,.2f")
+            self.assertIsNone(cfg["type_config"].get("step"))
+            arrow = pa.Table.from_pandas(view)
+            self.assertEqual(arrow.num_rows, len(source))
+            days = arrow.column("실회전일")
+            self.assertTrue(pa.types.is_floating(days.type))
+            self.assertEqual(days.to_pylist(), [63.24855, 0, None, -1.239] * copies)
+            self.assertEqual([f"{v:,.2f}" if v is not None else "" for v in days.slice(0, 4).to_pylist()],
+                             ["63.25", "0.00", "", "-1.24"])
+            styles = styled._compute().ctx
+            idx = view.columns.get_loc("실회전일")
+            for row in range(4):
+                self.assertEqual(dict(styles[row, idx]).get("color") == "#d92d20", row == 3)
+            pd.testing.assert_frame_equal(source, before)
+            self.assertEqual(source.at[0, "실회전일"], Decimal("63.248549999999999999999"))
         pd.testing.assert_frame_equal(frame, original)
 
     def test_excel_numeric_two_decimals_and_precision_text(self):
         frame = self.display_fixture()
         original = frame.copy(deep=True)
-        _, data = chat._make_table_downloads(frame)
+        csv_data, data = chat._make_table_downloads(frame)
+        rows = list(csv.DictReader(StringIO(csv_data.getvalue().decode("utf-8-sig"))))
+        self.assertEqual([r["실회전일"] for r in rows], ["63.248549999999999999999", "0", "", "-1.239"])
+        self.assertEqual(rows[0]["거래처코드"], "00001")
+        self.assertEqual(rows[0]["총잔고"], "123456789012345678")
         book = load_workbook(BytesIO(data.getvalue() if hasattr(data, "getvalue") else data))
         sheet = book.active
         for row in (2, 3, 5):
@@ -109,7 +137,7 @@ class ManualFix(TestCase):
 
     def test_unrelated_day_and_money_formats_unchanged(self):
         frame = pd.DataFrame({"회전일": [Decimal("1.234567")], "금액": [1234], "거래처코드": ["00001"]})
-        view, *_ = build_sims_table_display_config(frame)
+        view, *_ = display.build_sims_table_display_config(frame)
         self.assertNotEqual(str(view.iloc[0]["회전일"]), "1.23")
         self.assertEqual(view.iloc[0]["거래처코드"], "00001")
 

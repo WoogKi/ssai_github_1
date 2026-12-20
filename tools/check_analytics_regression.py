@@ -771,6 +771,9 @@ def run_basic_checks() -> list[CheckResult]:
             migrated_widgets = {"button", "form_submit_button", "dataframe", "download_button"}
             deprecated_width_calls: list[str] = []
             stretch_width_counts: Counter[str] = Counter()
+            # Audit post-migration admin controls separately from the original call sites.
+            admin_keys = {"__ssai_external_api_btn", "__ssai_snapshot_history_btn"}
+            admin_stretch: Counter[str] = Counter()
             for relative_path in width_migration_targets:
                 source_tree = ast.parse((PROJECT_ROOT / relative_path).read_text(encoding="utf-8"))
                 for node in ast.walk(source_tree):
@@ -786,7 +789,12 @@ def run_basic_checks() -> list[CheckResult]:
                         if keyword.arg == "use_container_width":
                             deprecated_width_calls.append(f"{relative_path}:{node.lineno}:{node.func.attr}")
                         if keyword.arg == "width" and isinstance(keyword.value, ast.Constant) and keyword.value.value == "stretch":
-                            stretch_width_counts[node.func.attr] += 1
+                            key = next((kw.value.value for kw in node.keywords
+                                        if kw.arg == "key" and isinstance(kw.value, ast.Constant)), None)
+                            if relative_path == "app/ui/ssai_admin.py" and node.func.attr == "button" and key in admin_keys:
+                                admin_stretch[key] += 1
+                            else:
+                                stretch_width_counts[node.func.attr] += 1
 
             expected_stretch_width_counts = {
                 "button": 46,
@@ -794,18 +802,20 @@ def run_basic_checks() -> list[CheckResult]:
                 "dataframe": 13,
                 "download_button": 5,
             }
-            if deprecated_width_calls or dict(stretch_width_counts) != expected_stretch_width_counts:
+            if (deprecated_width_calls or dict(stretch_width_counts) != expected_stretch_width_counts
+                    or admin_stretch != Counter(admin_keys)):
                 results.append(
                     _fail(
                         "Streamlit width migration for active UI calls",
-                        f"deprecated={deprecated_width_calls!r}; stretch={dict(stretch_width_counts)!r}",
+                        f"deprecated={deprecated_width_calls!r}; stretch={dict(stretch_width_counts)!r}; admin={admin_stretch!r}",
                     )
                 )
             else:
                 results.append(
                     _ok(
                         "Streamlit width migration for active UI calls",
-                        "15 active tracked files use width=stretch for 98 direct button/form/dataframe/download calls; helper and test compatibility patterns are excluded",
+                        f"{len(width_migration_targets)} files: {sum(stretch_width_counts.values())} migrated stretch calls "
+                        f"and {sum(admin_stretch.values())} keyed admin buttons; no deprecated arguments",
                     )
                 )
         except Exception as exc:
@@ -5010,7 +5020,7 @@ def run_basic_checks() -> list[CheckResult]:
 
             if not pd.api.types.is_numeric_dtype(prepared[metric_col]):
                 failures.append(f"metric_dtype={prepared[metric_col].dtype}")
-            if prepared[metric_col].tolist() != [1, 0, 2, 0, 0, 0, 0]:
+            if prepared[metric_col].iloc[:3].tolist() != [1, 0, 2] or not prepared[metric_col].iloc[3:].isna().all():
                 failures.append(f"metric_values={prepared[metric_col].tolist()!r}")
             if prepared[text_col].tolist() != ["A", "0", "", "", "", "", ""]:
                 failures.append(f"text_values={prepared[text_col].tolist()!r}")
@@ -5018,7 +5028,7 @@ def run_basic_checks() -> list[CheckResult]:
                 failures.append(f"all_null_values={prepared[all_null_col].tolist()!r}")
             if str(prepared[seq_col].dtype) != "Int64":
                 failures.append(f"seq_dtype={prepared[seq_col].dtype}")
-            if prepared[seq_col].dropna().astype(int).tolist() != [268, 628]:
+            if prepared[seq_col].dropna().astype(int).tolist() != [268, 628, 0]:
                 failures.append(f"seq_values={prepared[seq_col].tolist()!r}")
             if prepared[product_no_col].tolist() != ["000123", "001-A", "114625021", "", "", "", "NULL"]:
                 failures.append(f"product_no_values={prepared[product_no_col].tolist()!r}")
@@ -5234,7 +5244,7 @@ def run_basic_checks() -> list[CheckResult]:
             failures: list[str] = []
             if len(calls) != 4:
                 failures.append(f"dataframe_call_count={len(calls)}")
-            expected_widths = ["stretch", "stretch", "stretch", "content"]
+            expected_widths = ["content", "content", "content", "content"]
             for idx, expected_width in enumerate(expected_widths):
                 if idx >= len(calls):
                     continue
@@ -5477,12 +5487,9 @@ def run_basic_checks() -> list[CheckResult]:
             for col in [product_no_col, validation_col, product_code_col, biz_no_col, phone_col, zip_col]:
                 if display_mod._is_numeric_display_col(view_df, col):
                     failures.append(f"{col}_unexpected_number_column")
-            # A numeric column with a display missing value is formatted as text
-            # only in the display copy.  This avoids Streamlit rendering its
-            # NumberColumn nulls as a literal "None" while preserving the
-            # nullable integer source used by service and Excel paths.
+            # Streamlit 1.60 placeholder handles nulls without disabling numeric sorting.
             type_expectations = {
-                seq_col: ("text", None),
+                seq_col: ("number", None),
                 product_no_col: ("text", None),
                 validation_col: ("text", None),
                 product_code_col: ("text", None),
@@ -12186,13 +12193,14 @@ def run_basic_checks() -> list[CheckResult]:
         try:
             from types import SimpleNamespace
 
-            login_src_for_clear = Path("app/ui/ssai_login.py").read_text(encoding="utf-8")
-            login_tree_for_clear = ast.parse(login_src_for_clear)
-            clear_node = next(
-                node for node in login_tree_for_clear.body
-                if isinstance(node, ast.FunctionDef) and node.name == "_clear_company_dependent_state"
-            )
+            from unittest.mock import patch as patch_login
+            from app.ui import ssai_login
+
             company_change_state = {
+                ssai_login.ERP_IDENTITY_KEY: "previous-company",
+                "__sims_comparison_input": "previous-company",
+                "__sims_current_table_source_key": "old-table",
+                "sims_export_tables": {"old-table": "previous-company"},
                 "__dashboard_lite_scope_options": {"stock_codes": ["previous-company"]},
                 "__dashboard_lite_result": {"facts": "previous-company"},
                 "__dashboard_lite_run_seq": 9,
@@ -12206,12 +12214,12 @@ def run_basic_checks() -> list[CheckResult]:
                 session_state=company_change_state,
                 cache_data=SimpleNamespace(clear=lambda: cache_clears.__setitem__("count", cache_clears["count"] + 1)),
             )
-            clear_ns = {
-                "st": fake_login_st,
-                "log": SimpleNamespace(warning=lambda *_args, **_kwargs: None),
-            }
-            exec(compile(ast.Module(body=[clear_node], type_ignores=[]), "company_state_clear", "exec"), clear_ns)
-            clear_ns["_clear_company_dependent_state"]()
+            with patch_login.object(ssai_login, "st", fake_login_st):
+                ssai_login._clear_company_dependent_state()
+            if (any(k in company_change_state for k in (
+                    ssai_login.ERP_IDENTITY_KEY, "__sims_comparison_input", "__sims_current_table_source_key"))
+                    or company_change_state.get("sims_export_tables")):
+                reset_errors.append("company_change_previous_erp_state_remaining")
             if any(str(key).startswith("__dashboard_lite_") for key in company_change_state):
                 reset_errors.append(f"company_change_dashboard_state_remaining={company_change_state!r}")
             if company_change_state.get("__login_user") != "keep-user" or company_change_state.get("ssai_selected_company") != {"company_id": 5} or company_change_state.get("__chat_current_room_id") != "room-after-change":
@@ -15798,17 +15806,17 @@ def _run_analytics_grouping_guard_checks() -> list[CheckResult]:
 
         io_mod = importlib.import_module("app.services.io_nlq")
         scope_mod = importlib.import_module("app.services.product_supplier_scope_service")
-        vendor_mod = importlib.import_module("app.services.rddbc030_service")
         forecast_calls: list[dict[str, Any]] = []
         forecast_payloads: list[dict[str, Any]] = []
         old_scope_query = scope_mod.query_to_df
-        old_vendor_search = vendor_mod.search_vendors_full
         old_handler_getter = router_mod._get_analytics_handler
         old_apply_default = io_mod.apply_nlq_default_period_policy
         old_company_default = router_mod._apply_company_default_to_analytics_nlq
         old_push = chat_mod.push_sims_result_to_chat
         try:
             def _manufacturer_scope_query(sql, params):
+                if "EXISTS" not in sql or "P.Rd04_Ven_Cd = V.Rd03_Ven_Cd" not in sql or "18999" in sql:
+                    raise AssertionError("manufacturer_product_link_missing")
                 if "LIKE ?" not in str(sql):
                     return pd.DataFrame(columns=["vendor_code", "vendor_name"])
                 return pd.DataFrame([
@@ -15822,29 +15830,37 @@ def _run_analytics_grouping_guard_checks() -> list[CheckResult]:
                 "한미",
                 mode=scope_mod.SCOPE_MANUFACTURER,
             )
-            if scoped_candidates != [{"code": "10140", "name": "한미약품"}]:
+            if scoped_candidates != [
+                {"code": "21744", "name": "한미바이오(매입)"},
+                {"code": "10140", "name": "한미약품"},
+                {"code": "21746", "name": "한미약품(매입)"},
+            ]:
                 raise AssertionError(
                     f"manufacturer_role_scope_candidates={scoped_candidates!r}"
                 )
-            common_lookup_calls: list[dict[str, Any]] = []
+            common_lookup_calls = []
 
-            def _common_vendor_search(**kwargs):
-                common_lookup_calls.append(dict(kwargs))
+            def _common_vendor_search(sql, params):
+                if not all(token in sql for token in (
+                    "TOP (200)", "P.Rd04_Ven_Cd = V.Rd03_Ven_Cd", "NOT IN ('1', 'Y', 'E')", "AS is_manufacturer",
+                )):
+                    raise AssertionError("common_vendor_registration_or_active_filter_missing")
+                common_lookup_calls.append(params)
                 return pd.DataFrame([
-                    {"Rd03_Ven_Cd": "21744", "Rd03_Ven_Nm": "한미바이오(매입)"},
-                    {"Rd03_Ven_Cd": "10140", "Rd03_Ven_Nm": "한미약품"},
-                    {"Rd03_Ven_Cd": "21746", "Rd03_Ven_Nm": "한미약품(매입)"},
+                    {"Rd03_Ven_Cd": "10140", "Rd03_Ven_Nm": "한미약품", "is_manufacturer": 1},
+                    {"Rd03_Ven_Cd": "10141", "Rd03_Ven_Nm": "한미바이오(매입)", "is_manufacturer": 0},
+                    {"Rd03_Ven_Cd": "21746", "Rd03_Ven_Nm": "한미약품(매입)", "is_manufacturer": 0},
                 ])
 
-            vendor_mod.search_vendors_full = _common_vendor_search
+            scope_mod.query_to_df = _common_vendor_search
             common_candidates = scope_mod.resolve_common_vendor_candidates("한미")
             if common_candidates != [
-                {"entity_code": "21744", "canonical_name": "한미바이오(매입)", "entity_role": "purchase_vendor", "role_source": "rddbc030_vendor_code_scope"},
-                {"entity_code": "10140", "canonical_name": "한미약품", "entity_role": "manufacturer", "role_source": "rddbc030_vendor_code_scope"},
+                {"entity_code": "10140", "canonical_name": "한미약품", "entity_role": "manufacturer", "role_source": "rddbc040_ven_cd"},
+                {"entity_code": "10141", "canonical_name": "한미바이오(매입)", "entity_role": "purchase_vendor", "role_source": "rddbc030_vendor_code_scope"},
                 {"entity_code": "21746", "canonical_name": "한미약품(매입)", "entity_role": "purchase_vendor", "role_source": "rddbc030_vendor_code_scope"},
             ]:
                 raise AssertionError(f"common_vendor_candidates={common_candidates!r}")
-            if common_lookup_calls != [{"ven_nm": "한미", "scope": "", "only_active": True, "top": 200}]:
+            if common_lookup_calls != [("%한미%",)]:
                 raise AssertionError(f"common_vendor_lookup_count={common_lookup_calls!r}")
             if (
                 not scope_mod.is_purchase_vendor_code("40000")
@@ -15919,7 +15935,6 @@ def _run_analytics_grouping_guard_checks() -> list[CheckResult]:
                 raise AssertionError(f"manufacturer_product_forecast_contract={forecast_calls!r}/{forecast_payloads!r}")
         finally:
             scope_mod.query_to_df = old_scope_query
-            vendor_mod.search_vendors_full = old_vendor_search
             router_mod._get_analytics_handler = old_handler_getter
             io_mod.apply_nlq_default_period_policy = old_apply_default
             router_mod._apply_company_default_to_analytics_nlq = old_company_default
@@ -19449,14 +19464,20 @@ def run_dashboard_inventory_status_contract_checks() -> list[CheckResult]:
             display_fixture_result.iloc[0].get("3개월 출고발생수") != 0
             or display_fixture_result.iloc[0].get("현재재고수량") != 0.0
             or display_fixture_result.iloc[0].get("위험보정부족예상금액") != 0.0
-            or any(str(display_fixture_result.iloc[0].get(column) or "") for column in (
-                "평가월 예상수요", "수요급증상위분류", "수요급증세부분류", "수요급증세부분류사유",
-                "최근 정상 입고일", "입고 경과일", "정상 입고 거래일수", "평균 입고간격일", "입고 자료상태",
+            or any(display_fixture_result.iloc[0][column] != "" for column in (
+                "수요급증상위분류", "수요급증세부분류", "수요급증세부분류사유", "최근 정상 입고일", "입고 자료상태",
+            ))
+            or any(not pd.isna(display_fixture_result.iloc[0][column]) for column in (
+                "평가월 예상수요", "입고 경과일", "정상 입고 거래일수", "평균 입고간격일",
             ))
             or str(display_fixture_result.iloc[1].get("최근 정상 입고일") or "") != "2025-10-15"
-            or str(display_fixture_result.iloc[1].get("입고 경과일") or "") != "0"
-            or str(display_fixture_result.iloc[1].get("정상 입고 거래일수") or "") != "0"
-            or str(display_fixture_result.iloc[1].get("평균 입고간격일") or "") != "12.50"
+            or any(display_fixture_result.iloc[1][column] != value
+                   or _display_fixture_config[column]["type_config"]["format"] != fmt
+                   for column, value, fmt in (
+                       ("입고 경과일", 0, "%,.0f"),
+                       ("정상 입고 거래일수", 0, "%,.0f"),
+                       ("평균 입고간격일", 12.5, "%,.2f"),
+                   ))
         ):
             errors.append(f"inventory_detail_display_missing_zero_contract={display_fixture_result.to_dict('records')!r}")
 
@@ -19505,9 +19526,15 @@ def run_dashboard_inventory_status_contract_checks() -> list[CheckResult]:
             def form_submit_button(self, *_args, **_kwargs):
                 return self.submit_sequence.pop(0) if self.submit_sequence else False
             def dataframe(self, frame, *_args, **kwargs):
-                self.dataframes.append(frame.copy())
+                from pandas.io.formats.style import Styler
+                if not isinstance(frame, Styler):
+                    raise AssertionError("inventory detail lost status and numeric styles")
+                data = frame.data.copy()
+                self.dataframes.append(data)
                 self.dataframe_calls.append({
-                    "frame": frame.copy(),
+                    "frame": data,
+                    "styles": frame._compute().ctx,
+                    "placeholder": kwargs.get("placeholder"),
                     "column_config": dict(kwargs.get("column_config") or {}),
                 })
             def button(self, *_args, **_kwargs):
@@ -19548,22 +19575,17 @@ def run_dashboard_inventory_status_contract_checks() -> list[CheckResult]:
                 final_frame = final_call["frame"]
                 final_config = final_call["column_config"]
                 inbound_columns = ("입고 경과일", "정상 입고 거래일수", "평균 입고간격일")
-                leaked_nulls = [
-                    column
-                    for column in inbound_columns
-                    if str(final_frame.iloc[0].get(column) or "").strip().casefold()
-                    in {"none", "nan", "nat", "<na>"}
-                ]
-                non_text_configs = [
-                    column
-                    for column in inbound_columns
-                    if str(((final_config.get(column) or {}).get("type_config") or {}).get("type") or "") != "text"
-                ]
-                if leaked_nulls or non_text_configs:
-                    errors.append(
-                        "inventory_detail_dataframe_null_boundary="
-                        f"leaks={leaked_nulls!r}|non_text_configs={non_text_configs!r}"
-                    )
+                if final_call["placeholder"] != "":
+                    errors.append("inventory_detail_missing_blank_placeholder")
+                if not dict(final_call["styles"][0, final_frame.columns.get_loc("재고상태")]).get("color"):
+                    errors.append("inventory_detail_missing_status_color")
+                for column in inbound_columns:
+                    config = final_config.get(column) or {}
+                    if (column not in final_frame or not pd.isna(final_frame.iloc[0][column])
+                            or not pd.api.types.is_numeric_dtype(final_frame[column])
+                            or (config.get("type_config") or {}).get("type") != "number"
+                            or config.get("alignment") != "right"):
+                        errors.append(f"inventory_detail_nullable_number={column}:{config!r}")
 
             detail_st.session_state[search_key] = "일반"
             detail_st.submit_sequence = [False]

@@ -33,6 +33,7 @@ from app.ui.sims_table_display import (
     log_sims_table_render,
     normalize_display_df_for_streamlit,
     is_sims_numeric_display_col,
+    prepare_result_dates,
     prepare_sims_table_display_df,
     resolve_sims_table_mode,
     resolve_sims_excel_number_format,
@@ -394,7 +395,8 @@ def _sanitize_dataframe_for_excel(df: pd.DataFrame) -> pd.DataFrame:
 
     df = _drop_sensitive_columns(df)
     from app.ui.order_calculation_presentation import excel_projection
-    out = excel_projection(df).copy()
+    from app.services.utils import trim_result_text
+    out = prepare_result_dates(trim_result_text(excel_projection(df)))
 
     try:
         out.columns = [
@@ -415,6 +417,8 @@ def _sanitize_dataframe_for_excel(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _apply_sims_excel_number_formats(writer: Any, df: pd.DataFrame, sheet_name: str) -> None:
+    from app.services.utils import preserve_result_text_cells
+    preserve_result_text_cells(writer, sheet_name)
     if df.attrs.get('order_calculation_presentation') and writer.engine == 'openpyxl':
         from numbers import Number
         from decimal import Decimal
@@ -432,6 +436,8 @@ def _apply_sims_excel_number_formats(writer: Any, df: pd.DataFrame, sheet_name: 
                 fixed = '0.00"%";[Red]-0.00"%"'
             elif label in ('추정손익률', '추세계산 증감률', '추세계산 수요조정률'):
                 fixed = '0.00%;[Red]-0.00%'
+            elif key.endswith('단가'):
+                fixed = '#,##0.00;[Red]-#,##0.00'
             else:
                 fixed = integer if key in INTEGER_COLUMNS else None
             policies.append((fixed, '코드' in label))
@@ -994,13 +1000,7 @@ def _chat_is_fast_numeric_column(df: pd.DataFrame, col: str) -> bool:
 
 
 def _chat_fast_display_df(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    채팅 화면 표시용 빠른 DataFrame.
-
-    중요:
-    - 숫자 컬럼은 빠르게 반올림한다.
-    - 단, 원본이 None/NaN/빈칸/"None"인 값은 다시 None으로 보이지 않게 빈칸으로 유지한다.
-    """
+    """공통 열 설정 전까지 원래 숫자 정밀도와 결측값을 유지한다."""
     # Fast, small and history paths converge on build_sims_table_display_config.
     # Do not create object-plus-empty-string numeric columns here.
     return df.copy()
@@ -1020,14 +1020,12 @@ def _chat_fast_column_config(df: pd.DataFrame) -> dict:
         if s in _FAST_TABLE_PERCENT_KPI_COLS or kind == "percent2":
             cfg[col] = st.column_config.NumberColumn(
                 s,
-                format="%.2f%%",
-                step=0.01,
+                format="%,.2f%%",
             )
         elif kind == "int":
             cfg[col] = st.column_config.NumberColumn(
                 s,
-                format="localized",
-                step=1,
+                format="%,.0f",
             )
         elif (
             s in {"순번", "조회순번"}
@@ -1044,14 +1042,12 @@ def _chat_fast_column_config(df: pd.DataFrame) -> dict:
         ):
             cfg[col] = st.column_config.NumberColumn(
                 s,
-                format="localized",
-                step=1,
+                format="%,.0f",
             )
         else:
             cfg[col] = st.column_config.NumberColumn(
                 s,
-                format="localized",
-                step=0.01,
+                format="%,.2f",
             )
 
     return cfg
@@ -1116,7 +1112,7 @@ def _render_chat_fast_dataframe(
             renderer="_render_chat_fast_dataframe",
             height=height,
             visible_rows=display_rows,
-            width_mode="stretch",
+            width_mode="content",
             column_config_count=len(column_config or {}),
             full_rows=full_rows,
             display_rows=display_rows,
@@ -1132,7 +1128,8 @@ def _render_chat_fast_dataframe(
         )
         st.dataframe(
             view_df,
-            width="stretch",
+            placeholder="",
+            width="content",
             hide_index=True,
             height=table_height,
             column_config=column_config if column_config else None,
@@ -1148,8 +1145,7 @@ def _render_chat_fast_dataframe(
             full_rows,
             0 if not isinstance(full_df, pd.DataFrame) else len(full_df.columns),
         )
-        # Reuse the common builder config so display-only text columns for
-        # numeric nulls do not become NumberColumn again in the fallback.
+        # Keep the common types and widths when only rendering failed.
         cfg = column_config or _chat_fast_column_config(view_df)
         log_sims_table_render(
             full_df,
@@ -1159,7 +1155,7 @@ def _render_chat_fast_dataframe(
             renderer="_render_chat_fast_dataframe",
             height=height,
             visible_rows=display_rows,
-            width_mode="stretch",
+            width_mode="content",
             column_config_count=len(cfg or {}),
             full_rows=full_rows,
             display_rows=display_rows,
@@ -1175,7 +1171,8 @@ def _render_chat_fast_dataframe(
         )
         st.dataframe(
             view_df,
-            width="stretch",
+            placeholder="",
+            width="content",
             hide_index=True,
             height=height,
             column_config=cfg if cfg else None,
@@ -3729,6 +3726,26 @@ def _build_sims_analysis_context_from_df(
         meta=meta,
         columns=list(base_df.columns),
     )
+    if action == "발주·입고 비교":
+        evidence = meta.get("comparison_facts")
+        if (not evidence or not meta.get("query_scope") or meta.get("full_source_verified") is not True
+                or len(base_df) != meta.get("row_count_total") or meta.get("analysis_scope") == "partial_source"):
+            return {}
+        limits = ("기간 실적 비율은 개별 발주의 납품 이행률이 아닙니다. 발주·입고일, 적용처와 "
+                  "거래일 기준가를 확인하세요. 비교 불가는 0이 아니며 원발주 연결이나 원인을 추정하지 않습니다.")
+        facts = {"comparison_facts": [{"topic": topic, "statement": sanitize_llm_text(statement)}
+                                      for topic, statement in evidence],
+                 "row_count": len(base_df), "interpretation_limits": limits}
+        criteria = meta.get("query_summary") or ""
+        if meta.get("current_table_followup"):
+            criteria += " / " + str(meta.get("source_query") or "")
+        return {"kind": "SIMS_ANALYSIS_CONTEXT_V1", "action": action, "analysis_key": str(uuid.uuid4()),
+                "query_scope": meta["query_scope"], "source_room_id": meta.get("source_room_id"),
+                "analysis_profile_id": profile["profile_id"], "row_count": len(base_df),
+                "display_row_count": meta.get("row_count_display", meta.get("display_row_count")),
+                "analysis_scope": "full_source", "whole_table_facts": facts, "sample_records": [],
+                "query_scope_summary": sanitize_llm_text(criteria), "llm_rules": limits,
+                "analysis_text": limits}
     if action in {"매출처 회전일보고서", "매입처 회전일보고서"}:
         if (not meta.get("turnover_facts") or len(base_df) != meta.get("row_count_total")
                 or meta.get("analysis_scope") == "partial_source"):
@@ -4320,11 +4337,23 @@ def _select_sims_analysis_ctx_for_table(
     meta = dict(meta or {})
     if not _result_analysis_enabled(action):
         return None, "unavailable"
+    if action == "발주·입고 비교" and (
+        not table_key or meta.get("table_key") != table_key or not meta.get("comparison_facts")
+        or meta.get("full_source_verified") is not True or not isinstance(download_df, pd.DataFrame)
+        or len(download_df) != meta.get("row_count_total")
+    ):
+        return None, "missing"
 
     if table_key:
         cached = _sims_analysis_ctx_cache().get(table_key)
         if isinstance(cached, dict) and cached.get("kind") == "SIMS_ANALYSIS_CONTEXT_V1":
             cached_copy = dict(cached)
+            if action == "발주·입고 비교" and (
+                not (cached_copy.get("whole_table_facts") or {}).get("comparison_facts")
+                or any(cached_copy.get(key) != meta.get(key) for key in ("query_scope", "source_room_id"))
+                or cached_copy.get("row_count") != len(download_df)
+            ):
+                return None, "mismatch"
             if not _sims_clicked_llm_context_mismatch(cached_copy, table_key, action):
                 return cached_copy, "cache"
 
@@ -4826,12 +4855,13 @@ def _write_supplier_stock_shortage_excel_if_any(writer: Any, df: pd.DataFrame) -
 
 
 def _make_table_downloads(df: pd.DataFrame) -> Tuple[io.BytesIO, io.BytesIO]:
+    from app.services.utils import trim_result_text
     from app.ui.hospital_order_calculation_display import write_hospital_excel_if_any
     csv_buf = io.BytesIO()
     xlsx_buf = io.BytesIO()
 
     # CSV는 Excel에서 바로 열 수 있도록 UTF-8 + BOM으로 인코딩
-    csv_text = df.to_csv(index=False)           # 문자열로 한 번 뽑고
+    csv_text = prepare_result_dates(trim_result_text(df)).to_csv(index=False)
     csv_buf.write(csv_text.encode("utf-8-sig")) # BOM 포함 UTF-8로 인코딩
     csv_buf.seek(0)
 
@@ -5054,7 +5084,7 @@ def _download_source_context(
             context["balance_period"] = {k: (meta.get("balance_period") or item.get("params") or {}).get(k)
                                          for k in ("date_from", "date_to", "period_mode", "balance_basis", "filters")}
         context["analysis_roles"] = dict(meta.get("analysis_roles") or {})
-        for key in ("date_columns", "integer_columns", "pinned_columns", "exact_columns"):
+        for key in ("date_columns", "integer_columns", "pinned_columns", "exact_columns", "decimal_columns"):
             context[key] = list(meta.get(key) or ())
         context["full_source_verified"] = meta.get("full_source_verified") is True
         for key in ("turnover_params", "turnover_dimension", "turnover_detail", "turnover_result_rows", "turnover_vendor_count", "turnover_facts", "turnover_result_conditions"):
@@ -5093,6 +5123,8 @@ def _stash_sims_export_provenance(
     if not table_key or not isinstance(export_df, pd.DataFrame):
         return
     provenance = _download_source_context(item, meta, table_key=table_key)
+    if meta.get("current_table_followup") and meta.get("source_table_key"):
+        provenance["source_table_key"] = meta["source_table_key"]
     provenance["rows"] = int(len(export_df))
     provenance["columns"] = [str(column) for column in export_df.columns]
     try:
@@ -6552,7 +6584,7 @@ def _render_sims_result_actions_lazy(
         log.info('[chat.download.prepare] start rows=%s cols=%s', row_count, col_count)
 
         if (clicked_meta or {}).get("exact_columns"):
-            from app.ui.sims_table_display import prepare_exact_table_cells
+            from app.ui.sims_table_display import exact_display_places, prepare_exact_table_cells
             download_df = prepare_exact_table_cells(_drop_sensitive_columns(download_df), clicked_meta)
         try:
             # CSV has no sheet metadata; retain it only on the original Excel source.
@@ -6587,13 +6619,25 @@ def _render_sims_result_actions_lazy(
                             excel_download_df[col] = pd.Series([
                                 None if pd.isna(v) else str(int(v)) if abs(int(v)) >= 10**15 else int(v)
                                 for v in download_df[col]], index=download_df.index, dtype=object)
+                    decimals = (clicked_meta or {}).get("decimal_columns", ())
+                    if decimals:
+                        for col in decimals:
+                            excel_download_df[col] = pd.Series([
+                                None if pd.isna(v) or v == "" else
+                                str(v) if len(Decimal(str(v)).normalize().as_tuple().digits) > 15
+                                else _sanitize_excel_value(Decimal(str(v)))
+                                for v in download_df[col]], index=download_df.index, dtype=object)
                     excel_download_df.to_excel(writer, index=False, sheet_name="SIMS")
                     _apply_sims_excel_number_formats(writer, excel_download_df, "SIMS")
-                    if (clicked_meta or {}).get("exact_columns"):
-                        for row in writer.sheets["SIMS"]:
-                            for cell in row:
-                                if cell.data_type == "f":
-                                    cell.data_type = "s"
+                    if decimals:
+                        sheet = writer.sheets["SIMS"]
+                        sheet.freeze_panes = "C2"
+                        for col in decimals:
+                            idx = excel_download_df.columns.get_loc(col) + 1
+                            for row in range(2, len(excel_download_df) + 2):
+                                cell = sheet.cell(row=row, column=idx)
+                                fmt = "#,##0.00" if exact_display_places(col) else "#,##0"
+                                cell.number_format = fmt + ";[Red]-" + fmt
             excel_bytes = bio.getvalue()
             log.info('[chat.download.excel] complete rows=%s bytes=%s seconds=%.3f',
                      row_count, len(excel_bytes), time.perf_counter() - excel_started)
@@ -7010,14 +7054,30 @@ def _set_old_sims_table_force_rendered(
 
 
 def _is_current_balance_reference(item, meta, uid=""):
-    """Keep just the live comparison source open, respecting explicit user collapse."""
+    """Resolve the immediate visible parent, never the whole chain or a title match."""
     ss = st.session_state
-    current = (ss.get("__sims_export_table_provenance_by_key") or {}).get(
-        ss.get("__sims_current_table_source_key"), {})
-    return bool(meta.get("table_key") and meta.get("table_key") == current.get("balance_reference_key")
+    store = ss.get("__sims_export_table_provenance_by_key") or {}
+    current = store.get(ss.get("__sims_current_table_source_key"), {})
+    key = meta.get("table_key")
+    if not key or ss.get(_old_sims_table_force_key(item, meta, uid)) is False:
+        return False
+    latest = ss.get("__sims_last_table_key")
+    child = store.get(latest, {})
+    if latest and latest == ss.get("__sims_latest_followup_table_key") and child.get("source_table_key"):
+        source_key = child["source_table_key"]
+        source = store.get(source_key, {})
+        if key != source.get("balance_result_key", source_key) or key == latest:
+            return False
+        parent = store.get(key, {})
+        runtime = _chat_runtime_log_context()
+        return bool(all(runtime.get(k) and str(runtime[k]) == parent.get(k) == child.get(k) == source.get(k)
+                        for k in ("user_id", "company_id", "room_id"))
+                    and parent["room_id"] == str(ss.get("current_room") or "")
+                    and parent.get("query_scope") == source.get("query_scope")
+                    and (not child.get("query_scope") or child["query_scope"] == parent.get("query_scope")))
+    return bool(key == current.get("balance_reference_key")
                 and meta.get("query_scope") and meta["query_scope"] == current.get("query_scope")
-                and meta.get("source_room_id") == current.get("source_room_id") == str(ss.get("current_room") or "")
-                and ss.get(_old_sims_table_force_key(item, meta, uid)) is not False)
+                and meta.get("source_room_id") == current.get("source_room_id") == str(ss.get("current_room") or ""))
 
 
 def _is_current_sims_table_item(item: Dict[str, Any], meta: Dict[str, Any]) -> bool:
@@ -7143,6 +7203,17 @@ def _should_full_render_sims_table(item: Dict[str, Any], meta: Dict[str, Any], u
         item_table_key = str(meta.get("table_key") or item.get("table_key") or "").strip()
         current_source_key = str(st.session_state.get("__sims_current_table_source_key") or "").strip()
         if item_table_key and current_source_key and item_table_key == current_source_key:
+            latest = st.session_state.get("__sims_last_table_key")
+            if latest and latest != item_table_key:
+                if st.session_state.get(_old_sims_table_force_key(item, meta, uid)) is False:
+                    return False
+                # Legacy active tables may not carry an export identity. Never use
+                # that exception to open another table or contradict a recorded owner.
+                owner = (st.session_state.get("__sims_export_table_provenance_by_key") or {}).get(item_table_key, {})
+                runtime = _chat_runtime_log_context()
+                if any(owner.get(k) and owner[k] != str(runtime.get(k) or "")
+                       for k in ("user_id", "company_id", "room_id")):
+                    return False
             return True
     except Exception:
         pass
@@ -7857,6 +7928,7 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
         )
     payload["action"] = action_name
     meta["action"] = action_name
+    payload.pop("_comparison_input", None)
     if isinstance(result, dict) and result.get("_turnover_detail_source") is not None:
         detail_source = result["_turnover_detail_source"]
         payload.pop("_turnover_detail_source", None)
@@ -7926,6 +7998,8 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
     if isinstance(payload, dict) and payload.get("type") == "table":
         meta = dict(payload.get("meta") or {})
         meta.setdefault("table_key", f"sims_{uuid.uuid4().hex[:8]}")
+        if action_name == "발주·입고 비교" and not meta.get("source_room_id"):
+            meta["source_room_id"] = str(ss.get("current_room") or "")
         if (meta.get("balance_summary") or meta.get("turnover_params")) and meta.get("query_scope"):
             if meta.get("turnover_params") and meta.get("current_table_followup") and not meta.get("balance_reference_key"):
                 previous_key = ss.get("__sims_last_table_key")
@@ -8560,6 +8634,12 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
                 ss["__sims_current_table_source_analysis_ctx"] = ctx
         ss["__sims_current_table_source_key"] = source_key
         ss["__sims_current_table_source_action"] = action_name
+    if not meta.get("current_table_followup") and meta.get("table_key") == ss.get("__sims_current_table_source_key"):
+        ss.pop("__sims_comparison_input", None)
+        if (action_name == "발주·입고 비교" and meta.get("full_source_verified")
+                and meta.get("table_key") and isinstance(result, dict) and "_comparison_input" in result):
+            ss["__sims_comparison_input"] = (meta["table_key"], meta["query_scope"],
+                                             ss.get("current_room"), result["_comparison_input"])
     ss.setdefault("__chat_inbox", [])
     ss["__chat_inbox"].append(payload)
     drain_inbox_to_chat()
@@ -10259,6 +10339,17 @@ def _build_sims_result_header_view(
             compact_lines.append('실제 적용 완료: ' + safe_meta['actual_vendor_basis'] + ' · 제품 기준 변경: ' +
                                  ' / '.join(f'{label} {count:,}개' for label, count in changes.items()))
 
+    comparison = safe_meta.get("comparison_metrics")
+    if comparison and not expired:
+        order_cards = [(label, comparison[key], "개" if key == "products" else "행", None)
+                       for label, key in (("전체 제품", "products"), ("비교 행", "rows"),
+                                          ("양쪽 존재", "both"), ("발주만", "orders_only"),
+                                          ("입고만", "receipts_only"), ("DC율 차이", "changed"))]
+        compact_lines = ["", f"입고 DC율 상승 {comparison['higher']:,}행 · 하락 {comparison['lower']:,}행 · "
+                         f"차이 없음 {comparison['same']:,}행 · "
+                         f"비교 불가 {comparison['rows'] - comparison['changed'] - comparison['same']:,}행"]
+        order_cards.extend((key, comparison[key], "원" if key.endswith("금액") else "개", None)
+                           for key in ("발주수량", "입고수량", "발주금액", "입고금액"))
     result_time_text = _sims_result_datetime_text(item, safe_meta)
     nlq_query = str(
         safe_meta.get("nlq_query")
@@ -10281,7 +10372,7 @@ def _build_sims_result_header_view(
         _sims_detail_add(details, "적용 재고위치", (safe_meta.get("order_display_conditions") or {}).get("stock_location_details"))
         _sims_detail_add(details, "재고위치 조건 출처", (safe_meta.get('order_display_conditions') or {}).get('stock_location_source'))
         _sims_detail_add(details, "배분 재고적용처", (safe_meta.get("order_display_conditions") or {}).get("stock_application_details") or "전체")
-    if safe_meta.get("order_calculation_editable"):
+    if safe_meta.get("order_calculation_editable") or safe_meta.get("decimal_columns"):
         _sims_detail_add(details, "계산기준", safe_meta.get("calculation_basis"))
     _sims_detail_add(details, "NLQ 원문", nlq_query)
     if expected_rows and expected_rows != full_rows:
@@ -10338,7 +10429,7 @@ def _render_sims_result_header_view(view: Dict[str, Any]) -> None:
         if view.get("order_cards"):
             with st.container(horizontal=True, gap="small"):
                 for label, value, unit, decimals in view["order_cards"]:
-                    with st.container(width=190, border=False):
+                    with st.container(width=235 if unit == "원" else 190, border=False):
                         _chat_metric_card(label, value, unit, decimals=decimals,
                                           text_only=bool(view.get("order_condition_cards") and
                                                          label in {"재고위치", "단가적용처", "재고적용처"}))
@@ -11208,6 +11299,7 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
 
                     st.dataframe(
                         candidate_df,
+                        placeholder="",
                         width="content",
                         hide_index=True,
                         height=min(460, 80 + 30 * max(len(candidate_df), 1)),
@@ -11224,6 +11316,7 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                     log.exception("[chat] candidate compact table render failed")
                     st.dataframe(
                         data,
+                        placeholder="",
                         width="content",
                         hide_index=True,
                         height=min(460, 80 + 30 * max(len(data), 1)),
@@ -11251,7 +11344,9 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                     table_height = resolve_sims_table_height(len(view_df), fit_content=True)
                     styled_view = _build_io_display_styler(
                         view_df, add_row_no=False, band_size=5,
+                        highlight_difference_columns=tuple(meta.get("highlight_difference_columns", ())),
                         prepared_exact_columns=set(meta.get("exact_columns", ()))
+                        | set(meta.get("decimal_columns", ()))
                         | set(meta.get("integer_columns", ()))
                         | {c for c in view_df if resolve_sims_numeric_display_kind(c) == "fixed2"},
                     )
@@ -11261,8 +11356,9 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                         column_config_count=len(column_config or {}),
                         full_rows=meta.get("row_count_total", len(data)), display_rows=len(data),
                     )
-                    st.dataframe(styled_view, width="stretch", hide_index=True,
+                    st.dataframe(styled_view, width="content", hide_index=True,
                                  height=table_height,
+                                 placeholder="",
                                  column_config=column_config if column_config else None)
                 else:
                     render_sims_table(data, action_name=action_name, meta=meta)
@@ -11354,7 +11450,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                             styled_view = _apply_chat_analysis_grade_style(styled_view, view_df)
                             st.dataframe(
                                 styled_view,
-                                width="stretch",
+                                placeholder="",
+                                width="content",
                                 hide_index=True,
                                 height=table_height,
                                 column_config=column_config if column_config else None,
@@ -11366,7 +11463,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                     if not rendered_with_style:
                         st.dataframe(
                             view_df,
-                            width="stretch",
+                            placeholder="",
+                            width="content",
                             hide_index=True,
                             height=table_height,
                             column_config=column_config if column_config else None,
@@ -11392,7 +11490,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
 
                     st.dataframe(
                         render_df,
-                        width="stretch",
+                        placeholder="",
+                        width="content",
                         hide_index=True,
                         height=fallback_height,
                         column_config=fallback_config if fallback_config else None,
@@ -11474,7 +11573,7 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                                 renderer="build_sims_table_display_config+st.dataframe",
                                 height=table_height,
                                 visible_rows=min(int(len(view_df)), max(int((int(table_height) - 48) / 32), 0)),
-                                width_mode="stretch",
+                                width_mode="content",
                                 column_config_count=len(column_config or {}),
                             )
                             try:
@@ -11484,7 +11583,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                                 styled_view = _apply_chat_analysis_grade_style(styled_view, view_df)
                                 st.dataframe(
                                     styled_view,
-                                    width="stretch",
+                                    placeholder="",
+                                    width="content",
                                     hide_index=True,
                                     height=table_height,
                                     column_config=column_config if column_config else None,
@@ -11493,7 +11593,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                                 log.debug("[chat] small analysis table styler skipped", exc_info=True)
                                 st.dataframe(
                                     view_df,
-                                    width="stretch",
+                                    placeholder="",
+                                    width="content",
                                     hide_index=True,
                                     height=table_height,
                                     column_config=column_config if column_config else None,
@@ -11518,7 +11619,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                             )
                             st.dataframe(
                                 fallback_df,
-                                width="stretch",
+                                placeholder="",
+                                width="content",
                                 hide_index=True,
                                 height=table_height,
                                 column_config=column_config if column_config else None,
@@ -11526,7 +11628,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                         except Exception:
                             st.dataframe(
                                 data,
-                                width="stretch",
+                                placeholder="",
+                                width="content",
                                 hide_index=True,
                                 height=520,
                             )
@@ -11590,7 +11693,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                                 styled_view = _apply_chat_analysis_grade_style(styled_view, view_df)
                                 st.dataframe(
                                     styled_view,
-                                    width="stretch",
+                                    placeholder="",
+                                    width="content",
                                     hide_index=True,
                                     height=table_height,
                                     column_config=column_config if column_config else None,
@@ -11602,7 +11706,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
                         if not rendered_with_style:
                             st.dataframe(
                                 view_df,
-                                width="stretch",
+                                placeholder="",
+                                width="content",
                                 hide_index=True,
                                 height=table_height,
                                 column_config=column_config if column_config else None,
@@ -11627,7 +11732,8 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
 
                         st.dataframe(
                             fallback_df,
-                            width="stretch",
+                            placeholder="",
+                            width="content",
                             hide_index=True,
                             height=fallback_height,
                             column_config=fallback_config if fallback_config else None,

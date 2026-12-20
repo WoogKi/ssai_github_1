@@ -3008,6 +3008,7 @@ def _render_inventory_status_detail(facts: dict[str, Any], cache: Mapping[str, A
         width="stretch",
         height=_risk_detail_display_height(display_limit),
         hide_index=True,
+        placeholder="",
         column_config=_inventory_detail_column_config(display, common_column_config),
     )
     if not bool(require_permission("EXPORT_EXCEL", show_error=False)):

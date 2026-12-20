@@ -497,8 +497,62 @@ def normalize_detail_params(spec, raw, *, today=None):
             "direction": direction, "filters": values}
 
 
+class FilterInputError(ValueError):
+    """An explicit list cannot be safely applied as submitted."""
+
+
+_NAME_SEPARATOR = r"\s*,\s*|\s+\+\s+"
+_CODE_SEPARATOR = r"\s*[,+]\s*|\s+"
+
+
+def split_filter_values(value, *, codes=False, literals=None):
+    """Split before expanding quoted literals. Spaces and A+B belong to names."""
+    parts = re.split(_CODE_SEPARATOR if codes else _NAME_SEPARATOR, value.strip())
+    if literals:
+        parts = [literals.get(part, part) for part in parts]
+    if not all(parts) or any("\x00" in part for part in parts):
+        raise FilterInputError("검색값과 구분자를 확인해 주세요.")
+    return list(dict.fromkeys(parts))
+
+
+def bound_filter_pattern(parts, *, codes=False):
+    """Locate candidate spans; the caller must compare the complete normalized list."""
+    sep = _CODE_SEPARATOR if codes else _NAME_SEPARATOR
+    term = "(?:" + "|".join(map(re.escape, sorted(parts, key=len, reverse=True))) + ")"
+    return rf"{term}(?:(?:{sep}){term})*"
+
+
+def labelled_name_list(text, labels):
+    """Preserve explicit comma / spaced-plus lists before legacy single-token extraction."""
+    token = r'[^\s,?!]+'
+    match = re.search(rf"(?:{labels})\s*[:=：]?\s*({token}(?:(?:{_NAME_SEPARATOR}){token})+)", text)
+    if not match:
+        return ""
+    return ",".join(split_filter_values(match[1]))
+
+
 def literal_name_pattern(value):
     return like_value(value.replace("[", "[[]").replace("%", "[%]").replace("_", "[_]"))
+
+
+def filter_predicate(expression, value, bindings, *, key=None, codes=False):
+    """One field, one grouped predicate. Only trusted column expressions and bind keys enter SQL."""
+    parts = split_filter_values(value, codes=codes)
+    marks = []
+    for i, part in enumerate(parts):
+        bound = part if codes else literal_name_pattern(part)
+        if key is None:
+            bindings.append(bound)
+            marks.append("?")
+        else:
+            name = key if not i and len(parts) == 1 else f"{key}_{i}"
+            bindings[name] = bound
+            marks.append(f"%({name})s")
+    if codes:
+        return (f"{expression} = {marks[0]}" if len(marks) == 1
+                else f"{expression} IN ({', '.join(marks)})")
+    likes = [f"{expression} LIKE {mark}" for mark in marks]
+    return likes[0] if len(likes) == 1 else "(" + " OR ".join(likes) + ")"
 
 
 def build_detail_select(spec, params, *, missing=()):
@@ -518,7 +572,9 @@ def build_detail_select(spec, params, *, missing=()):
         if isinstance(value, tuple):
             clauses.append(expr + " BETWEEN ? AND ?")
             args.extend(value)
-        elif kind == "name" or key in spec.get("literal_contains", ()):
+        elif kind == "name":
+            clauses.append(filter_predicate(expr, value, args))
+        elif key in spec.get("literal_contains", ()):
             # MSSQL LIKE metacharacters in a name are data, not search operators.
             clauses.append(expr + " LIKE ?")
             args.append(literal_name_pattern(value))

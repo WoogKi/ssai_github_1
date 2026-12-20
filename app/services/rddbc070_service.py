@@ -938,7 +938,7 @@ def _query_summary(params: dict[str, Any], *, mode: str, row_count: int, df: pd.
             f"제품 {_clean(params.get('physic_cd')) or _clean(params.get('physic_nm')) or _clean(params.get('product_keyword'))}"
         )
     for key, label in (
-        ("maker_nm", "제약사"),
+        ("maker_cd", "제약사코드"), ("maker_nm", "제약사"),
         ("product_group_nm", "제품그룹"),
         ("product_di_nm", "제품구분"),
         ("product_di_semantic_group", "상위 제품구분"),

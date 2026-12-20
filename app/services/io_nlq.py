@@ -17,6 +17,7 @@ from app.services.dashboard_inventory_frequency_snapshot import (
     FREQUENCY_INSUFFICIENT_GRADE,
 )
 from app.services.product_master_filter_contract import (
+    MANUFACTURER_CODE, extract_manufacturer_code,
     extract_product_manager_filters,
     extract_product_di_semantic_group,
     extract_product_prescription_semantic,
@@ -137,6 +138,11 @@ def _split_compact_relative_day_action(text: str) -> str:
     if _QUOTED_VALUE.search(text):
         return "".join(part if i % 2 else _split_compact_relative_day_action(part)
                        for i, part in enumerate(_QUOTED_VALUE.split(text)))
+    # Preserve the negative action boundary even when a period directly precedes it.
+    text = re.sub(
+        rf"(?<!\w){NLQ_PERIOD_CLAUSE}(?=미입고\s*(?:조회|현황))",
+        r"\g<0> ", text, flags=re.I,
+    )
     return re.sub(
         rf"(?<!\w)({_RELATIVE_PERIOD})((?:입고|출고|매입|매출)(?:현황|조회|명세)?|거래명세서|세금계산서)(?=\s|$)",
         r"\1 \2",
@@ -1244,7 +1250,7 @@ def sanitize_io_named_condition_values(
             for candidate in (phrase, base):
                 if not candidate:
                     continue
-                pattern = rf"(?:\s+){re.escape(candidate)}(?:\s*(?:조회|현황|목록|검색|확인))?\s*$"
+                pattern = rf"(?:\s+|,\s*){re.escape(candidate)}(?:\s*(?:조회|현황|목록|검색|확인))?\s*$"
                 stripped = re.sub(pattern, "", value).strip()
                 if stripped != value:
                     value = stripped
@@ -1252,7 +1258,7 @@ def sanitize_io_named_condition_values(
             if value != raw_value:
                 break
 
-        value = _trim_named_value(value)
+        value = _trim_named_list(value)
         if value != raw_value:
             out[key] = value
             cleaned_fields.append((key, len(raw_value), len(value)))
@@ -1427,6 +1433,7 @@ def _extract_product_code_for_io(text: str) -> Optional[str]:
         # An unlabeled five-digit product code cannot be the value of a
         # different explicit code label, notably 재고위치 00001.
         residual = re.sub(r"재고위치(?:코드)?\s*[:=]?\s*\d{1,6}(?:\s*[,/]\s*\d{1,6})*", " ", t)
+        residual = MANUFACTURER_CODE.sub(" ", residual)
         for match in re.finditer(r"(?<![A-Za-z0-9])([A-Za-z0-9]{5})(?![A-Za-z0-9])", residual):
             code = match.group(1)
             if _is_product_code_token(code):
@@ -1614,6 +1621,10 @@ _GROUPING_SUFFIX_FOLLOWING_WORDS = (
 def _named_filter_label_pattern(label: str) -> str:
     """Match a role label without treating its grouping suffix as a name."""
     pattern = re.escape(label)
+    if label == "거래처":
+        return r"거래처(?!그룹|종류|코드)"
+    if label == "그룹명":
+        return r"(?<!거래처)그룹명"
     if label not in _MANUFACTURER_GROUPING_LABELS:
         return pattern
 
@@ -1704,8 +1715,8 @@ def _trim_named_value(value: str) -> str:
 
     # 날짜 범위 제거 후 남는 "~", "-", "/" 같은 기호가
     # 제품명/거래처명 앞뒤에 붙지 않도록 정리한다.
-    v = re.sub(r"^[\s~\-–—:/,._]+", "", v).strip()
-    v = re.sub(r"[\s~\-–—:/,._]+$", "", v).strip()
+    v = re.sub(r"^[\s~\-–—:/,.]+", "", v).strip()
+    v = re.sub(r"[\s~\-–—:/,.]+$", "", v).strip()
 
     if not v:
         return ""
@@ -1902,14 +1913,13 @@ def _extract_named_text(text: str, labels: tuple[str, ...]) -> Optional[str]:
     labels_pat = "|".join(_named_filter_label_pattern(x) for x in labels_sorted)
 
     patterns = [
-        rf"(?:{labels_pat})\s*[:：=]?\s*([^\n,]+)",
-        rf"(?:{labels_pat})\s+([^\n,]+)",
+        rf"(?:{labels_pat})\s*[:：=]?\s*([^\n]+)",
     ]
 
     for pat in patterns:
         m = re.search(pat, text)
         if m:
-            val = _trim_named_value(m.group(1))
+            val = _trim_named_list(m.group(1))
             if val:
                 return val
 
@@ -1942,13 +1952,27 @@ def _trim_io_named_value_at_next_label(value: Optional[str]) -> str:
     return clean_text(next_label.split(raw, maxsplit=1)[0])
 
 
-def _extract_io_compound_named_values(text: str) -> dict[str, str]:
-    """Extract labelled IO values without letting one label consume the next."""
-    raw = _norm(text)
-    if not raw:
-        return {}
+def _trim_named_list(raw: str) -> str:
+    """Consume the action/period on the last value, not the rest of the list."""
+    from app.services.erp_table_query_service import FilterInputError, split_filter_values
 
-    label_specs = (
+    raw = re.split(r",\s*(?=(?:제품|품목|제약사|제조사|거래처|발주처|재고위치|매입처)(?:코드|명)?\s)", raw)[0]
+    if "," not in raw and " + " not in raw:
+        return _trim_named_value(raw)
+    terms = split_filter_values(raw)
+    values = [_trim_named_value(part) for part in terms]
+    if not all(values) or any(re.search(r"(?:^|\s)\+(?:\s|$)", term) for term in values):
+        raise FilterInputError("명칭과 검색 구분자를 확인해 주세요.")
+    return ",".join(dict.fromkeys(values))
+
+
+def _io_name_labels():
+    return (
+        ("product_group_nm", ("제품그룹명", "제품그룹")),
+        ("product_di_nm", ("제품구분명", "제품구분")),
+        ("product_class_nm", ("제품분류명", "제품분류")),
+        ("ven_group_nm", ("거래처그룹명", "거래처그룹")),
+        ("ven_kind_nm", ("거래처종류명", "거래처종류")),
         ("ven_nm", ("거래처명", "거래처", "매출처명", "매출처")),
         ("physic_nm", ("제품명", "품목명", "상품명", "제품")),
         ("maker_nm", ("제조사명", "제조사", "제약사명", "제약사")),
@@ -1958,6 +1982,15 @@ def _extract_io_compound_named_values(text: str) -> dict[str, str]:
         ("sales_man_nm", ("영업담당자명", "영업담당자", "영업사원명", "영업사원")),
         ("stock_nm", ("재고위치명", "재고위치")),
     )
+
+
+def _extract_io_compound_named_values(text: str) -> dict[str, str]:
+    """Extract labelled IO values without letting one label consume the next."""
+    raw = _norm(MANUFACTURER_CODE.sub(" ", text))
+    if not raw:
+        return {}
+
+    label_specs = _io_name_labels()
     def label_pattern(label: str) -> str:
         if label == "제품":
             return r"제품(?!그룹명|그룹|구분명|구분|분류명|분류|코드|명)"
@@ -1966,7 +1999,8 @@ def _extract_io_compound_named_values(text: str) -> dict[str, str]:
         return _named_filter_label_pattern(label)
 
     all_labels = tuple(label for _, labels in label_specs for label in labels) + (
-        "출고빈도등급", "출고빈도구분", "출고빈도",
+        "출고빈도등급", "출고빈도구분", "출고빈도", "제품코드", "거래처코드",
+        "재고위치코드",
     )
     all_labels_pat = "|".join(label_pattern(label) for label in sorted(all_labels, key=len, reverse=True))
     values: dict[str, str] = {}
@@ -1977,7 +2011,7 @@ def _extract_io_compound_named_values(text: str) -> dict[str, str]:
             raw,
         )
         if match:
-            value = _trim_named_value(match.group(1))
+            value = _trim_named_list(match.group(1))
             if value:
                 values[key] = value
     return values
@@ -2501,6 +2535,14 @@ def has_unconsumed_detail_condition(text: str, action: str, params: Dict[str, An
     """Reject an unbound detail subject before an unfiltered source query."""
     if action not in {"입고명세 조회", "출고명세 조회"}:
         return False
+    from app.services.erp_table_query_service import bound_filter_pattern, split_filter_values
+
+    # Never consume labels that have no predicate in this detail service.
+    unsupported = ("order_cd", "order_nm", "ven_group_nm", "ven_kind_nm")
+    if action == "입고명세 조회":
+        unsupported += ("sales_man", "sales_man_nm", "real_ven_cd", "real_ven_nm", "buy_cd", "buy_nm")
+    if any(clean_text(params.get(key)) for key in unsupported):
+        return True
     start = clean_text(params.get("date_from"))
     end = clean_text(params.get("date_to"))
     start_day = _date_from_yyyymmdd(start) if start else None
@@ -2510,12 +2552,12 @@ def has_unconsumed_detail_condition(text: str, action: str, params: Dict[str, An
     action_roots = ("입고", "매입") if action == "입고명세 조회" else ("출고", "매출")
     if not any(root in text for root in action_roots):
         return False
-    has_bound_name = any(clean_text(params.get(key)) for key in (
-        "ven_cd", "ven_nm", "physic_cd", "physic_nm", "maker_cd", "maker_nm",
-        "product_ven_cd", "product_ven_nm", "order_cd", "order_nm",
-        "buy_cd", "buy_nm", "nlq_unlabeled_name",
-        "stock_cd", "stock_cds", "stock_nm", "sales_man", "sales_man_nm",
-    ))
+    detail_fields = (
+        "ven_cd", "ven_nm", "physic_cd", "physic_nm", "product_ven_cd", "product_ven_nm",
+        "buy_cd", "buy_nm", "real_ven_cd", "real_ven_nm", "nlq_unlabeled_name",
+        "product_group_nm", "product_di_nm", "product_class_nm", "stock_nm", "sales_man_nm",
+    )
+    has_bound_name = any(clean_text(params.get(key)) for key in detail_fields + ("stock_cd", "stock_cds", "sales_man"))
     if not has_bound_name and _extract_unlabeled_entity_phrase(text, action):
         return False
     residual = _consume_io_action_text(
@@ -2534,6 +2576,8 @@ def has_unconsumed_detail_condition(text: str, action: str, params: Dict[str, An
                 " ", residual,
             )
         stock_codes = list(params.get("stock_cds") or [])
+        if len(stock_codes) > 1:
+            return True
         if len(stock_codes) == 1 and clean_text(params.get("stock_cd")) == clean_text(stock_codes[0]):
             stock_clause = re.compile(
                 r"(?<![가-힣A-Za-z0-9])(?:재고위치코드|재고위치)\s*[:=]?\s*\d{1,6}(?:\s*[,/]\s*\d{1,6})*"
@@ -2542,40 +2586,46 @@ def has_unconsumed_detail_condition(text: str, action: str, params: Dict[str, An
                 lambda match: " " if _extract_stock_codes(match.group(0)) == stock_codes else match.group(0),
                 residual,
             )
-        stock_name = clean_text(params.get("stock_nm"))
-        if stock_name and not stock_codes:
-            residual = re.sub(
-                rf"(?<![가-힣A-Za-z0-9])(?:재고위치명|재고위치|재고명)\s*[:=]?\s*{re.escape(stock_name)}(?![가-힣A-Za-z0-9])",
-                " ", residual,
-            )
-        sales_name = clean_text(params.get("sales_man_nm"))
-        if sales_name:
-            residual = re.sub(
-                rf"(?<![가-힣A-Za-z0-9])(?:영업담당자명|영업담당자|영업사원명|영업사원)\s*[:=]?\s*{re.escape(sales_name)}(?![가-힣A-Za-z0-9])",
-                " ", residual,
-            )
+        labels = {key: "|".join(names) for key, names in _io_name_labels()}
+        labels["stock_nm"] += "|재고명"
+        labels["product_ven_nm"] = labels["maker_nm"]
+        labels["product_ven_cd"] = r"(?:제조사|제약사)\s*(?:코드)?"
+        labels["ven_cd"] = "거래처코드|매출처코드|매입처코드"
+        labels["real_ven_cd"] = "실납처코드"
+        labels["buy_cd"] = "매입처코드"
+        if action == "입고명세 조회":
+            labels["ven_nm"] += "|" + labels["buy_nm"]
         sales_code = clean_text(params.get("sales_man"))
         if sales_code:
             residual = re.sub(
                 rf"(?<![가-힣A-Za-z0-9])(?:영업담당자코드|영업사원코드|영업담당자|영업사원)\s*[:=]?\s*{re.escape(sales_code)}(?![가-힣A-Za-z0-9])",
                 " ", residual,
             )
-        for key in (
-            "ven_cd", "ven_nm", "physic_cd", "physic_nm", "maker_cd", "maker_nm",
-            "product_ven_cd", "product_ven_nm", "order_cd", "order_nm",
-            "buy_cd", "buy_nm", "nlq_unlabeled_name", "stock_nm",
-        ):
+        # Consume complete labelled spans before unlabelled terms. Removing
+        # all occurrences of one value can erase another field's list item.
+        for key in sorted(detail_fields, key=lambda k: -len(clean_text(params.get(k)))):
             value = clean_text(params.get(key))
             if value:
                 # A second action can be swallowed into a labelled name.
                 # Reuse the pure action parser on later value tokens before
                 # accepting that entire captured value as one condition.
-                for token in value.split()[1:]:
+                codes = key.endswith("_cd")
+                parts = split_filter_values(value, codes=codes)
+                if re.search(r"(?:^|[,\s])\w*코드\s*[:=]?\s+\S", value):
+                    return True
+                for token in " ".join(parts).split()[1:]:
                     other_action = resolve_io_nlq(token)
                     if other_action and other_action.get("action"):
                         return True
-                residual = re.sub(rf"(?<![가-힣A-Za-z0-9]){re.escape(value)}(?![가-힣A-Za-z0-9])", " ", residual)
-        residual = _EXPLICIT_NAME_LABEL_RE.sub(" ", residual)
+                pattern = bound_filter_pattern(parts, codes=codes)
+                prefix = rf"(?:{labels[key]})\s*[:=：]?\s*" if key in labels else ""
+                for label in (prefix, ""):
+                    match = re.search(
+                        rf"(?<![가-힣A-Za-z0-9]){label}({pattern})(?![가-힣A-Za-z0-9])", residual,
+                    )
+                    if match and split_filter_values(match[1], codes=codes) == parts:
+                        residual = residual[:match.start()] + " " + residual[match.end():]
+                        break
     residual = re.sub(r"(?:^|\s)(?:조회|검색|확인|보여줘|알려줘|전체|모든)(?=\s|$)", " ", residual)
     return bool(re.search(r"[가-힣A-Za-z0-9]", residual))
 
@@ -3184,7 +3234,10 @@ def resolve_current_stock_entity_condition(
             out["stock_cds"] = selected
             out["stock_cd_list"] = list(selected)
             out.pop("stock_nm", None)
-    explicit_maker = clean_text(out.get("maker_nm") or out.get("maker_cd"))
+    if clean_text(out.get("maker_cd")):
+        # The inventory service binds this exact R040 code alongside other filters.
+        return {"status": "resolved", "params": out, "resolved_kind": "manufacturer", "candidates": []}
+    explicit_maker = clean_text(out.get("maker_nm"))
     explicit_product = clean_text(out.get("physic_nm") or out.get("physic_cd"))
     has_explicit_label = _has_explicit_name_label(text)
     if not has_explicit_label and not clean_text(out.get("physic_cd")):
@@ -3288,7 +3341,7 @@ def extract_params(text: str, *, today: date | None = None) -> Dict[str, Any]:
         or _extract_code(text, "제품코드", 5)
     )
 
-    maker_cd = _extract_code(text, "제조사", 5) or _extract_code(text, "제약사", 5)
+    maker_cd = extract_manufacturer_code(text)
     order_cd = _extract_code(text, "발주처", 5)
     buy_cd = _extract_code(text, "매입처", 5)
 
@@ -3332,18 +3385,19 @@ def extract_params(text: str, *, today: date | None = None) -> Dict[str, Any]:
         ):
             physic_nm = ""
 
-    maker_nm = compound_named_values.get("maker_nm") or _extract_named_text(text, ("제조사명", "제약사명", "제조사", "제약사"))
+    maker_nm = compound_named_values.get("maker_nm") or _extract_named_text(
+        MANUFACTURER_CODE.sub(" ", text), ("제조사명", "제약사명", "제조사", "제약사"))
     order_nm = compound_named_values.get("order_nm") or _extract_named_text(text, ("발주처명", "발주처"))
     buy_nm = compound_named_values.get("buy_nm") or _extract_named_text(text, ("매입처명", "매입처"))
     real_ven_nm = compound_named_values.get("real_ven_nm") or _extract_named_text(text, ("실납처명", "실납처"))
     sales_man_nm = compound_named_values.get("sales_man_nm") or _extract_named_text(text, ("영업담당자명", "영업사원명"))
 
-    product_group_nm = _extract_named_text(text, ("제품그룹명", "제품그룹", "그룹명"))
-    product_di_nm = _extract_named_text(text, ("제품구분명", "제품구분", "구분명"))
-    product_class_nm = _extract_named_text(text, ("제품분류명", "제품분류", "분류명"))
+    product_group_nm = compound_named_values.get("product_group_nm") or _extract_named_text(text, ("제품그룹명", "제품그룹", "그룹명"))
+    product_di_nm = compound_named_values.get("product_di_nm") or _extract_named_text(text, ("제품구분명", "제품구분", "구분명"))
+    product_class_nm = compound_named_values.get("product_class_nm") or _extract_named_text(text, ("제품분류명", "제품분류", "분류명"))
 
-    ven_group_nm = _extract_named_text(text, ("거래처그룹명", "거래처그룹"))
-    ven_kind_nm = _extract_named_text(text, ("거래처종류명", "거래처종류"))
+    ven_group_nm = compound_named_values.get("ven_group_nm") or _extract_named_text(text, ("거래처그룹명", "거래처그룹"))
+    ven_kind_nm = compound_named_values.get("ven_kind_nm") or _extract_named_text(text, ("거래처종류명", "거래처종류"))
 
 
     in_seq = _extract_code(text, "입고순번", 5)
@@ -3730,6 +3784,15 @@ def _apply_transaction_document_validation_intent(
 # 입출고/재고 관련 신호가 있는지 보고, 관련 신호가 있으면 extract_params()로 파싱한 뒤
 # 입출고/재고 NLQ 의도를 판정한다.
 def resolve_io_nlq(text: str, *, today: date | None = None) -> Optional[Dict[str, Any]]:
+    from app.services.erp_table_query_service import FilterInputError
+    try:
+        return _resolve_io_nlq(text, today=today)
+    except FilterInputError as exc:
+        return {"action": "조회조건 확인", "params": {}, "result_status": "input_required",
+                "condition_hint": str(exc)}
+
+
+def _resolve_io_nlq(text: str, *, today: date | None = None) -> Optional[Dict[str, Any]]:
     raw = normalize_current_stock_location_label(_split_compact_relative_day_action(_norm(text)))
     if not raw:
         return None
@@ -3848,6 +3911,8 @@ def resolve_io_nlq(text: str, *, today: date | None = None) -> Optional[Dict[str
         from app.services.erp_table_nlq import _extract_name, _extract_code
         from app.sims.meta.erp_table_feature_registry import RDDBC230, filter_labels
         for key in ("product_keyword", "maker_nm", "product_group_nm", "product_di_nm", "product_class_nm"):
+            if key == "maker_nm" and params.get("maker_cd"):
+                continue
             value = _extract_name(entity_text, filter_labels(RDDBC230, key))
             if value:
                 params[key] = value

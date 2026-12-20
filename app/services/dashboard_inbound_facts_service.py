@@ -259,8 +259,8 @@ def _scope_authority_sql(
         for key, expression in (('purchase_vendor_cd', 'I.Rd11_Ven_Cd'),
                                 ('purchase_vendor_nm', 'PurchaseVendor.Rd03_Ven_Nm')):
             if params.get(key):
-                binds[key] = params[key] if key.endswith('_cd') else '%' + params[key] + '%'
-                predicates.append(expression + (' = ' if key.endswith('_cd') else ' LIKE ') + '%(' + key + ')s')
+                from app.services.erp_table_query_service import filter_predicate
+                predicates.append(filter_predicate(expression, params[key], binds, key=key, codes=key.endswith('_cd')))
         purchase_expression = 'CASE WHEN ' + ' AND '.join(predicates) + ' THEN 1 ELSE 0 END'
     has_purchase = 'purchase_from' in binds
     purchase_value = 'COALESCE(R.purchase_vendor_match, 0)' if has_purchase else '0'
@@ -271,7 +271,7 @@ def _scope_authority_sql(
     purchase_window = (', MAX(purchase_vendor_match) OVER (PARTITION BY product_code) AS purchase_vendor_match'
                        if has_purchase else '')
     purchase_join = ('LEFT JOIN dbo.Rddbc030 AS PurchaseVendor WITH (NOLOCK) '
-                     'ON PurchaseVendor.Rd03_Ven_Cd = I.Rd11_Ven_Cd') if 'purchase_vendor_nm' in binds else ''
+                     'ON PurchaseVendor.Rd03_Ven_Cd = I.Rd11_Ven_Cd') if has_purchase and params.get('purchase_vendor_nm') else ''
     product_filters: list[str] = []
     supplier_scope_sql = build_product_supplier_scope_sql(
         params, binds, product_code_sql="P.Rd04_Physic_Cd", bind_prefix="inbound_scope_supplier"

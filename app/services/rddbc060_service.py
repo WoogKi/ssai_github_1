@@ -409,10 +409,9 @@ def search_rows(
         where.append(f"{_trim(f'U.{COL_SABUN}')} = ?")
         params.append(sabun)
 
-    kw_user_nm = _like(user_nm_kw)
-    if kw_user_nm:
-        where.append(f"{_trim(f'U.{COL_USER_NM}')} LIKE ?")
-        params.append(kw_user_nm)
+    if _clean_text(user_nm_kw):
+        from app.services.erp_table_query_service import filter_predicate
+        where.append(filter_predicate(_trim(f'U.{COL_USER_NM}'), user_nm_kw, params))
 
     department = _clean_text(department)
     if department:

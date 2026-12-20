@@ -336,9 +336,10 @@ render_actual_quantity_editor(result,result['meta'],download_uid='K')
         saved=source.copy(deep=True)
         for editing in (False,True):
             view,config,_=_order_table_display_config(source,editing=editing)
-            self.assertEqual(view['적용 필요예정수량'].tolist(),['620.83','0',''])
-            self.assertEqual(view['월 기준 예상수량'].tolist(),['12.35','-2',''])
-            self.assertEqual(view['추세증감률'].tolist(),['12.35%','0.00%',''])
+            for col in ('적용 필요예정수량','월 기준 예상수량','추세증감률'):
+                self.assertEqual(view[col].dropna().tolist(), [float(v) for v in source[col].dropna()])
+                self.assertTrue(pd.isna(view.at[2,col]))
+                self.assertEqual(config[col]['type_config']['format'], '%,.2f%%' if col=='추세증감률' else '%,.2f')
             self.assertEqual(config['적용 필요예정수량']['label'],'적정재고 수량')
             self.assertEqual(config['월 기준 예상수량']['label'],'월 매출예상수량')
             self.assertEqual(config['월 기준 예상수량']['alignment'],'right')

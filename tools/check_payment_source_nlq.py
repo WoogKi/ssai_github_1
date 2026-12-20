@@ -2,7 +2,7 @@
 
 from contextlib import ExitStack
 import ast
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 import logging
 from types import SimpleNamespace
@@ -119,12 +119,15 @@ class SourceQuery(unittest.TestCase):
             "socket.create_connection",
         ):
             stack.enter_context(patch(target, side_effect=AssertionError("offline")))
-        stack.enter_context(
-            patch(
-                "app.services.datetime_tool.operating_now",
-                return_value=datetime(2026, 11, 27),
-            )
-        )
+        now = datetime(2026, 11, 27)
+
+        class FixtureDay(date):
+            @classmethod
+            def today(cls):
+                return now.date()
+
+        stack.enter_context(patch("app.services.datetime_tool.operating_now", return_value=now))
+        stack.enter_context(patch.object(common, "date", FixtureDay))
         stack.enter_context(patch.object(chat, "_append_finalized_nlq_case"))
         stack.enter_context(
             patch.object(

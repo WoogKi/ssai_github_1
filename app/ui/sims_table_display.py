@@ -12,13 +12,16 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, Tuple
 from decimal import Decimal
+from functools import lru_cache
 import inspect
 import logging
 import os
+import unicodedata
 
 import numpy as np
 import pandas as pd
 import streamlit as st
+from app.services.utils import trim_result_text
 
 log = logging.getLogger("ssai")
 
@@ -125,6 +128,24 @@ def log_sims_table_mode(
         info["reason"],
     )
     return info
+
+
+def style_sims_differences(df: pd.DataFrame, columns, *, styler=None):
+    """Keep wide tables unstyled unless a visible, signed difference needs emphasis."""
+    base = df if styler is None else styler
+    if not columns or df.size > pd.options.styler.render.max_elements:
+        return base
+    changed = [col for col in columns if col in df and df[col].abs().ge(0.005).any()]
+    if not changed:
+        return base
+
+    def difference_style(value):
+        if pd.isna(value) or abs(value) < 0.005:
+            return ""
+        color = "color: #d92d20;" if value < 0 else ""
+        return "background-color: #fff2cc; font-weight: 700;" + color
+
+    return (df.style.format(na_rep="") if styler is None else styler).map(difference_style, subset=changed)
 
 
 def compose_sims_semantic_styler(
@@ -341,6 +362,9 @@ def _is_explicit_code_display_name(col: Any) -> bool:
 
 
 _INTEGER_IDENTIFIER_DISPLAY_NAMES = {
+    "순번(원천)",
+    "원발주순번",
+    "원발주상세순번",
     "발주순번",
     "상세순번",
     "거래명세서순번",
@@ -466,6 +490,8 @@ def _is_numeric_display_name(col: Any) -> bool:
 def _normalize_display_scalar(value: Any) -> Any:
     if _is_display_missing_token(value):
         return ""
+    if isinstance(value, str):
+        return value.strip()
     if isinstance(value, bytes):
         try:
             return value.decode("utf-8", errors="replace")
@@ -499,9 +525,19 @@ def _format_display_yyyymm(value: Any) -> Any:
     return s
 
 
+def is_sims_date_column(col: Any) -> bool:
+    name = _clean_text(col)
+    return name.endswith(("일자", "날짜", "_YyMmDd")) or name in {
+        "최근 정상 입고일", "최근 정상 출고일", "최근 입고일", "최근 출고일",
+        "발주일", "납기일", "기준일", "적용일", "거래일",
+    }
+
+
 def _format_display_yyyymmdd(value: Any) -> Any:
     if _is_display_missing_token(value):
         return ""
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d")
     s = str(value).strip()
     if not s:
         return value
@@ -510,6 +546,26 @@ def _format_display_yyyymmdd(value: Any) -> Any:
     if len(s) == 8 and s.isdigit():
         return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
     return s
+
+
+def prepare_result_dates(df: pd.DataFrame) -> pd.DataFrame:
+    """Excel writes date objects natively; CSV renders their ISO representation."""
+    from datetime import date
+
+    def calendar_day(value):
+        text = _format_display_yyyymmdd(value)
+        if not text:
+            return None
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return text  # Preserve subtotal labels and legacy non-calendar values.
+
+    out = df.copy(deep=False)
+    for col in df:
+        if is_sims_date_column(col):
+            out[col] = df[col].map(calendar_day)
+    return out
 
 
 def normalize_display_df_for_streamlit(df: pd.DataFrame, *, meta: dict | None = None) -> pd.DataFrame:
@@ -534,19 +590,7 @@ def normalize_display_df_for_streamlit(df: pd.DataFrame, *, meta: dict | None = 
         if col_name in {"기준월", "최초정상입고월", "매입단가기준월", "매출단가기준월"}:
             out[col] = sr.map(_format_display_yyyymm)
             continue
-        # Date facts do not always use the generic '일자'/'날짜' suffix.
-        # Keep the explicit set narrow: period and count fields such as
-        # '입고 경과일' and '정상 입고 거래일수' must remain numeric cells.
-        if (
-            "일자" in col_name
-            or "날짜" in col_name
-            or col_name in {
-                "최근 정상 입고일",
-                "최근 정상 출고일",
-                "최근 입고일",
-                "최근 출고일",
-            }
-        ):
+        if is_sims_date_column(col_name):
             out[col] = sr.map(_format_display_yyyymmdd)
             continue
 
@@ -561,10 +605,7 @@ def normalize_display_df_for_streamlit(df: pd.DataFrame, *, meta: dict | None = 
             numeric_source = sr.map(
                 lambda value: None if _is_display_missing_token(value) else value
             )
-            # The chat renderer turns display-only numeric nulls into empty
-            # cells immediately before st.dataframe().  Keep ordinary numeric
-            # values here so that final renderer step can use the established
-            # object-plus-empty-cell Streamlit contract.
+            # Leave missing numbers nullable; the grid supplies a blank placeholder.
             out[col] = pd.to_numeric(numeric_source, errors="coerce")
             continue
 
@@ -660,7 +701,7 @@ def _is_numeric_display_col(df: pd.DataFrame, col: Any) -> bool:
 
     # Validation status is textual even when an all-empty export column is
     # inferred as float by pandas.
-    if s == "상세합계일치":
+    if is_sims_date_column(s) or _is_explicit_code_display_name(s) or s in {"상세합계일치", "단가근거전표", "단가금액계약"}:
         return False
 
     if s in _INTEGER_IDENTIFIER_DISPLAY_NAMES:
@@ -822,6 +863,10 @@ def _numeric_display_kind(col: Any) -> str:
     if _is_row_no_col(s):
         return "int"
 
+    if s.endswith(("금액", "공급가액", "세액", "총액", "건수", "횟수", "순번", "금액 차이")):
+        return "int"
+    if s.endswith(("단가", "단가 차이", "율 차이", "(%p)", "(%)")):
+        return "decimal2"
     if s == "실회전일":
         return "fixed2"
 
@@ -975,6 +1020,8 @@ def resolve_sims_excel_number_format(col: Any) -> str:
         return "#,##0"
     if kind == "percent2":
         return "0.00\\%"
+    if "단가" in str(col) or any(x in str(col) for x in ("율", "률", "%")):
+        return "#,##0.00"
     return "#,##0.##"
 
 
@@ -1104,6 +1151,9 @@ def _format_numeric_display_value(value: Any, kind: str) -> str:
         return ""
 
 
+
+
+# Compatibility for the captured pre-1.60 editor benchmark. Live grids use placeholder.
 def _format_numeric_null_columns_for_display(
     df: pd.DataFrame,
     *,
@@ -1154,36 +1204,15 @@ def _normalize_current_stock_numeric_nulls(df: pd.DataFrame) -> pd.DataFrame:
         return df
 
     out = df.copy()
+    for col in out:
+        if is_sims_date_column(col):
+            out[col] = out[col].map(_format_display_yyyymmdd)
     for col in ("재고수량", "현보험약가", "보험금액"):
         if col in out.columns:
             out[col] = pd.to_numeric(out[col], errors="coerce").astype("Float64")
     return out
 
 
-def _prepare_current_stock_number_cells(df: pd.DataFrame) -> tuple[pd.DataFrame, set[Any]]:
-    """Build right-aligned text cells only where current-stock needs blanks."""
-    if not isinstance(df, pd.DataFrame):
-        return df, set()
-
-    out = df.copy()
-    text_columns: set[Any] = set()
-    for col in ("순번", "현보험약가", "보험금액"):
-        if col not in out.columns:
-            continue
-        numeric = pd.to_numeric(out[col], errors="coerce")
-        if not bool(numeric.isna().any()):
-            continue
-        kind = _numeric_display_kind(col)
-        def _display(value: Any) -> str:
-            if _is_display_missing_token(value):
-                return ""
-            numeric_value = float(value)
-            if numeric_value == 0:
-                return "0"
-            return _format_numeric_display_value(value, kind)
-        out[col] = numeric.map(_display).astype("string")
-        text_columns.add(col)
-    return out, text_columns
 
 
 def _is_stock_shortage_quantity_int_col(name: Any) -> bool:
@@ -1195,114 +1224,77 @@ def _is_stock_shortage_quantity_int_col(name: Any) -> bool:
         return False
     return any(w in s for w in ("수량", "수요", "출고", "재고", "부족", "필요"))
 
-def _infer_width_px(df: pd.DataFrame, col: Any, *, sample_n: int = 80) -> int:
-    """
-    조회 화면 느낌에 맞춘 컬럼 폭 계산.
-    너무 좁거나 너무 넓지 않게 min/max를 둔다.
-    """
-    name = _clean_text(col)
+@lru_cache(maxsize=512)
+def _glyph_pixels(c: str) -> int:
+    if c.isascii():
+        if c in " ilI.,:;|'!":
+            return 4
+        if c in "()[]-/ftjr":
+            return 5
+        if c in "MW@%mw":
+            return 11
+        return 9 if c.isupper() else 8 if c.isdigit() else 7
+    if unicodedata.category(c) in {"Mn", "Cf"}:
+        return 0
+    return 14 if unicodedata.east_asian_width(c) in {"W", "F"} else 4 if c.isspace() else 8
 
-    # 1) 명시 기준
-    fixed = {
-        "순번": 60,
-        "조회순번": 70,
-        "번호": 60,
 
-        # IO / 명세 / 재고 주요 컬럼
-        "입고일자": 105,
-        "출고일자": 105,
-        "거래일자": 105,
-        "거래명세서일자": 130,
-        "세금계산서일자": 130,
-        "입출고일자": 115,
-        "수불일자": 105,
-        "일자": 105,
-        "날짜": 105,
-        "재고년월": 95,
-        "년월": 85,
-        "월": 75,
-        "입출고구분": 115,
-        "재고위치": 115,
-        "재고위치명": 125,        
-        "동여부": 70,
-        "사용여부": 80,
-        "삭제여부": 80,
-        "도로명코드": 125,
-        "도로명코드상세번호": 130,
-        "시도명": 105,
-        "시구군명": 115,
-        "법정읍면동명": 135,
-        "도로명": 150,
-        "도로명(영문)": 185,
-        "지번본번": 90,
+def _text_pixels(value: str) -> int:
+    return sum(map(_glyph_pixels, value))
 
-        # 분석/KPI 주요 고정 후보
-        "기준월": 90,
-        "제품코드": 85,
-        "제품명": 260,
-        "규격": 120,
-        "제조사명": 160,
-        "매입처명": 180,
-        "추세판정": 110,
-        "예상등급": 110,
-        "부족등급": 130,
-        "판정결과": 160,
 
-        "거래처코드": 90,
-        "사용자코드": 90,
-        "사용자ID": 120,
-        "그룹코드": 90,
-        "상세코드": 90,
-        "항목코드": 90,
-    }
-    if name in fixed:
-        return fixed[name]
+def _header_pixels(name, editable=False):
+    return max(50, _text_pixels(name) + 16 + (22 if editable else 0))
 
-    # 2) 컬럼명/샘플 기준
-    max_len = _display_len(name)
 
-    try:
-        sr = df[col].head(sample_n)
-        for v in sr:
-            max_len = max(max_len, _display_len(v))
-    except Exception:
-        pass
+def display_unsigned_zero(values, places):
+    """Only replace values that would be rendered as negative zero."""
+    if not pd.api.types.is_float_dtype(values.dtype):
+        return values
+    data = values.to_numpy(dtype=float, na_value=np.nan)
+    mask = np.signbit(data) & (data > -0.5 * 10 ** -places)
+    return values.mask(mask, 0.0) if mask.any() else values
 
-    # 한글 중심이면 글자당 폭을 더 크게 본다.
-    char_px = 8
-    if _has_korean(name):
-        char_px = 9
 
-    width = int(max_len * char_px + 34)
+def _infer_width_px(df: pd.DataFrame, col: Any, *, label=None, sample_n=15, cap=None) -> int:
+    """Match the initial viewport used by manual Autosize, not the whole page."""
+    name = _clean_text(label or col)
+    header = _header_pixels(name)
+    if is_sims_date_column(col):
+        return max(96, header)
+    values = df[col].iloc[:sample_n]
+    ceiling = cap or (360 if any(t in name for t in ("주소", "비고", "설명")) else 280)
+    # Deduplicate within this visible column; don't cache customer strings across sessions.
+    texts = {v.strip()[:96] for v in values if isinstance(v, str)}
+    # Sparse columns may first appear below the fold. Use one bounded fallback
+    # window rather than a distant maximum that widens every dense column.
+    if not any(texts) and len(df) > sample_n:
+        texts = {v.strip()[:96] for v in df[col].iloc[sample_n:2 * sample_n] if isinstance(v, str)}
+    content = max(map(_text_pixels, texts), default=0)
+    return max(header, min(ceiling, content + 16))
 
-    # 3) 성격별 보정
-    if _is_row_no_col(name):
-        return max(55, min(width, 75))
 
-    if _is_code_like_col(name):
-        return max(80, min(width, 150))
+def numeric_width_override(values: pd.Series, label: str, places: int, *, percent=False, editable=False) -> int:
+    """Reserve room for grouping, signs, header actions and the editable icon."""
+    longest = max((len(f"{value:,.{places}f}") for value in (values.min(), values.max())
+                   if pd.notna(value)), default=0) + int(percent)
+    # Preserve headroom for very large exact amounts. In shorter formatted
+    # values separators and signs are narrower than a digit.
+    width = longest * 9 + 14 if longest >= 13 else longest * 7 + 16
+    return max(50, _text_pixels(label) + 19 + (22 if editable else 0), width)
 
-    if any(w in name for w in ["명", "이름", "상호", "제품명", "거래처명", "도로명"]):
-        return max(120, min(width, 360))
-
-    if any(w in name for w in ["주소", "비고", "메모", "Remark", "상세"]):
-        return max(180, min(width, 520))
-
-    if _is_numeric_display_col(df, col):
-        return max(90, min(width, 150))
-
-    return max(90, min(width, 260))
 
 
 def _make_column_config(
     df: pd.DataFrame,
     col: Any,
     *,
-    width: int,
+    width: int | None,
     pinned: bool,
     force_text: bool = False,
     force_number: bool = False,
     align_numbers: bool = False,
+    places: int | None = None,
 ) -> Any:
     name = _clean_text(col)
 
@@ -1315,33 +1307,16 @@ def _make_column_config(
         kwargs["pinned"] = True
 
     if (_is_numeric_display_col(df, col) or force_number) and not force_text:
-        if align_numbers:
-            kwargs["alignment"] = "right"
         kind = _numeric_display_kind(name)
+        if places is None:
+            places = 0 if kind == "int" else 2
+        suffix = "%%" if kind == "percent2" else ""
+        # In Streamlit 1.60 step truncates the value before printf rounds it.
+        return st.column_config.NumberColumn(**kwargs, alignment="right", format=f"%,.{places}f{suffix}")
 
-        if kind == "int":
-            return st.column_config.NumberColumn(
-                **kwargs,
-                format="localized",
-                step=1,
-            )
-
-        if kind == "percent2":
-            return st.column_config.NumberColumn(
-                **kwargs,
-                format="%.2f%%",
-                step=0.01,
-            )
-
-        return st.column_config.NumberColumn(
-            **kwargs,
-            format="localized",
-            step=0.01,
-        )
     
-    if force_text and _numeric_display_kind(name):
-        kwargs["alignment"] = "right"
-    return st.column_config.TextColumn(**kwargs)
+    return st.column_config.TextColumn(**kwargs, alignment="left")
+
 
 
 def _action_text(action_name: str, meta: Dict[str, Any]) -> str:
@@ -1559,9 +1534,15 @@ def _exact_integer_cell(value):
     return int(number)
 
 
+def exact_display_places(col: str) -> int:
+    if col.endswith(("횟수", "총액")):
+        return 0
+    return 0 if resolve_sims_numeric_display_kind(col) == "int" else 2
+
+
 def prepare_exact_table_cells(df: pd.DataFrame, meta: dict) -> pd.DataFrame:
     """Normalize presentation cells only; keep exact numeric values for export."""
-    out = df.copy()
+    out = trim_result_text(df).copy(deep=False)
     exact = set(meta.get("exact_columns", ()))
     integers = set(meta.get("integer_columns", ()))
     dates = set(meta.get("date_columns", ()))
@@ -1570,9 +1551,8 @@ def prepare_exact_table_cells(df: pd.DataFrame, meta: dict) -> pd.DataFrame:
             out[col] = pd.Series((_exact_integer_cell(v) for v in out[col]), index=out.index, dtype=object)
             continue
         values = ("" if _is_display_missing_token(v) else v for v in out[col])
-        if col in dates:
-            values = (f"{v[:4]}-{v[4:6]}-{v[6:]}" if isinstance(v, str) and len(v) == 8 and v.isdigit()
-                      else v for v in values)
+        if col in dates or is_sims_date_column(col):
+            values = (_format_display_yyyymmdd(v) for v in values)
         out[col] = pd.Series(values, index=out.index, dtype=object)
     return out
 
@@ -1611,9 +1591,7 @@ def build_sims_table_display_config(
         return df, {}, min_width, min_height
 
     meta = meta or {}
-    # Current-stock already arrives as a display copy.  The generic IO
-    # normalizer fills numeric nulls with zero, which is incorrect for its
-    # repeated-location and subtotal rows.
+    # Current-stock and exact results have dedicated nullable projections.
     view_df = df.copy() if bool(meta.get("current_stock_query") or meta.get("exact_columns")) else prepare_sims_table_display_df(df, action_name=action_name)
 
     if add_row_no:
@@ -1630,71 +1608,76 @@ def build_sims_table_display_config(
         else []
     )
 
-    current_stock_text_columns: set[Any] = set()
-    if bool(meta.get("current_stock_query")):
-        view_df = _normalize_current_stock_numeric_nulls(view_df)
-        view_df, current_stock_text_columns = _prepare_current_stock_number_cells(view_df)
+    if meta.get("current_stock_query"):
+        view_df = _normalize_current_stock_numeric_nulls(trim_result_text(view_df))
 
+    final_view_df = view_df
+    integers = set(meta.get("exact_columns") or ()) | set(meta.get("integer_columns") or ())
+    decimals = set(meta.get("decimal_columns") or ())
     if meta.get("exact_columns"):
         final_view_df = prepare_exact_table_cells(view_df, meta)
-        formatted_numeric_columns = set(meta["exact_columns"]) | set(meta.get("integer_columns", ()))
-        for col in formatted_numeric_columns.intersection(final_view_df.columns):
-            final_view_df[col] = ["" if pd.isna(v) else format(int(v), ",d") for v in final_view_df[col]]
-        for col in final_view_df:
-            if resolve_sims_numeric_display_kind(col) == "fixed2":
-                final_view_df[col] = final_view_df[col].map(lambda v: _format_numeric_display_value(v, "fixed2"))
-                formatted_numeric_columns.add(col)
-        final_view_df, nullable_text_columns = _format_numeric_null_columns_for_display(
-            final_view_df, exclude_columns=formatted_numeric_columns,
-        )
-        formatted_numeric_columns.update(nullable_text_columns)
+        sources = meta.get("display_date_by_source")
+        if sources and {"원천", *sources.values()} <= set(final_view_df):
+            day = pd.Series("", index=final_view_df.index)
+            for source, name in sources.items():
+                mask = final_view_df["원천"].eq(source)
+                day.loc[mask] = final_view_df.loc[mask, name]
+            final_view_df.insert(final_view_df.columns.get_loc("원천") + 1, "일자", day)
+            final_view_df = final_view_df.drop(columns=list(sources.values()))
+        final_view_df = final_view_df.drop(columns=meta.get("hidden_display_columns", []), errors="ignore")
         if enable_pinning:
             pinned_cols = set(meta.get("pinned_columns", ())) | {row_no_name}
-    else:
-        final_view_df, formatted_numeric_columns = _format_numeric_null_columns_for_display(
-            view_df,
-            preserve_numeric_nulls=bool(meta.get("current_stock_query")) or native_numeric_cells,
-        )
-    column_config: Dict[str, Any] = {}
+
+    priority = (meta or {}).get("display_priority")
+    if priority:
+        front = [c for c in final_view_df if c in pinned_cols]
+        front.extend(c for c in priority if c in final_view_df and c not in front)
+        final_view_df = final_view_df[front + [c for c in final_view_df if c not in front]]
+    column_config = {}
     total_width = 60
-
-    for col in final_view_df.columns:
-        width = _infer_width_px(final_view_df, col)
-        total_width += width
-
-        try:
-            if meta.get("exact_columns") and col in formatted_numeric_columns:
-                kwargs = {"label": _clean_text(col), "width": width, "alignment": "right"}
-                if _supports_pinned():
-                    kwargs["pinned"] = _clean_text(col) in pinned_cols
-                column_config[col] = st.column_config.TextColumn(**kwargs)
+    # Include the partially visible bottom row (15 rows at the standard height).
+    visible_rows = max(1, (max_height - 42) // row_height + 1)
+    for col in final_view_df:
+        name = _clean_text(col)
+        pinned = name in pinned_cols
+        values = final_view_df[col]
+        kind = _numeric_display_kind(name)
+        numeric = col in integers or col in decimals or kind == "fixed2" or _is_numeric_display_col(final_view_df, col)
+        if decimals:
+            # Comparison identifiers stay text unless the projection declares integers.
+            numeric = col in integers or col in decimals or _is_row_no_col(name)
+        if col in integers:
+            if any(abs(v) >= 2**53 for v in values if v is not None):
+                # JS numbers cannot represent every ERP integer. Preserve the exact column.
+                final_view_df[col] = ["" if v is None else format(v, ",d") for v in values]
+                width = _infer_width_px(final_view_df, col)
+                column_config[col] = st.column_config.TextColumn(name, width=width, pinned=pinned, alignment="right")
+                total_width += width
                 continue
-            column_config[col] = _make_column_config(
-                final_view_df,
-                col,
-                width=width,
-                pinned=_clean_text(col) in pinned_cols,
-                force_text=col in formatted_numeric_columns or col in current_stock_text_columns,
-                align_numbers=native_numeric_cells,
-            )
-        except TypeError:
-            # 혹시 pinned 미지원/인자 차이가 있으면 pinned 없이 재시도
-            try:
-                if _is_numeric_display_col(final_view_df, col) and col not in formatted_numeric_columns:
-                    column_config[col] = st.column_config.NumberColumn(
-                        _clean_text(col),
-                        width=width,
-                        format="localized",
-                    )
-                else:
-                    column_config[col] = st.column_config.TextColumn(
-                        _clean_text(col),
-                        width=width,
-                    )
-            except Exception:
-                pass
-        except Exception:
-            pass
+            final_view_df[col] = pd.array(values, dtype="Int64")
+        elif numeric and not pd.api.types.is_numeric_dtype(values):
+            converted = pd.to_numeric(values, errors="coerce")
+            if (converted.isna() & ~values.map(_is_display_missing_token)).any():
+                numeric = False
+            else:
+                final_view_df[col] = converted
+        if numeric:
+            places = 0 if col in integers or kind == "int" else 2
+            values = final_view_df[col]
+            cleaned = display_unsigned_zero(values, places)
+            if cleaned is not values:
+                final_view_df[col] = cleaned
+            width = numeric_width_override(final_view_df[col], name, places, percent=kind == "percent2")
+        else:
+            places = None
+            width = _infer_width_px(final_view_df, col, sample_n=visible_rows,
+                                    cap=meta.get("display_widths", {}).get(col))
+        total_width += width
+        column_config[col] = _make_column_config(
+            final_view_df, col, width=width, pinned=pinned, force_number=numeric,
+            force_text=not numeric, places=places,
+        )
+
 
     table_width = int(min(max(total_width, min_width), max_width))
     table_height = resolve_sims_table_height(len(final_view_df), min_height=min_height,
@@ -1753,7 +1736,7 @@ def render_sims_table(
     )
 
     kwargs = {
-        "width": "stretch" if use_container_width else "content",
+        "width": "content",
         "hide_index": hide_index,
         "height": table_height,
     }
@@ -1764,6 +1747,15 @@ def render_sims_table(
     if key:
         kwargs["key"] = key
 
-    st.dataframe(view_df, **kwargs)
+    kwargs["placeholder"] = ""
+    data = style_sims_differences(view_df, (meta or {}).get("highlight_difference_columns"))
+    # Fast turnover tables bypass the small-table Styler. Only style the affected column.
+    if (isinstance(data, pd.DataFrame) and "실회전일" in data
+            and pd.api.types.is_numeric_dtype(data["실회전일"])
+            and data.size <= pd.options.styler.render.max_elements and data["실회전일"].lt(0).any()):
+        data = data.style.format(na_rep="").map(
+            lambda v: "color: #d92d20;" if pd.notna(v) and v < 0 else "", subset=["실회전일"]
+        )
+    st.dataframe(data, **kwargs)
 
     return view_df

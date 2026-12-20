@@ -27,6 +27,7 @@ from app.services.dashboard_inventory_frequency_snapshot_service import (
     resolve_dashboard_profile_stock_scope,
 )
 from app.services.ssai_snapshot_repository import SnapshotReadResult
+from app.services.erp_table_query_service import filter_predicate
 from app.services.rddbc_io_common import (
     clean_text,
     add_unlabeled_name_like_filter,
@@ -1994,8 +1995,7 @@ def _apply_master_filters(
         not explicit_product_scope_applied
         or bool(params.get("_product_inventory_frequency_snapshot_prefilter_applied"))
     ):
-        sql_params["physic_nm_like"] = f"%{clean_text(params.get('physic_nm'))}%"
-        where.append("P.Rd04_Physic_Nm LIKE %(physic_nm_like)s")
+        where.append(filter_predicate("P.Rd04_Physic_Nm", params["physic_nm"], sql_params, key="physic_nm_like"))
 
     if current_stock_scoped:
         manufacturer_codes = list(dict.fromkeys(
@@ -2011,15 +2011,13 @@ def _apply_master_filters(
             _append_in_clause(maker_where, entity_params, "P.Rd04_Ven_Cd", manufacturer_codes, "current_stock_maker")
             sql_params.update(entity_params)
         elif clean_text(params.get("maker_nm")):
-            sql_params["current_stock_maker_like"] = f"%{clean_text(params.get('maker_nm'))}%"
-            maker_where.append("MakerVen.Rd03_Ven_Nm LIKE %(current_stock_maker_like)s")
+            maker_where.append(filter_predicate("MakerVen.Rd03_Ven_Nm", params["maker_nm"], sql_params, key="current_stock_maker_like"))
         if product_codes and params.get("current_stock_product_filter_mode") == "code_in":
             entity_params = {}
             _append_in_clause(product_where, entity_params, "P.Rd04_Physic_Cd", product_codes, "current_stock_product")
             sql_params.update(entity_params)
         elif clean_text(params.get("physic_nm")):
-            sql_params["current_stock_product_like"] = f"%{clean_text(params.get('physic_nm'))}%"
-            product_where.append("P.Rd04_Physic_Nm LIKE %(current_stock_product_like)s")
+            product_where.append(filter_predicate("P.Rd04_Physic_Nm", params["physic_nm"], sql_params, key="current_stock_product_like"))
 
         if current_stock_scope == "manufacturer_and_product":
             where.extend(maker_where + product_where)
@@ -2039,29 +2037,25 @@ def _apply_master_filters(
     # 제품재고장의 거래처 라벨은 제품 마스터에 연결된 매입처/발주처
     # 이름만 대상으로 한다. 제품·제조사 조건과 섞지 않는다.
     if clean_text(params.get("ven_nm")):
-        sql_params["ven_nm_like"] = f"%{clean_text(params.get('ven_nm'))}%"
-        where.append(
-            "(BuyVen.Rd03_Ven_Nm LIKE %(ven_nm_like)s "
-            "OR OrderVen.Rd03_Ven_Nm LIKE %(ven_nm_like)s)"
-        )
+        where.append("(" + " OR ".join(
+            filter_predicate(column, params["ven_nm"], sql_params, key="ven_nm_like")
+            for column in ("BuyVen.Rd03_Ven_Nm", "OrderVen.Rd03_Ven_Nm")
+        ) + ")")
 
     if clean_text(params.get("maker_cd")):
-        where.append("P.Rd04_Ven_Cd = %(maker_cd)s")
+        where.append(filter_predicate("P.Rd04_Ven_Cd", params["maker_cd"], sql_params, key="maker_cd", codes=True))
     if clean_text(params.get("maker_nm")) and not current_stock_scoped:
-        sql_params["maker_nm_like"] = f"%{clean_text(params.get('maker_nm'))}%"
-        where.append("MakerVen.Rd03_Ven_Nm LIKE %(maker_nm_like)s")
+        where.append(filter_predicate("MakerVen.Rd03_Ven_Nm", params["maker_nm"], sql_params, key="maker_nm_like"))
 
     if clean_text(params.get("order_cd")):
         where.append("P.Rd04_OrVen_Cd = %(order_cd)s")
     if clean_text(params.get("order_nm")):
-        sql_params["order_nm_like"] = f"%{clean_text(params.get('order_nm'))}%"
-        where.append("OrderVen.Rd03_Ven_Nm LIKE %(order_nm_like)s")
+        where.append(filter_predicate("OrderVen.Rd03_Ven_Nm", params["order_nm"], sql_params, key="order_nm_like"))
 
     if clean_text(params.get("buy_cd")):
         where.append(f"{buy_field_expr} = %(buy_cd)s")
     if clean_text(params.get("buy_nm")):
-        sql_params["buy_nm_like"] = f"%{clean_text(params.get('buy_nm'))}%"
-        where.append("BuyVen.Rd03_Ven_Nm LIKE %(buy_nm_like)s")
+        where.append(filter_predicate("BuyVen.Rd03_Ven_Nm", params["buy_nm"], sql_params, key="buy_nm_like"))
 
     add_unlabeled_name_like_filter(
         where,
@@ -2072,12 +2066,10 @@ def _apply_master_filters(
     )
 
     if clean_text(params.get("product_group_nm")) and clean_text(params.get("product_group_nm")) != "전체":
-        sql_params["product_group_nm_like"] = f"%{clean_text(params.get('product_group_nm'))}%"
-        where.append("PG.Rd01_Hnm LIKE %(product_group_nm_like)s")
+        where.append(filter_predicate("PG.Rd01_Hnm", params["product_group_nm"], sql_params, key="product_group_nm_like"))
 
     if clean_text(params.get("product_di_nm")) and clean_text(params.get("product_di_nm")) != "전체":
-        sql_params["product_di_nm_like"] = f"%{clean_text(params.get('product_di_nm'))}%"
-        where.append("PD.Rd01_Hnm LIKE %(product_di_nm_like)s")
+        where.append(filter_predicate("PD.Rd01_Hnm", params["product_di_nm"], sql_params, key="product_di_nm_like"))
 
     add_named_product_prescription_code_filter(
         where,
@@ -2088,8 +2080,7 @@ def _apply_master_filters(
     )
 
     if clean_text(params.get("product_class_nm")) and clean_text(params.get("product_class_nm")) != "전체":
-        sql_params["product_class_nm_like"] = f"%{clean_text(params.get('product_class_nm'))}%"
-        where.append("PF.Rd01_Hnm LIKE %(product_class_nm_like)s")
+        where.append(filter_predicate("PF.Rd01_Hnm", params["product_class_nm"], sql_params, key="product_class_nm_like"))
 
 # -----------------------------------------------------------------------------
 # SQL: 월집계 이월

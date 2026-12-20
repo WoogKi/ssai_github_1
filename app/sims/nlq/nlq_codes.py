@@ -94,6 +94,10 @@ def _clean_code_token(s: str) -> str:
 
 
 def _extract_labeled_keyword(txt: str, label_patterns: str) -> str:
+    from app.services.erp_table_query_service import labelled_name_list
+    multiple = labelled_name_list(txt, label_patterns)
+    if multiple:
+        return multiple
     m = re.search(rf"{label_patterns}\s*([^\s,?.!]+)", txt)
     if m:
         v = _clean_code_token(m.group(1) or "")
@@ -136,6 +140,10 @@ def _extract_tcode(txt: str) -> str:
 def _extract_kind_name(txt: str) -> str:
     # 1) 정식 별칭: 코드종류명 / 코드종류 / 그룹코드명 / 그룹명
     label_patterns = r"(?:코드종류명|코드종류|그룹코드명|그룹명)"
+    from app.services.erp_table_query_service import labelled_name_list
+    multiple = labelled_name_list(txt, label_patterns)
+    if multiple:
+        return multiple
 
     m = re.search(rf"{label_patterns}\s*([^\s,?.!]+)", txt)
     if m:

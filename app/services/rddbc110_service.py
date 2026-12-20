@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 
 import pandas as pd
 
+from app.services.erp_table_query_service import filter_predicate
 from app.services.rddbc_io_common import (
     add_filter,
     add_unlabeled_name_like_filter,
@@ -88,23 +89,21 @@ def _base_filters(params: Dict[str, Any]) -> str:
     if clean_text(params.get("ven_cd")):
         add_filter(clauses, "In_Put.Rd11_Ven_Cd = %(ven_cd)s")
     if like_value(params.get("ven_nm")):
-        params["ven_nm_like"] = like_value(params.get("ven_nm"))
-        add_filter(clauses, "Ven_Cd.Rd03_Ven_Nm LIKE %(ven_nm_like)s")
+        add_filter(clauses, filter_predicate("Ven_Cd.Rd03_Ven_Nm", params["ven_nm"], params, key="ven_nm_like"))
     if clean_text(params.get("physic_cd")):
         add_filter(clauses, "In_Put.Rd11_Physic_Cd = %(physic_cd)s")
     if like_value(params.get("physic_nm")):
-        params["physic_nm_like"] = like_value(params.get("physic_nm"))
-        add_filter(clauses, "Physic_Cd.Rd04_Physic_Nm LIKE %(physic_nm_like)s")
+        add_filter(clauses, filter_predicate("Physic_Cd.Rd04_Physic_Nm", params["physic_nm"], params, key="physic_nm_like"))
 #   제품관련 필터는 제품명, 제품군명, DI명, 제조사명, 제품분류명으로 구성되며, 각각의 경우에 대해 서브쿼리를 사용하여 필터링을 적용합니다.    
     if like_value(params.get("product_ven_nm")):
-        params["product_ven_nm_like"] = like_value(params.get("product_ven_nm"))
+        name_filter = filter_predicate("Make_Ven.Rd03_Ven_Nm", params["product_ven_nm"], params, key="product_ven_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc030 AS Make_Ven
                 WHERE Make_Ven.Rd03_Ven_Cd = Physic_Cd.Rd04_Ven_Cd
-                  AND Make_Ven.Rd03_Ven_Nm LIKE %(product_ven_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
@@ -121,28 +120,28 @@ def _base_filters(params: Dict[str, Any]) -> str:
     )
 
     if like_value(params.get("product_group_nm")):
-        params["product_group_nm_like"] = like_value(params.get("product_group_nm"))
+        name_filter = filter_predicate("Physic_Group_Nm.Rd01_Hnm", params["product_group_nm"], params, key="product_group_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc010 AS Physic_Group_Nm
                 WHERE Physic_Group_Nm.Rd01_Gcode = Physic_Cd.Rd04_Physic_Group_Gcode
                   AND Physic_Group_Nm.Rd01_Tcode = Physic_Cd.Rd04_Physic_Group
-                  AND Physic_Group_Nm.Rd01_Hnm LIKE %(product_group_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
     if like_value(params.get("product_di_nm")):
-        params["product_di_nm_like"] = like_value(params.get("product_di_nm"))
+        name_filter = filter_predicate("Physic_Di_Nm.Rd01_Hnm", params["product_di_nm"], params, key="product_di_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc010 AS Physic_Di_Nm
                 WHERE Physic_Di_Nm.Rd01_Gcode = Physic_Cd.Rd04_Physic_Di_Gcode
                   AND Physic_Di_Nm.Rd01_Tcode = Physic_Cd.Rd04_Physic_Di
-                  AND Physic_Di_Nm.Rd01_Hnm LIKE %(product_di_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
@@ -156,15 +155,15 @@ def _base_filters(params: Dict[str, Any]) -> str:
     )
 
     if like_value(params.get("product_class_nm")):
-        params["product_class_nm_like"] = like_value(params.get("product_class_nm"))
+        name_filter = filter_predicate("Physic_Gu_Nm.Rd01_Hnm", params["product_class_nm"], params, key="product_class_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc010 AS Physic_Gu_Nm
                 WHERE Physic_Gu_Nm.Rd01_Gcode = Physic_Cd.Rd04_Physic_Gu_Gcode
                   AND Physic_Gu_Nm.Rd01_Tcode = Physic_Cd.Rd04_Physic_Gu
-                  AND Physic_Gu_Nm.Rd01_Hnm LIKE %(product_class_nm_like)s
+                  AND {name_filter}
             )""",
         )    
     
@@ -202,61 +201,60 @@ def _base_filters(params: Dict[str, Any]) -> str:
         add_filter(clauses, "In_Put.Rd11_Physic_Cd = %(physic_cd)s")
 
     if like_value(params.get("physic_nm")):
-        params["physic_nm_like"] = like_value(params.get("physic_nm"))
-        add_filter(clauses, "Physic_Cd.Rd04_Physic_Nm LIKE %(physic_nm_like)s")
+        add_filter(clauses, filter_predicate("Physic_Cd.Rd04_Physic_Nm", params["physic_nm"], params, key="physic_nm_like"))
 
 #   제품관련 필터는 제품명, 제품군명, DI명, 제조사명, 제품분류명으로 구성되며, 각각의 경우에 대해 서브쿼리를 사용하여 필터링을 적용합니다.
     if clean_text(params.get("product_ven_cd")):
-        add_filter(clauses, "Physic_Cd.Rd04_Ven_Cd = %(product_ven_cd)s")
+        add_filter(clauses, filter_predicate("Physic_Cd.Rd04_Ven_Cd", params["product_ven_cd"], params, key="product_ven_cd", codes=True))
 
     if like_value(params.get("product_ven_nm")):
-        params["product_ven_nm_like"] = like_value(params.get("product_ven_nm"))
+        name_filter = filter_predicate("Make_Ven.Rd03_Ven_Nm", params["product_ven_nm"], params, key="product_ven_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc030 AS Make_Ven
                 WHERE Make_Ven.Rd03_Ven_Cd = Physic_Cd.Rd04_Ven_Cd
-                  AND Make_Ven.Rd03_Ven_Nm LIKE %(product_ven_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
     if like_value(params.get("product_group_nm")):
-        params["product_group_nm_like"] = like_value(params.get("product_group_nm"))
+        name_filter = filter_predicate("Physic_Group_Nm.Rd01_Hnm", params["product_group_nm"], params, key="product_group_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc010 AS Physic_Group_Nm
                 WHERE Physic_Group_Nm.Rd01_Gcode = Physic_Cd.Rd04_Physic_Group_Gcode
                   AND Physic_Group_Nm.Rd01_Tcode = Physic_Cd.Rd04_Physic_Group
-                  AND Physic_Group_Nm.Rd01_Hnm LIKE %(product_group_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
     if like_value(params.get("product_di_nm")):
-        params["product_di_nm_like"] = like_value(params.get("product_di_nm"))
+        name_filter = filter_predicate("Physic_Di_Nm.Rd01_Hnm", params["product_di_nm"], params, key="product_di_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc010 AS Physic_Di_Nm
                 WHERE Physic_Di_Nm.Rd01_Gcode = Physic_Cd.Rd04_Physic_Di_Gcode
                   AND Physic_Di_Nm.Rd01_Tcode = Physic_Cd.Rd04_Physic_Di
-                  AND Physic_Di_Nm.Rd01_Hnm LIKE %(product_di_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
     if like_value(params.get("product_class_nm")):
-        params["product_class_nm_like"] = like_value(params.get("product_class_nm"))
+        name_filter = filter_predicate("Physic_Gu_Nm.Rd01_Hnm", params["product_class_nm"], params, key="product_class_nm_like")
         add_filter(
             clauses,
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM dbo.Rddbc010 AS Physic_Gu_Nm
                 WHERE Physic_Gu_Nm.Rd01_Gcode = Physic_Cd.Rd04_Physic_Gu_Gcode
                   AND Physic_Gu_Nm.Rd01_Tcode = Physic_Cd.Rd04_Physic_Gu
-                  AND Physic_Gu_Nm.Rd01_Hnm LIKE %(product_class_nm_like)s
+                  AND {name_filter}
             )""",
         )
 
@@ -267,8 +265,7 @@ def _base_filters(params: Dict[str, Any]) -> str:
         add_filter(clauses, "In_Put.Rd11_Stock_Cd = %(stock_cd)s")
 
     if like_value(params.get("stock_nm")):
-        params["stock_nm_like"] = like_value(params.get("stock_nm"))
-        add_filter(clauses, "Stock_Cd.Rd01_Hnm LIKE %(stock_nm_like)s")
+        add_filter(clauses, filter_predicate("Stock_Cd.Rd01_Hnm", params["stock_nm"], params, key="stock_nm_like"))
         
     if clean_text(params.get("only_mismatch_trans")).upper() in {"Y", "1", "TRUE"}:
         add_filter(
@@ -293,15 +290,13 @@ def _base_filters(params: Dict[str, Any]) -> str:
         add_filter(clauses, "In_Put.Rd11_Add_Cd = %(add_cd)s")
 
     if like_value(params.get("add_nm")):
-        params["add_nm_like"] = like_value(params.get("add_nm"))
-        add_filter(clauses, "Add_Cd.Rd06_User_Nm LIKE %(add_nm_like)s")
+        add_filter(clauses, filter_predicate("Add_Cd.Rd06_User_Nm", params["add_nm"], params, key="add_nm_like"))
 
     if clean_text(params.get("mod_cd")):
         add_filter(clauses, "In_Put.Rd11_Mod_Cd = %(mod_cd)s")
 
     if like_value(params.get("mod_nm")):
-        params["mod_nm_like"] = like_value(params.get("mod_nm"))
-        add_filter(clauses, "Mod_Cd.Rd06_User_Nm LIKE %(mod_nm_like)s")
+        add_filter(clauses, filter_predicate("Mod_Cd.Rd06_User_Nm", params["mod_nm"], params, key="mod_nm_like"))
 
     if clean_text(params.get("add_date_from")):
         add_filter(clauses, "In_Put.Rd11_Add_Date >= %(add_date_from)s")

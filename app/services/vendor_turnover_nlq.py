@@ -7,7 +7,7 @@ from app.services import vendor_turnover_report as report
 
 
 def match_turnover(text):
-    if (not re.search(r"회전일(?:\s*보고서)?(?=\s|$|조회|보여|알려|[?!.])", text) or re.search(r"현재\s*표|재고|제품|분석|계산식|공식|방법|설명", text)
+    if (not re.search(r"회전일(?:\s*보고서)?(?=\s|$|조회|현황|보여|알려|[?!.])", text) or re.search(r"현재\s*표|재고|제품|분석|계산식|공식|방법|설명", text)
             or text.startswith("/")):
         return None
     sides = set(re.findall(r"매출|매입", text))
@@ -26,7 +26,7 @@ def parse_turnover(text, table, *, today=None, previous=None):
     if len(set(explicit_basis)) > 1:
         raise ValueError("장부와 실 중 하나의 잔고 기준을 선택해 주세요.")
     text = re.sub(r"(?:장부|실)(?:잔고)?\s*기준", " ", text)
-    converted = re.sub(r"회전일\s*(?:보고서)?", "잔고내역서", text)
+    converted = re.sub(r"회전일(?:\s*보고서)?", "잔고내역서", text)
     side = table.split("_")[0]
     prior = None
     if previous:

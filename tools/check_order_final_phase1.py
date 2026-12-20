@@ -35,8 +35,11 @@ class FinalOrderingTests(unittest.TestCase):
             view, config, _ = _order_table_display_config(source, editing=editing)
             pa.Table.from_pandas(view, preserve_index=False)
             self.assertEqual(view["발주처 차이"].tolist(), ["예", "", "아니오"])
-            self.assertEqual(view["trend_rate"].tolist(), ["-30.47%", "", "0.00%"])
-            self.assertEqual(view["previous_3m_avg"].tolist(), ["1,063.33", "", "12"])
+            self.assertAlmostEqual(view.at[0,"trend_rate"], -30.4705)
+            self.assertEqual(view.at[2,"trend_rate"], 0)
+            self.assertEqual(config["trend_rate"]["type_config"]["format"], "%,.2f%%")
+            self.assertEqual(view["previous_3m_avg"].dropna().tolist(), [1063.3333333333, 12])
+            self.assertTrue(view.loc[1, ["trend_rate","previous_3m_avg"]].isna().all())
             for column in ("trend_rate", "previous_3m_avg", "base_demand_qty"):
                 self.assertEqual(config[column]["label"], LABELS[column])
                 self.assertEqual(config[column]["alignment"], "right")

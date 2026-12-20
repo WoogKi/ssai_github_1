@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from app.services.rddbc040_service import search_goods_full
+from app.services.product_master_filter_contract import extract_manufacturer_code
 from app.services.utils import apply_labels
 from app.sims.goods_display import build_goods_display_df, order_goods_full_columns
 from app.sims.views.rddbc_io_shared import (
@@ -85,6 +86,9 @@ def view_rddbc040(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         insu_cd = str(p_insu_cd or "").strip()
         barcode = str(p_barcode or "").strip()
         ven_nm_kw = str(p_ven_nm_kw or "").strip()
+        maker_cd = extract_manufacturer_code(ven_nm_kw, value_only=True)
+        if maker_cd:
+            ven_nm_kw = ""
         only_use = bool(p_only_use)
         top = int(p_top)
 
@@ -98,6 +102,7 @@ def view_rddbc040(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             insu_cd=insu_cd,
             barcode=barcode,
             ven_nm_kw=ven_nm_kw,
+            maker_cd=maker_cd,
             only_use=only_use,
         )
 
@@ -118,6 +123,7 @@ def view_rddbc040(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                     "보험코드": insu_cd,
                     "바코드": barcode,
                     "제약사명": ven_nm_kw,
+                    "제약사코드": maker_cd,
                     "사용만": only_use,
                     "조회상한": top,
                 },
@@ -134,6 +140,7 @@ def view_rddbc040(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                     "insu_cd": insu_cd,
                     "barcode": barcode,
                     "ven_nm_kw": ven_nm_kw,
+                    "maker_cd": maker_cd,
                     "source": "제품코드마스터(Rddbc040)",
                     "empty_result": True,
                     "_force_push": True,
@@ -156,6 +163,7 @@ def view_rddbc040(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                     "보험코드": insu_cd,
                     "바코드": barcode,
                     "제약사명": ven_nm_kw,
+                    "제약사코드": maker_cd,
                     "사용만": only_use,
                     "조회상한": top,
                 },
@@ -173,6 +181,7 @@ def view_rddbc040(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                     "insu_cd": insu_cd,
                     "barcode": barcode,
                     "ven_nm_kw": ven_nm_kw,
+                    "maker_cd": maker_cd,
                     "source": "제품코드마스터(Rddbc040)",
                 },
             }

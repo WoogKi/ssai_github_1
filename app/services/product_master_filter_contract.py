@@ -8,7 +8,7 @@ from typing import Any, Mapping, MutableSequence
 
 
 PRODUCT_FILTER_KEYS = (
-    "physic_cd", "product_keyword", "insu_cd", "barcode", "maker_nm", "order_nm",
+    "physic_cd", "product_keyword", "insu_cd", "barcode", "maker_cd", "maker_nm", "order_nm",
     "maker_manager_nm", "order_vendor_manager_nm",
     "product_group_nm", "product_di_nm", "product_di_semantic_group",
     "product_prescription_semantic", "product_class_nm",
@@ -16,6 +16,35 @@ PRODUCT_FILTER_KEYS = (
     "product_add_user_nm", "product_add_date_from", "product_add_date_to",
     "product_mod_user_nm", "product_mod_date_from", "product_mod_date_to",
 )
+
+# A bare five-digit value belongs to the manufacturer label, not the product.
+# Alphabetic vendor codes require an explicit code label to avoid name collisions.
+_MAKER_VALUE = r"(?:코드\s*[:=]?\s*([A-Za-z0-9]{5})|[:=]?\s*([0-9]{5}))"
+MANUFACTURER_CODE = re.compile(
+    r"(?:제약사|제조사)\s*" + _MAKER_VALUE +
+    r"((?:(?:\s*[,+]\s*|\s+)[A-Za-z0-9]{5}(?![A-Za-z0-9가-힣]))*)(?![A-Za-z0-9가-힣])"
+)
+
+
+def extract_manufacturer_code(text: str, *, value_only: bool = False) -> str:
+    from app.services.erp_table_query_service import FilterInputError, split_filter_values
+
+    if value_only:
+        match = MANUFACTURER_CODE.fullmatch("제약사 " + text.strip())
+        if not match:
+            return ""
+        return ",".join(split_filter_values((match[1] or match[2]) + match[3], codes=True))
+    if re.search(r"(?:제약사|제조사)\s*코드(?!별)", MANUFACTURER_CODE.sub(" ", text)):
+        raise FilterInputError("제약사코드는 선행 0을 포함한 5자리로 지정해 주세요.")
+    if re.search(r"(?:제약사|제조사)(?:명)?\s+(?:[^,\s]+(?:\s*,\s*|\s+\+\s+))+\d{5}(?!\w)", MANUFACTURER_CODE.sub(" ", text)):
+        raise FilterInputError("제약사 코드와 명칭은 별도 조건으로 지정해 주세요.")
+    codes = []
+    for match in MANUFACTURER_CODE.finditer(text):
+        if re.match(r"\s*[,+](?!\s*(?:제품|품목|제약사|제조사|거래처|발주처|재고위치))", text[match.end():]):
+            raise FilterInputError("제약사 코드와 명칭은 별도 조건으로 지정해 주세요.")
+        codes.extend(split_filter_values((match[1] or match[2]) + match[3], codes=True))
+    return ",".join(dict.fromkeys(codes))
+
 
 _PRODUCT_MANAGER_LABEL = re.compile(
     r"(?<![0-9A-Za-z가-힣])(?P<label>제약사?\s*담당자|발주처?\s*담당자)"
@@ -455,6 +484,7 @@ CROSS APPLY (
 """.strip()
     expressions: dict[str, Any] = {
         "use_gu": f"{p}.Rd04_Use_Gu",
+        "maker_cd": f"{p}.Rd04_Ven_Cd",
         "physic_cd": f"{p}.Rd04_Physic_Cd",
         "insu_cd": f"{p}.Rd04_Insu_Cd",
         "barcodes": tuple(f"{p}.Rd04_Bar_Code{index}" for index in range(1, 6)),
@@ -535,14 +565,15 @@ def append_product_master_filter_clauses(
     expressions: Mapping[str, Any],
 ) -> None:
     """Append the canonical R040 product filters using caller-owned SQL expressions."""
+    from app.services.erp_table_query_service import filter_predicate, literal_name_pattern, split_filter_values
+
     values = normalize_product_master_filters(filters)
 
     def add_like(key: str, expression_key: str) -> None:
         value = _text(values.get(key))
         expression = _text(expressions.get(expression_key))
         if value and expression:
-            clauses.append(f"{expression} LIKE ?")
-            bind_values.append(f"%{value}%")
+            clauses.append(filter_predicate(expression, value, bind_values))
 
     if values["product_only_use"] and expressions.get("use_gu"):
         clauses.append(f"{expressions['use_gu']} = ?")
@@ -560,6 +591,8 @@ def append_product_master_filter_clauses(
             clauses.append("(" + " OR ".join(f"{expr} = ?" for expr in barcode_expressions) + ")")
             bind_values.extend([values["barcode"]] * len(barcode_expressions))
 
+    if values["maker_cd"]:
+        clauses.append(filter_predicate(expressions["maker_cd"], values["maker_cd"], bind_values, codes=True))
     add_like("maker_nm", "maker_nm")
     if values["order_nm"] and not _text(expressions.get("order_vendor_nm")):
         raise ValueError("발주처 조건을 적용할 수 없습니다.")
@@ -640,8 +673,10 @@ def append_product_master_filter_clauses(
     keyword = values["product_keyword"]
     keyword_expressions = tuple(expressions.get("keyword") or ())
     if keyword and keyword_expressions:
-        clauses.append("(" + " OR ".join(f"{expr} LIKE ?" for expr in keyword_expressions) + ")")
-        bind_values.extend([f"%{keyword}%"] * len(keyword_expressions))
+        terms = split_filter_values(keyword)
+        clauses.append("(" + " OR ".join(f"{expr} LIKE ?" for _ in terms for expr in keyword_expressions) + ")")
+        for term in terms:
+            bind_values.extend([literal_name_pattern(term)] * len(keyword_expressions))
 
 
 def bound_product_subset(column, codes, binds):

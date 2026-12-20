@@ -7,6 +7,33 @@ try:
 except Exception:
     load_labels_for_table = None
 
+def trim_result_text(df: pd.DataFrame) -> pd.DataFrame:
+    """Trim ERP result labels on projection, never on source keys or registration files."""
+    out = df
+    for i, dtype in enumerate(df.dtypes):
+        if not (pd.api.types.is_object_dtype(dtype) or isinstance(dtype, pd.StringDtype)):
+            continue
+        values = df.iloc[:, i]
+        if not any(isinstance(v, str) and v != v.strip() for v in values.array):
+            continue
+        if out is df:
+            out = df.copy(deep=False)
+        cleaned = (values.str.strip() if isinstance(dtype, pd.StringDtype)
+                   else pd.Series([v.strip() if isinstance(v, str) else v for v in values.array],
+                                  index=df.index, dtype=object))
+        out.isetitem(i, cleaned)
+    return out
+
+
+def preserve_result_text_cells(writer, sheet_name: str) -> None:
+    """ERP result sheets are data only, even when trimming exposes a leading '='."""
+    if writer.engine == "openpyxl":
+        for row in writer.sheets[sheet_name].iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+
+
 def apply_labels(df: pd.DataFrame, table: str, table_name_in_db: Optional[str] = None) -> pd.DataFrame:
     """
     Rename DataFrame columns to human-readable labels.

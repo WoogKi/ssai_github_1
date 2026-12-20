@@ -240,7 +240,8 @@ class OrderPhase2(unittest.TestCase):
                     if hospital
                     else ["제품코드", "제품명", "규격", "발주처", "출고빈도등급"],
                 )
-                self.assertEqual(view["수요조정률"].iloc[0], "-15.24%")
+                self.assertAlmostEqual(view["수요조정률"].iloc[0], -15.23526645768025)
+                self.assertEqual(config["수요조정률"]["type_config"]["format"], "%,.2f%%")
                 self.assertEqual(config["발주처"]["label"], "실제 발주처")
                 self.assertTrue(all(config[c]["help"] for c in view))
                 self.assertIn("2026-09~2026-11", config["최근3개월평균"]["help"])

@@ -729,7 +729,11 @@ def get_customer_sales_forecast_df(params: Optional[Dict[str, Any]] = None) -> p
                 "예상등급": grade,
             }
         )
-    out = pd.concat([out.reset_index(drop=True), pd.DataFrame(forecasts)], axis=1)
+    # A master filter can leave no rows. Keep the forecast schema for grading and sorting.
+    forecast_frame = pd.DataFrame(forecasts, columns=[
+        "예상기준", "적용증감률", "다음월예상매출", "3개월예상매출", "6개월예상매출", "예상등급",
+    ])
+    out = pd.concat([out.reset_index(drop=True), forecast_frame], axis=1)
     forecast_elapsed = time.perf_counter() - forecast_t0
 
     pre_trend_counts = _trend_counts(out)

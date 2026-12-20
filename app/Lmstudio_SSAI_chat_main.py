@@ -781,6 +781,7 @@ def _clear_sims_runtime_for_company_change(reason: str = "company_change") -> No
             "__sims_analysis_ctx_by_table_key",
             "__sims_latest_analysis_key",
             "__sims_current_table_source_key",
+            "__sims_comparison_input",
             "__sims_current_table_source_action",
             "__sims_current_table_source_analysis_ctx",
             "__sims_last_table_key",
@@ -1248,6 +1249,7 @@ def _clear_current_table_source_for_room_change() -> None:
         keys = [
             "__sims_registered_pick",
             "__sims_current_table_source_key",
+            "__sims_comparison_input",
             "__sims_current_table_source_action",
             "__sims_current_table_source_analysis_ctx",
             "__sims_last_table_key",
@@ -4606,15 +4608,17 @@ def _prepare_current_table_analysis_override(source_query: str) -> bool:
             ss.pop("__current_table_analysis_query", None)
             return False
 
-        if current_action in {"매출처 잔고내역서", "매입처 잔고내역서", "매출처 회전일보고서", "매입처 회전일보고서"}:
+        if current_action in {"매출처 잔고내역서", "매입처 잔고내역서", "매출처 회전일보고서", "매입처 회전일보고서", "발주·입고 비교"}:
             from app.services.erp_table_query_service import allow_result
             required_facts = "turnover_facts" if current_action.endswith("회전일보고서") else "balance_facts"
+            if current_action == "발주·입고 비교":
+                required_facts = "comparison_facts"
             if (not allow_result(current_action, ctx) or not (ctx.get("whole_table_facts") or {}).get(required_facts)
                     or ctx.get("analysis_scope") != "full_source" or len(current_df) != ctx.get("row_count")):
                 ss.pop("__current_table_analysis_ctx_override", None)
                 ss.pop("__current_table_analysis_query", None)
                 _current_table_push_notice(title="현재표 분석 불가", action="현재표",
-                    message="검증된 잔고 분석 원본을 확인할 수 없습니다.", query_summary="현재표 원본 확인",
+                    message="검증된 분석 원본을 확인할 수 없습니다.", query_summary="현재표 원본 확인",
                     source_query=source_query)
                 return False
             ss["__current_table_analysis_ctx_override"] = analysis_ctx
@@ -14381,11 +14385,8 @@ with chat_history_container:
                     or ((run_flag or inner_submit) and not already_rendered_this_run)
                 )
                 reason = st.session_state.get("__ui_rerun_reason_current")
-                if reason == "chat_room_change" or (
-                    reason == "download_prepare"
-                    and selected_now.get("action") not in {"매출처 잔고내역서", "매입처 잔고내역서",
-                                                          "매출처 회전일보고서", "매입처 회전일보고서"}
-                ):
+                # Download preparation must not unmount the active filter widgets.
+                if reason == "chat_room_change":
                     should_render = False
 
                 if should_render:

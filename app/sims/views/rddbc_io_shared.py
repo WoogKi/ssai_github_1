@@ -11,9 +11,13 @@ from pandas.api.types import is_datetime64_any_dtype, is_numeric_dtype
 
 import streamlit as st
 
-from app.ui.sims_table_display import compose_sims_semantic_styler
+from app.ui.sims_table_display import (
+    build_sims_table_display_config, compose_sims_semantic_styler, style_sims_differences,
+    is_sims_date_column,
+)
 
 from app.services import rddbc010_service as C01
+from app.services.product_supplier_scope_service import lookup_manufacturer_candidates
 from app.services.rddbc_io_common import query_to_df
 from app.services.rddbc040_service import search_goods_full
 from app.services.utils import apply_labels
@@ -688,7 +692,6 @@ def _vendor_scope_where_sql(scope: str) -> str:
     """
     scope:
       - all              : 전체 거래처
-      - maker            : 제약사                    10001 ~ 18999
       - purchase         : 매입처 전체               00001 ~ 3ZZZZ
       - account_purchase : 회계매입처                40000 ~ 4ZZZZ
       - sales            : 매출처 전체               50000 ~ 8ZZZZ
@@ -697,9 +700,6 @@ def _vendor_scope_where_sql(scope: str) -> str:
       - stock_apply      : 재고적용처(매출처 전체)   50000 ~ 8ZZZZ
     """
     s = str(scope or "all").strip().lower()
-
-    if s == "maker":
-        return "RTRIM(Rd03_Ven_Cd) BETWEEN '10001' AND '18999'"
 
     if s == "purchase":
         return "RTRIM(Rd03_Ven_Cd) BETWEEN '00001' AND '3ZZZZ'"
@@ -721,6 +721,8 @@ def _lookup_vendor_candidates(name_text: str, scope: str = "all", limit: int = 3
     if not name_text:
         return []
 
+    if str(scope or "").strip().lower() == "maker":
+        return lookup_manufacturer_candidates(name_text, limit=limit, exact_first=True)
     scope_where = _vendor_scope_where_sql(scope)
 
     sql = f"""
@@ -1104,7 +1106,6 @@ def _series_to_nullable_integer(sr: pd.Series) -> pd.Series:
             _clean_object_series(sr).str.replace(",", "", regex=False),
             errors="coerce",
         )
-    numeric = numeric.mask(numeric.abs() < 1e-12)
     return numeric.round(0).astype("Int64")
 
 
@@ -1225,6 +1226,9 @@ def _prepare_io_display_df(
         col_name = str(col)
         sr = work[col]
 
+        if is_sims_date_column(col_name):
+            work[col] = _series_to_date_text(sr)
+            continue
         if _looks_code_col(col_name):
             work[col] = _series_to_code_text(sr)
             continue
@@ -1248,14 +1252,6 @@ def _prepare_io_display_df(
             work[col] = _series_to_identifier_text(work[col])
         else:
             work[col] = _clean_object_series(work[col])
-
-    numeric_cols = work.select_dtypes(include=["number"]).columns
-    for col in numeric_cols:
-        if _looks_integer_identifier_col(str(col)):
-            continue
-        s = pd.to_numeric(work[col], errors="coerce")
-        s = _normalize_zero_numeric_series(s)
-        work[col] = s.fillna(0)
 
     if add_row_no and not _has_row_number_col(work):
         work.insert(0, "조회순번", range(1, len(work) + 1))
@@ -1392,18 +1388,24 @@ def _build_io_display_styler(
     add_row_no: bool = True,
     band_size: int = 5,
     prepared_exact_columns: set[str] | None = None,
+    highlight_difference_columns: tuple[str, ...] = (),
 ):
     work = df.copy() if prepared_exact_columns is not None else _prepare_io_display_df(
         df, add_row_no=add_row_no,
     )
 
-    return compose_sims_semantic_styler(
+    negatives = _build_io_negative_df(work, exact_columns=prepared_exact_columns)
+    for col in highlight_difference_columns:
+        if col in work:
+            negatives[col] = ""  # The signed style below also handles negatives that display as 0.00.
+    styler = compose_sims_semantic_styler(
         work,
         formatters={} if prepared_exact_columns is not None else _build_io_format_map(work),
         alignment_styles=_build_io_alignment_df(work, exact_columns=prepared_exact_columns),
-        negative_styles=_build_io_negative_df(work, exact_columns=prepared_exact_columns),
+        negative_styles=negatives,
         band_size=band_size,
     )
+    return style_sims_differences(work, highlight_difference_columns, styler=styler)
 
 
 def _render_io_dataframe(
@@ -1417,10 +1419,11 @@ def _render_io_dataframe(
     height: Optional[int] = None,
 ) -> pd.DataFrame:
     work = _prepare_io_display_df(df, add_row_no=add_row_no)
-
+    view, config, *_ = build_sims_table_display_config(work, add_row_no=False)
     st.dataframe(
-        _build_io_display_styler(work, add_row_no=False, band_size=band_size),
-        width="stretch" if use_container_width else "content",
+        _build_io_display_styler(view, add_row_no=False, band_size=band_size),
+        column_config=config, placeholder="",
+        width="content",
         hide_index=hide_index,
         height=height,
         key=key,

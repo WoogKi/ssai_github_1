@@ -18,6 +18,7 @@ from app.services.io_nlq import (
     strip_nlq_period_tokens_for_entity_residual,
 )
 from app.services.product_master_filter_contract import (
+    MANUFACTURER_CODE, extract_manufacturer_code,
     extract_product_di_semantic_group,
     extract_product_prescription_semantic,
     has_product_prescription_semantic_conflict,
@@ -77,6 +78,12 @@ def _extract_code(text: str, labels: tuple[str, ...], *, whole_labels: bool = Fa
     prefix = r'(?<![가-힣A-Za-z0-9])' if whole_labels else ''
     match = re.search(rf"{prefix}(?:{label_pattern})\s*[:=]?\s*([A-Za-z0-9]{{1,15}})", text)
     return _clean(match.group(1)) if match else ""
+
+
+def _manufacturer_filter(text, feature):
+    code = extract_manufacturer_code(text)
+    name = _extract_name(MANUFACTURER_CODE.sub(" ", text), filter_labels(feature, "maker_nm"))
+    return {k: v for k, v in (("maker_cd", code), ("maker_nm", name)) if v}
 
 
 def _extract_name(
@@ -308,8 +315,9 @@ def _resolve_rddbc230_nlq(
         value = _extract_code(raw, labels(key))
         if value:
             params[key] = value
+    params.update(_manufacturer_filter(entity_raw, feature))
     for key in (
-        "product_keyword", "maker_nm", "product_group_nm",
+        "product_keyword", "product_group_nm",
         "product_class_nm",
     ):
         value = _extract_name(entity_raw, labels(key))
@@ -390,7 +398,7 @@ def _has_explicit_order_residual_owner(params: Mapping[str, Any]) -> bool:
         _clean(params.get(key))
         for key in (
             "physic_cd", "physic_nm", "product_keyword", "insu_cd", "barcode",
-            "maker_nm", "product_group_nm", "product_class_nm", "product_di_nm",
+            "maker_cd", "maker_nm", "product_group_nm", "product_class_nm", "product_di_nm",
             "order_vendor_cd", "cost_apply_cd", "cost_apply_nm",
             "order_staff_nm", "pharma_staff_nm", "_ambiguous_staff_role",
             "stock_apply_cd", "stock_apply_nm", "stock_cd", "stock_nm",
@@ -445,9 +453,9 @@ def _resolve_order_nlq(
         ("real_vendor_cd", "real_vendor_nm"),
     )
     if action_spec.mode == 'calculation':
-        vendor_roles += (('purchase_vendor_cd', 'purchase_vendor_nm'), ('major_vendor_cd', 'major_vendor_nm'),
-                         ('maker_cd', 'maker_nm'))
+        vendor_roles += (('purchase_vendor_cd', 'purchase_vendor_nm'), ('major_vendor_cd', 'major_vendor_nm'))
     params.update(_extract_registered_roles(raw, feature, vendor_roles))
+    params.update(_manufacturer_filter(raw, feature))
     if action_spec.mode == 'order':
         generic_code = _extract_code(raw, ('거래처코드',))
         generic_vendor = _extract_name(raw, ('거래처명', '거래처'), stop_at_action=True)
@@ -472,7 +480,7 @@ def _resolve_order_nlq(
         value = _extract_code(raw, filter_labels(feature, key))
         if value:
             params[key] = value
-    for key in ("physic_nm", "product_keyword", "maker_nm", "product_group_nm", "product_class_nm"):
+    for key in ("physic_nm", "product_keyword", "product_group_nm", "product_class_nm"):
         value = params.get(key) or _extract_name(raw, filter_labels(feature, key))
         if value:
             params[key] = value
@@ -823,6 +831,9 @@ def resolve_registered_erp_table_nlq(
     detail_table: str | None = None,
     previous_params: dict[str, Any] | None = None,
 ) -> Optional[dict[str, Any]]:
+    from app.services.order_inbound_comparison_nlq import match_comparison, parse_comparison
+    if detail_table == "order_inbound_comparison" or (not detail_table and match_comparison(text)):
+        return parse_comparison(text, today=today or kst_today())
     from app.services.vendor_turnover_nlq import match_turnover, parse_turnover
     text = normalize_order_calculation_intent(text)
     if (re.match(r"^\s*병(?!원)[가-힣]{1,2}\s*발주\s*계산", text) or
@@ -1011,8 +1022,9 @@ def resolve_registered_erp_table_nlq(
         value = _extract_code(raw, labels(key))
         if value:
             params[key] = value
+    params.update(_manufacturer_filter(entity_raw, feature))
     for key in (
-        "product_keyword", "maker_nm", "product_group_nm",
+        "product_keyword", "product_group_nm",
         "product_class_nm", "product_add_user_nm", "product_mod_user_nm",
     ):
         value = _extract_name(entity_raw, labels(key))

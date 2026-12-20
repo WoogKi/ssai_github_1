@@ -16,6 +16,17 @@ _WEEKDAY_LABELS = {
 }
 
 
+def sort_time_groups(frame: pd.DataFrame, column: str, *, ascending=True) -> pd.DataFrame:
+    """ISO date labels sort lexically; weekdays need calendar order."""
+    if column not in {"일자", "요일", "주", "월", "연도"} or column not in frame:
+        return frame
+    weekday = {label: i for i, label in _WEEKDAY_LABELS.items()}
+    return frame.sort_values(
+        column, ascending=ascending, kind="stable", ignore_index=True,
+        key=lambda s: s.map(weekday) if column == "요일" else s.replace({"": None, "(미지정)": None}),
+    )
+
+
 def derive_current_table_time_grouping(values: pd.Series, grouping: str) -> pd.Series:
     """Return a display-safe date dimension without modifying the source table."""
     normalized = (

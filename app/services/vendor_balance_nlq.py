@@ -3,6 +3,7 @@ import re
 
 from app.services import vendor_balance as balance
 from app.services.datetime_tool import month_range
+from app.services.erp_table_query_service import split_filter_values
 from app.services.io_nlq import iter_nlq_period_clauses, resolve_nlq_period_clause
 from app.services.payment_nlq import _money
 
@@ -29,7 +30,8 @@ def analysis_request(text):
 
 
 def _field(label):
-    return "기말" + next((s for s in ("에누리", "실") if s in label), "장부") + "잔고"
+    period = "이월" if label.startswith("이월") else "기말"
+    return period + next((s for s in ("에누리", "실") if s in label), "장부") + "잔고"
 
 
 def normalize_result_request(text):
@@ -117,6 +119,27 @@ def display_request(text):
     if not text.strip().startswith(("현재표", "현재 표")) and re.search(r"(?:매출|매입)처|잔고내역서", text):
         return None
     raw = normalize_result_request(text)
+    # Rank only verified result rows; a follow-up must not start an ERP query.
+    rank = re.fullmatch(
+        r"((?:이월|기말)?\s*(?:장부|실|에누리)?\s*잔고|기간\s*(?:장부|실)변동)"
+        r"(?:을|를)?\s*(?:(top|상위|하위)\s*(\d+)\s*(?:건|개|행)?(?:만)?|(오름차순|내림차순)(?:으로)?(?:\s*정렬)?)",
+        raw, re.I,
+    )
+    if rank:
+        from app.ui.current_table_followups.generic import parse_current_table_rank_request
+
+        field = re.sub(r"\s+", "", rank[1])
+        if field.endswith("잔고"):
+            field = _field(field)
+        if field not in balance.BALANCE_COLUMNS:
+            return None
+        ascending, limit = rank[4] == "오름차순", None
+        if rank[2]:
+            direction, limit = parse_current_table_rank_request(f"{rank[2]} {rank[3]}")
+            if not direction or str(limit) != rank[3]:
+                return None
+            ascending = direction == "asc"
+        return dict(sort=field, limit=limit, ascending=ascending)
     try:
         residual, view = parse_display(raw)
     except ValueError:
@@ -130,13 +153,13 @@ def snapshot_request(text, frame, params, *, dimension="거래처별", staff_cat
         return {"dimension": dimension, **view}
     from datetime import datetime
     phrase = normalize_result_request(text)
+    # The effective frame already embodies the previous filters. Only compile new predicates.
     plan = parse_balance(phrase, "sales_balance", today=datetime.strptime(params["date_to"], "%Y%m%d").date(),
-                         previous=params)
+                         previous={**params, "filters": {}})
     if any(plan["params"].get(key) != params.get(key) for key in ("date_from", "date_to")):
         raise ValueError("현재표에서는 조회기간을 변경할 수 없습니다.")
     conditions = []
-    columns = {"vendor_kind": "거래처종류명", "vendor_group": "거래처그룹명",
-               "staff": "담당자명", "vendor_cd": "거래처코드"}
+    columns = {"vendor_kind": "거래처종류명", "vendor_group": "거래처그룹명", "staff": "담당자명"}
     for key, names in plan["lookups"].items():
         if key == "entity":
             matches = [c for c in ("거래처종류명", "거래처그룹명", "거래처명", "담당자명")
@@ -167,13 +190,29 @@ def snapshot_request(text, frame, params, *, dimension="거래처별", staff_cat
                 raise ValueError("해당 담당자는 최초 조회 원본에 있지만 현재 유효 거래처 범위에는 없습니다.")
             conditions.append((column, matches))
         else:
-            conditions.append((column, names))
-    if "staff_codes" in plan["params"]["filters"] and re.search(r"담당자코드", phrase):
-        codes = plan["params"]["filters"]["staff_codes"]
-        conditions.append(("담당자코드", [codes] if isinstance(codes, str) else codes))
+            conditions.append((column, _matching_names(frame[column].dropna(), names)))
+    for key, value in plan["params"]["filters"].items():
+        column = {"staff_codes": "담당자코드", "vendor_cd": "거래처코드", "vendor_codes": "거래처코드",
+                  "vendor_name": "거래처명", "vendor_names": "거래처명",
+                  "vendor_kind": "거래처종류코드", "vendor_group": "거래처그룹코드"}.get(key)
+        if column not in frame:
+            raise ValueError("현재표에 해당 조건의 원본 열이 없습니다.")
+        values = [value] if isinstance(value, str) else value
+        if column == "거래처명":
+            values = _matching_names(frame[column].dropna(), values)
+        conditions.append((column, values))
     if not conditions:
         raise ValueError("현재표의 집계 또는 필터 조건을 확인해 주세요.")
     return dict({"dimension": dimension}, **plan["display"], source_filters=conditions)
+
+
+def _matching_names(catalog, terms):
+    known = set(catalog) - {"", "명칭 미확인", None}
+    return sorted(name for name in known if any(term and term.casefold() in name.casefold() for term in terms))
+
+
+_CODE_LIST = r"[A-Za-z0-9]+(?:(?:\s*[,+]\s*|\s+)[A-Za-z0-9]+)*"
+_NAME_LIST = r"[^\s,]+?(?:(?:\s*,\s*|\s+\+\s+)[^\s,]+?)*"
 
 
 def parse_balance(text, table, *, today, previous=None):
@@ -187,9 +226,24 @@ def parse_balance(text, table, *, today, previous=None):
                  r"\1월 \2일부터 \1월 \3일", raw)
     base = dict(previous or {})
     filters = dict(base.get("filters") or {})
-    raw = re.sub(r"(?:다시\s*)?(?:조회|검색)?(?:해\s*줘|해\s*주세요|보여\s*줘|알려\s*줘|바꿔\s*줘)|얼마나\s*돼|조회$", " ", raw)
+    raw = re.sub(r"(?:다시\s*)?(?:조회|검색)?(?:해\s*줘|해\s*주세요|보여\s*줘|알려\s*줘|바꿔\s*줘)|얼마나\s*돼|(?<!\S)조회$", " ", raw)
+    raw = re.sub(r"(?<!\w)매[입출]\s*(?:거래)?처\s*(코드|명)(?=\s|[:=]|$)", r"거래처\1", raw)
+    raw = re.sub(rf"(?<!\w){label}\s*거래처(?=\s|잔고|$)", label + "처", raw)
+    literals = {}
+
+    def protect_name(match):
+        token = f"\x00{match.start()}\x00"
+        literals[token] = match[1].strip()
+        return "거래처명 " + token
+
+    raw = re.sub(r'거래처명\s*[:=]?\s*"([^"]+)"', protect_name, raw)
+    # Consume command tails next to the action, not inside an entity value.
+    raw = re.sub(r"(잔고(?:\s*내역서|\s*내역|\s*현황)?)(?:\s*(?:조회|현황|보고서))+(?=\s|$)", r"\1 ", raw)
     _validate_action_syntax(raw, TITLES[table])
     raw, view = parse_display(raw, base.pop("display", None))
+    # Consume monetary predicates first: a five-digit threshold is not a vendor.
+    raw = re.sub(r"(?<!\w)(?:매[입출]처|거래처)\s+(?=[A-Za-z0-9]*\d[A-Za-z0-9]*(?:\s|[,+]|$))"
+                 r"(?=[A-Za-z0-9]{5}(?:\s|[,+]|$))", "거래처코드 ", raw)
     for key, value in balance.CLASS_LABELS.items():
         if value in ("매출", "매입", "기타"):
             continue
@@ -229,48 +283,74 @@ def parse_balance(text, table, *, today, previous=None):
     raw = re.sub(r"((?:[가-힣]+(?:과|와)\s+)+[가-힣]+)의\s*거래처", r"\1 담당", raw)
     raw = re.sub(r"(?:^|\s)(?:로|으로|만|합계|집계|거래처)(?=\s|$)", " ", raw).strip()
     lookups = {}
+    explicit_codes = set()
+    for label_text, field in (("거래처그룹", "vendor_group"), ("거래처종류", "vendor_kind")):
+        match = re.search(rf"{label_text}\s*코드\s*[:=]?\s*({_CODE_LIST})(?=\s|$)", raw)
+        if match:
+            filters[field] = split_filter_values(match[1], codes=True)
+            explicit_codes.add(field)
+            raw = (raw[:match.start()] + " " + raw[match.end():]).strip()
     for key, pattern in (
         ("clear_staff", r"(?:모든\s*담당자|담당자\s*조건(?:은)?\s*없애줘)"),
         ("clear_kind", r"(?:전체\s*거래처종류|거래처종류도?\s*전체)(?:로)?"),
         ("clear_vendor_name", r"거래처명\s*조건(?:은)?\s*없애줘"),
         ("append_staff", r"(\S+)도\s*포함(?:해줘)?"),
         ("unassigned", r"담당자(?:가)?\s*(?:등록되지\s*않은|미등록)"),
-        ("staff_codes", r"담당자코드\s*([A-Za-z0-9]+)"),
+        ("staff_codes", rf"담당자(?:\s*코드\s*|\s+(?=\d))({_CODE_LIST})(?=\s|$)"),
         ("staff", r"([가-힣]+(?:과|와)\s+[가-힣]+)(?:의\s*거래처|\s*담당)"),
-        ("staff", r"(?:현재\s*)?담당자(?:는|명)?\s+([가-힣A-Za-z]+?)(?:으로|로)?(?=\s|$)"),
+        ("staff", r"(?:현재\s*)?담당자(?:는|명)?\s+([가-힣A-Za-z]+?(?:(?:\s*,\s*|\s+\+\s+)[가-힣A-Za-z]+)*)(?:으로|로)?(?=\s|$)"),
         ("staff", r"([가-힣A-Za-z]+)\s+담당(?=\s|$)"),
-        ("vendor_cd", r"거래처코드\s*([A-Za-z0-9]+)"),
+        ("vendor_cd", rf"거래처\s*코드\s*[:=]?\s*({_CODE_LIST})(?=\s|$)"),
         ("vendor_name", r"거래처명에\s+(\S+?)(?:이|가)?\s*들어가는"),
-        ("vendor_name", r"거래처명\s+(\S+)"),
-        ("vendor_group", r"거래처그룹(?:이|은)?\s+((?:\S+?(?:과|와)\s+)*\S+?)(?:인)?(?=\s|$)"),
-        ("vendor_kind", r"거래처종류(?:가|는)?\s+((?:\S+?(?:과|와)\s+)*\S+?)(?:인)?(?=\s|$)"),
+        ("vendor_name", rf"거래처명(?:\s*[:=]\s*|\s+)({_NAME_LIST})(?=\s|$)"),
+        ("vendor_group", rf"거래처그룹명?(?:이|은)?\s+((?:\S+?(?:과|와)\s+)*{_NAME_LIST})(?:인)?(?=\s|$)"),
+        ("vendor_kind", rf"거래처종류명?(?:가|는)?\s+((?:\S+?(?:과|와)\s+)*{_NAME_LIST})(?:인)?(?=\s|$)"),
     ):
         m = re.search(pattern, raw)
         if not m:
             continue
         raw = (raw[:m.start()] + " " + raw[m.end():]).strip()
         if key in ("clear_staff", "staff", "staff_codes", "unassigned"):
+            if key == "unassigned" and "staff_codes" in explicit_codes:
+                raise ValueError("담당자 미등록과 코드를 동시에 지정할 수 없습니다.")
             for old in ("staff_name", "staff_codes", "unassigned"):
+                if key == "staff" and old in explicit_codes:
+                    continue
                 filters.pop(old, None)
+            if key == "staff_codes":
+                explicit_codes.add(key)
         if key == "clear_kind":
             filters.pop("vendor_kind", None)
         elif key == "clear_vendor_name":
             filters.pop("vendor_name", None)
             filters.pop("vendor_names", None)
         elif key in ("staff", "append_staff", "vendor_group", "vendor_kind"):
-            lookups[key] = re.split(r"(?:과|와)\s+", m[1].removesuffix("만"))
+            if key in ("vendor_group", "vendor_kind") and key not in explicit_codes:
+                filters.pop(key, None)
+            lookups.setdefault(key, []).extend(v for term in re.split(r"(?:과|와)\s+", m[1].removesuffix("만"))
+                                              for v in split_filter_values(term))
         elif key == "unassigned":
             filters[key] = True
         elif not key.startswith("clear_"):
-            if key in ("vendor_name", "vendor_cd"):
-                for old in ("vendor_name", "vendor_names", "vendor_cd", "vendor_codes"):
+            if key in ("vendor_name", "vendor_cd", "staff_codes"):
+                plural = {"vendor_name": "vendor_names", "vendor_cd": "vendor_codes", "staff_codes": "staff_codes"}[key]
+                for old in (key, plural):
                     filters.pop(old, None)
-            filters[key] = m[1]
+                parts = split_filter_values(m[1], codes=key != "vendor_name", literals=literals)
+                if key == "vendor_cd" and any(not re.fullmatch(r"[A-Za-z0-9]{5}", part) for part in parts):
+                    raise ValueError("거래처코드는 선행 0을 포함한 5자리로 지정해 주세요.")
+                filters[key if len(parts) == 1 else plural] = parts[0] if len(parts) == 1 else parts
     raw = raw.strip()
     if raw and raw not in ("로", "으로", "만"):
-        names = re.split(r"(?:과|와)\s+", raw.removesuffix("만").strip())
+        names = [v for term in re.split(r"(?:과|와)\s+", raw.removesuffix("만").strip())
+                 for v in split_filter_values(term)]
+        if re.search(r"거래처(?:그룹|종류)?\s*코드|담당자\s*코드", raw) or any(n.isdigit() for n in names):
+            raise ValueError("거래처·담당자 코드를 확인해 주세요.")
         if any(not re.fullmatch(r"[가-힣A-Za-z0-9·()]+", n) for n in names) or re.search(r"기간|개월|조건|이상|이하|제외|부터|잔액|전체|합계|미만|초과", raw):
             raise ValueError("해석하지 못한 잔고 조회조건이 있습니다.")
+        if "vendor_name" in filters or "vendor_names" in filters:
+            if not previous:
+                raise ValueError("거래처명을 하나의 명칭 조건으로 지정해 주세요.")
         lookups["entity"] = names
     base.setdefault("date_from", today.replace(day=1).strftime("%Y%m%d"))
     base.setdefault("date_to", today.strftime("%Y%m%d"))
@@ -285,22 +365,41 @@ def resolve_entities(plan, side, scope):
     for key, names in plan.get("lookups", {}).items():
         options = (balance.current_vendor_staff_options(side, expected_scope=scope) if key in ("staff","append_staff") else
                    balance_code_options("0019" if key == "vendor_group" else "0009", scope))
+        if key in ("staff", "append_staff", "vendor_group", "vendor_kind"):
+            # A report can include all matching codes, even for homonyms.
+            known = set(options.values())
+            selected = set()
+            for part in names:
+                found = _matching_names(known, [part])
+                if not found:
+                    if key in ("vendor_group", "vendor_kind"):
+                        raise ValueError("거래처그룹·종류 명칭을 확인해 주세요.")
+                    raise ValueError("담당자명과 일치하는 후보가 없습니다. 담당자코드를 확인해 주세요.")
+                selected.update(found)
+            names = sorted(selected)
         matches = [code for code, name in options.items() if name in names]
         if key == "entity" and not matches:
-            for old in ("vendor_name", "vendor_names", "vendor_cd", "vendor_codes"):
+            for old in ("vendor_name", "vendor_names"):
                 filters.pop(old, None)
             if len(names) == 1:
                 filters["vendor_name"] = names[0]
             else:
                 filters["vendor_names"] = names
-        elif any(list(options.values()).count(n) != 1 for n in names):
+        elif key == "entity" and any(list(options.values()).count(n) != 1 for n in names):
             raise ValueError("명칭이 없거나 중복됩니다. 코드를 지정해 주세요.")
         elif key == "append_staff":
             filters.pop("unassigned", None)
             existing = filters.get("staff_codes", ())
             filters["staff_codes"] = list(dict.fromkeys([*([existing] if isinstance(existing, str) else existing), *matches]))
         else:
-            filters[{"staff": "staff_codes", "entity": "vendor_kind"}.get(key, key)] = matches
+            field = {"staff": "staff_codes", "entity": "vendor_kind"}.get(key, key)
+            existing = filters.get(field)
+            if existing:
+                allowed = {existing} if isinstance(existing, str) else set(existing)
+                matches = [code for code in matches if code in allowed]
+                if not matches:
+                    raise ValueError("명칭과 코드에 동시에 일치하는 후보가 없습니다.")
+            filters[field] = matches
 
 
 def project(side, frame, params, view, scope, room):
@@ -326,7 +425,8 @@ def project(side, frame, params, view, scope, room):
         col = view["sort"]
         if col not in result["df"]:
             raise ValueError("정렬할 금액을 확인해 주세요.")
-        full = result["df"].dropna(subset=[col]).sort_values(col, ascending=False, kind="stable")
+        full = result["df"].dropna(subset=[col]).sort_values(
+            col, ascending=view.get("ascending", False), kind="stable")
         if view.get("limit") is not None:
             full = full.head(view["limit"])
         dim = view.get("dimension", "거래처별")
@@ -347,7 +447,8 @@ def project(side, frame, params, view, scope, room):
     conditions = [f"{field} {ops[op]} {bound:,}원" for field, op, bound in view.get("where", ())]
     conditions.extend(f"{column}: {', '.join(values)}" for column, values in view.get("source_filters", ()))
     if view.get("sort"):
-        conditions.append(f"{view['sort']} 내림차순" + (f" 상위 {view['limit']}개" if view.get("limit") else ""))
+        direction, rank = ("오름차순", "하위") if view.get("ascending") else ("내림차순", "상위")
+        conditions.append(f"{view['sort']} {direction}" + (f" {rank} {view['limit']}개" if view.get("limit") else ""))
     if conditions:
         summary = result["meta"]["query_summary"] + " · " + ", ".join(conditions)
         result["meta"].update(query_summary=summary, summary_md=summary)

@@ -481,7 +481,7 @@ def _get_snapshot_product_information_result(
     for key, label in (
         ("physic_cd", "제품코드"),
         ("physic_nm", "제품명"), ("product_keyword", "키워드"),
-        ("insu_cd", "보험코드"), ("maker_nm", "제약사"), ("order_nm", "발주처"), ("barcode", "바코드"),
+        ("insu_cd", "보험코드"), ("maker_cd", "제약사코드"), ("maker_nm", "제약사"), ("order_nm", "발주처"), ("barcode", "바코드"),
         ("maker_manager_nm", "제약사 담당자"),
         ("order_vendor_manager_nm", "발주처 담당자"),
         ("product_group_nm", "제품그룹"), ("product_di_nm", "구분"),
@@ -599,7 +599,7 @@ def get_snapshot_product_information_result(
     meta["performance_ms"] = performance_ms
     query = payload.get("params") or {}
     filters = {key: str(query[key])[:120] for key in (
-        "physic_cd", "physic_nm", "product_keyword", "insu_cd", "barcode", "maker_nm", "order_nm",
+        "physic_cd", "physic_nm", "product_keyword", "insu_cd", "barcode", "maker_cd", "maker_nm", "order_nm",
         "maker_manager_nm", "order_vendor_manager_nm", "frequency_grade", "profit_grade",
         "contribution_grade", "lifecycle_status", "product_group_nm", "product_di_nm", "product_class_nm",
     ) if query.get(key)}

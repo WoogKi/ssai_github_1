@@ -2305,8 +2305,9 @@ def render_customer_sales_forecast_analysis() -> Dict[str, Any]:
             summary_type="customer_forecast",
             group_type="customer",
         )
-    except Exception as e:
+    except Exception:
         log.exception("[analytics.views] customer sales forecast failed")
+        message = "매출처별 매출 예상 처리 중 오류가 발생했습니다. 조회조건과 실행 기록을 확인해 주세요."
         return {
             "final": True,
             "type": "text",
@@ -2314,9 +2315,10 @@ def render_customer_sales_forecast_analysis() -> Dict[str, Any]:
             "action": "매출처별 매출 예상",
             "params": _build_sales_trend_display_params(params, {}),
             "params_raw": params,
-            "data": str(e),
-            "message": str(e),
+            "data": message,
+            "message": message,
             "meta": {
+                "result_status": "query_error",
                 "row_count": 0,
                 "row_count_total": 0,
                 "analytics": True,

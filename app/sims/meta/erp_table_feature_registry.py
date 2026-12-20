@@ -85,7 +85,8 @@ RDDBC070 = ErpTableFeatureSpec(
         ),
         ErpFilterSpec("insu_cd", "보험코드", "Rd04_Insu_Cd", "code", ("보험코드",)),
         ErpFilterSpec("barcode", "바코드", "Rd04_Bar_Code1..5", "code", ("바코드",)),
-        ErpFilterSpec("maker_nm", "제약사명", "Rd03_Ven_Nm", "text", ("제약사", "제조사")),
+        ErpFilterSpec("maker_cd", "제약사코드", "Rd04_Ven_Cd", "code", ("제조사코드",)),
+        ErpFilterSpec("maker_nm", "제약사명", "Rd03_Ven_Nm", "text", ("제약사", "제조사", "제조사명")),
         ErpFilterSpec("product_group_nm", "제품그룹명", "Rd01_Hnm", "text", ("제품그룹",)),
         ErpFilterSpec("product_di_nm", "제품구분명", "Rd01_Hnm", "text", ("제품구분", "구분명")),
         ErpFilterSpec(
@@ -161,7 +162,8 @@ RDDBC230 = ErpTableFeatureSpec(
         ErpFilterSpec("product_keyword", "제품 키워드", "Rd04_Physic_Nm/Rd04_Physic_Cd/Rd04_Insu_Cd", "text", ("제품키워드", "품목키워드", "키워드")),
         ErpFilterSpec("insu_cd", "보험코드", "Rd04_Insu_Cd", "code", ("보험코드",)),
         ErpFilterSpec("barcode", "바코드", "Rd04_Bar_Code1..5", "code", ("바코드",)),
-        ErpFilterSpec("maker_nm", "제약사명", "Rd03_Ven_Nm", "text", ("제약사", "제조사")),
+        ErpFilterSpec("maker_cd", "제약사코드", "Rd04_Ven_Cd", "code", ("제조사코드",)),
+        ErpFilterSpec("maker_nm", "제약사명", "Rd03_Ven_Nm", "text", ("제약사", "제조사", "제조사명")),
         ErpFilterSpec("product_group_nm", "제품그룹명", "Rd01_Hnm", "text", ("제품그룹",)),
         ErpFilterSpec("product_di_nm", "제품구분명", "Rd01_Hnm", "text", ("제품구분", "구분명")),
         ErpFilterSpec(
@@ -228,7 +230,8 @@ RDDBC170_RDDBC180 = ErpTableFeatureSpec(
         ErpFilterSpec("product_keyword", "제품 키워드", "Rd04_Physic_Nm/Rd04_Physic_Cd/Rd04_Insu_Cd", "text", ("제품키워드", "품목키워드", "키워드")),
         ErpFilterSpec("insu_cd", "보험코드", "Rd04_Insu_Cd", "code", ("보험코드",)),
         ErpFilterSpec("barcode", "바코드", "Rd04_Bar_Code1..5", "code", ("바코드",)),
-        ErpFilterSpec("maker_nm", "제약사명", "Rd03_Ven_Nm", "text", ("제약사", "제조사")),
+        ErpFilterSpec("maker_cd", "제약사코드", "Rd04_Ven_Cd", "code", ("제조사코드",)),
+        ErpFilterSpec("maker_nm", "제약사명", "Rd03_Ven_Nm", "text", ("제약사", "제조사", "제조사명")),
         ErpFilterSpec("product_group_nm", "제품그룹명", "Rd01_Hnm", "text", ("제품그룹",)),
         ErpFilterSpec("product_di_nm", "제품구분명", "Rd01_Hnm", "text", ("제품구분", "구분명")),
         ErpFilterSpec("product_di_semantic_group", "상위 제품구분", "Rd04_Physic_Di", "semantic_group", ("보험약", "보험제품", "비보험약", "비보험제품")),
@@ -285,7 +288,6 @@ ORDER_CALCULATION = ErpTableFeatureSpec(
     category="발주 계산", required_permission="IO_READ",
     primary_key=("company_id", "order_date", "order_vendor_cd", "physic_cd"),
     filters=RDDBC170_RDDBC180.filters + (
-        ErpFilterSpec('maker_cd', '제약사코드', 'Rd04_Ven_Cd', 'code', ('제조사코드',)),
         ErpFilterSpec('frequency_grade', '출고빈도등급', 'approved snapshot', 'code', ('물류등급',)),
         ErpFilterSpec('profit_grade', '품목손익등급', 'approved snapshot', 'code', ('손익등급',)),
         ErpFilterSpec('contribution_grade', '품목기여등급', 'approved snapshot', 'code', ('기여등급',)),
@@ -401,7 +403,32 @@ def _turnover_features():
         )
 
 
-ERP_TABLE_FEATURES: tuple[ErpTableFeatureSpec, ...] = (RDDBC070, RDDBC230, RDDBC170_RDDBC180, ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION) + _payment_features() + tuple(_ledger_features()) + tuple(_balance_features()) + tuple(_turnover_features())
+ORDER_INBOUND_COMPARISON = ErpTableFeatureSpec(
+    table_key="order_inbound_comparison", source_table="dbo.Rddbc180", category="발주",
+    required_permission="IO_READ", primary_key=("원천", "거래일", "거래처", "순번", "상세순번"),
+    filters=(
+        ErpFilterSpec("date_from", "시작일자", "Rd18_Or_YyMmDd / Rd11_In_YyMmDd", "date"),
+        ErpFilterSpec("date_to", "종료일자", "Rd18_Or_YyMmDd / Rd11_In_YyMmDd", "date"),
+        ErpFilterSpec("mode", "조회구분", "projection", "choice"),
+        ErpFilterSpec("manufacturer_codes", "제약사", "Rd04_Ven_Cd", "codes"),
+        ErpFilterSpec("order_vendor_codes", "기본 발주처", "Rd04_Orven_Cd", "codes"),
+        ErpFilterSpec("physic_nm", "제품명", "Rd04_Physic_Nm", "text"),
+        ErpFilterSpec("exact_product_codes", "제품코드", "Rd04_Physic_Cd", "codes"),
+        ErpFilterSpec("groups", "제품그룹", "Rd04_Physic_Group", "codes"),
+        ErpFilterSpec("divisions", "제품구분", "Rd04_Physic_Di", "codes"),
+        ErpFilterSpec("classes", "제품분류", "Rd04_Physic_Gu", "codes"),
+    ),
+    actions=(ErpTableActionSpec(
+        action="발주·입고 비교", aliases=("발주입고 비교", "발주 입고 비교", "발주 대비 입고 DC율 비교"), mode="comparison",
+        service_function="app.services.order_inbound_comparison.get_result",
+        export_function="app.services.order_inbound_comparison.get_export_df",
+        view_function="app.sims.views.order_inbound_comparison.view_order_inbound_comparison",
+        payload_key="__order_inbound_comparison_last_payload",
+    ),), menu_business_group="재고관리", menu_target="발주", scope_bound=True,
+    nlq_enabled=True, result_analysis_enabled=True, source_limit_env="SIMS_EXPORT_MAX_ROWS",
+)
+
+ERP_TABLE_FEATURES: tuple[ErpTableFeatureSpec, ...] = (RDDBC070, RDDBC230, RDDBC170_RDDBC180, ORDER_CALCULATION, HOSPITAL_ORDER_CALCULATION, ORDER_INBOUND_COMPARISON) + _payment_features() + tuple(_ledger_features()) + tuple(_balance_features()) + tuple(_turnover_features())
 
 
 def iter_action_specs(*, nlq_only=False) -> tuple[tuple[ErpTableFeatureSpec, ErpTableActionSpec], ...]:
@@ -466,6 +493,10 @@ def match_action_in_text(text: Any) -> tuple[ErpTableFeatureSpec, ErpTableAction
             label_compact = re.sub(r"\s+", "", label)
             if label_compact == "발주":
                 matched = re.search(r"(?<![0-9A-Za-z가-힣])발주(?=$|\s|[?!.])", normalized)
+            elif label_compact.startswith("미입고"):
+                # Never borrow the final syllable of an entity to form a negative action.
+                suffix = r"\s*".join(map(re.escape, label.removeprefix("미입고").split()))
+                matched = re.search(r"(?<![0-9A-Za-z가-힣])미입고\s*" + suffix, normalized)
             else:
                 matched = label_compact and label_compact in compact
             if matched:
