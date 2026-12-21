@@ -9,6 +9,7 @@ from time import monotonic, sleep
 
 from app.services import llm_health
 from app.ui.chat_middleware import _sims_bounded_source_limit_hit
+from . import analysis_validation as validation
 from .analysis_tools import TOOLS, TableTools
 
 _LOG = logging.getLogger("ssai")
@@ -81,7 +82,10 @@ def _read_calls(message, seen):
 
 
 class _Request:
-    def __init__(self, client, model, limits):
+    def __init__(self, client, model, limits, verify):
+        self.verify = verify
+        self.links = []
+        self.feedback = []
         self.client, self.model, self.limits = client, model, limits
         self.started = monotonic()
         self.deadline = self.started + limits.seconds
@@ -89,18 +93,22 @@ class _Request:
         self.events = []
         self.stats = dict(requests=0, calls=0, retries=0, rejected=0, reused=0, tokens=0,
                           request_bytes=0, model_seconds=0.0, tool_seconds=0.0)
+        if verify:
+            self.stats.update(validation_seconds=0.0, reviews=0, repairs=0)
 
     def check(self):
         self.table._check()
         if monotonic() >= self.deadline:
             raise _Stop("limit", "deadline")
 
-    def predict(self, messages):
+    def predict(self, messages, *, review=False):
         # describe() already fitted the table metadata. Budget the *entire* native
         # exchange conservatively in UTF-8 bytes, plus template and answer reserves.
         limits = self.limits
         payload = dict(model=self.model, messages=messages, tools=list(TOOLS), tool_choice="auto",
                        max_tokens=limits.output, temperature=0.2, stream=False)
+        if review:
+            payload["tool_choice"] = "none"
         size = len(_json(payload).encode())
         if size + 64 * (len(messages) + len(TOOLS)) + limits.output > limits.context:
             raise _Stop("limit", "context")
@@ -161,6 +169,56 @@ class _Request:
                 "leader_share": "Use descending rank_id and its identical additive metric with a complete positive total.",
             }[name]}
 
+    def inspect(self, messages, description, answer, *, subset=False):
+        started = monotonic()
+        issues, links = validation.validate_draft(self.table, description, answer)
+        self.stats["validation_seconds"] += monotonic() - started
+        if not self.table._facts and issues and ("행수" in description["question"] or any(
+                v["role"] in ("amount", "quantity", "code") for v in description["columns"].values())):
+            issues = ["계산값은 Python에 있습니다. 답안 대신 먼저 aggregate 도구를 호출하세요. metrics는 표의 허용 목록에서 고르세요.", *issues[:2]]
+        deterministic = bool(issues)
+        if not issues:
+            # Never let a semantic opinion override deterministic discrepancies.
+            review = [dict(role="system", content=validation.REVIEW), messages[1]]
+            review.extend(m for m in messages[2:] if m.get("tool_calls") or m["role"] == "tool")
+            review.append(dict(role="user", content=_json({"draft": answer})))
+            self.stats["reviews"] += 1
+            message, data = self.predict(review, review=True)
+            verdict = data["content"].strip()
+            if data["finish_reason"] != "stop" or message.tool_calls or not verdict:
+                raise _Stop("validation_failed", "invalid_review")
+            if verdict == "OK":
+                self.links = links
+                return answer
+            if not verdict.startswith("수정:"):
+                raise _Stop("validation_failed", "unclear_review")
+            issues = [verdict[:500]]
+        _LOG.info("[analysis.engine] validation rejected issues=%d", len(issues))
+        repeated = issues in self.feedback
+        self.feedback.append(issues)
+        if subset:
+            raise _Stop("validation_failed", "subset_rejected")
+        if repeated or self.stats["repairs"] >= 2:
+            # Rescue only intact, independently grounded lines. Never slice a table,
+            # reconstruct missing context or overrule a failed semantic review.
+            lines = [line for line in answer.splitlines() if line.strip()]
+            if deterministic and 1 < len(lines) <= 20 and "|" not in answer:
+                keep = []
+                for line in lines:
+                    errors, evidence = validation.validate_draft(self.table, dict(description, question="요약"), line)
+                    if (not errors and evidence) or validation.is_recommendation(line):
+                        keep.append(line)
+                if (keep and len(keep) < len(lines)
+                        and validation.limitation(answer) == validation.limitation("\n".join(keep))):
+                    return self.inspect(messages, description, "\n".join(keep), subset=True)
+            raise _Stop("validation_failed", "repeated_validation" if repeated else "repair_limit")
+        self.stats["repairs"] += 1
+        if self.table._facts:
+            messages.append(dict(role="assistant", content=answer))
+        messages.append(dict(role="user", content=_json(dict(
+            validation=issues, instruction="검토 의견은 오류 후보입니다. 원 질문과 근거를 우선하세요. 정확한 수치와 해석·조언은 보존하고 부족한 근거만 추가 계산한 뒤 오류를 고쳐 전체 답변을 다시 제시하세요."))))
+        return False
+
     def run(self, item, meta, question):
         # Bounded describes the producer's policy, not necessarily a truncated result.
         bounded = meta.get("full_source_bounded") or meta.get("full_source_limit_hit")
@@ -177,7 +235,8 @@ class _Request:
         except ValueError:
             raise _Stop("limit", "metadata_budget") from None
         _LOG.info("[analysis.engine] start rows=%d columns=%d", description["rows"], len(description["columns"]))
-        messages = [dict(role="system", content=_SYSTEM), dict(role="user", content=_json(description))]
+        instructions = _SYSTEM + (validation.GUIDANCE if self.verify else "")
+        messages = [dict(role="system", content=instructions), dict(role="user", content=_json(description))]
         seen, errors = set(), set()
         idle = 0
         reminded = False
@@ -191,6 +250,15 @@ class _Request:
                 if (finish != "stop" or not isinstance(message.content, str) or not answer
                         or re.fullmatch(r".{0,60}(?:분석 중|확인 중|기다려 주세요|시작하겠습니다|분석하겠습니다|확인하겠습니다)[. …!]*", answer)):
                     raise _Stop("model_error", "incomplete_answer")
+                if self.verify:
+                    checked = self.inspect(messages, description, answer)
+                    if not checked:
+                        continue
+                    if checked != answer and not pending_error:
+                        return "partial", "unverified_supplement", validation.public_answer(checked)
+                    answer = validation.public_answer(checked)
+                    if reason := validation.limitation(answer):
+                        return "insufficient", reason, answer
                 if answer.startswith("자료 부족"):
                     return "insufficient", "missing_basis", answer
                 if not self.table._facts and not pending_error and not reminded:
@@ -242,9 +310,9 @@ class _Request:
                 raise _Stop("limit", "no_progress")
 
 
-def analyze(item, meta, question, *, client, model, limits=Limits()):
+def analyze(item, meta, question, *, client, model, limits=Limits(), verify=False):
     """One independent analysis. Caller supplies the configured OpenAI-compatible client."""
-    request = _Request(client, model, limits)
+    request = _Request(client, model, limits, verify)
     answer = ""
     try:
         status, reason, answer = request.run(item, meta, question)
@@ -270,5 +338,8 @@ def analyze(item, meta, question, *, client, model, limits=Limits()):
     _LOG.info("[analysis.engine] status=%s cause=%s requests=%d tools=%d receipts=%d elapsed_ms=%.1f",
               status, cause, request.stats["requests"], request.stats["calls"], len(evidence),
               request.stats["seconds"]*1000)
-    return dict(status=status, cause=cause, reason=reason, answer=answer, evidence=evidence,
-                events=request.events, stats=request.stats)
+    result = dict(status=status, cause=cause, reason=reason, answer=answer, evidence=evidence,
+                  events=request.events, stats=request.stats)
+    if verify and status != "access_lost":
+        result.update(links=request.links if answer else [], feedback=request.feedback)
+    return result

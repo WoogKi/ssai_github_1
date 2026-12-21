@@ -8,7 +8,8 @@
 
 ## 현재 공식 문서
 
-- **최신 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제4판 (2026-12-21)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261221_v4.md) (60차 공통 분석 합의·9단계 계획, §8.10 참조)
+- **최신 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제5판 (2026-12-21)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261221_v5.md) (63차 공통 분석 검증 및 9단계 진행 상태, §8.11)
+- **이전 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제4판 (2026-12-21)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261221_v4.md) (60차 공통 분석 합의·9단계 계획, §8.10 참조)
 - **이전 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제3판 (2026-12-20)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261220_v3.md) (56차 배포 기준, 이후 일정은 계획)
 - Knowledge 권한: [읽기·관리·회사격리·소스 최신성 계약](02_design/KNOWLEDGE_ACCESS_POLICY_CONTRACT.md)
 - 마스터·재고정보 사용자 안내: [일반 업무 설명](03_runbook/SIMS_AI_MASTER_INVENTORY_USER_GUIDE.md)
