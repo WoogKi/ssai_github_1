@@ -5784,6 +5784,39 @@ def _render_dashboard_cycle_compact(facts: dict[str, Any], *, side: str) -> None
         st.progress(ratio / 100.0, text=f"최근 거래 이후 경과 {ratio:.0f}%")
 
 
+DASHBOARD_ANALYSIS_AREAS = {
+    "sales": "매출 실적 및 월말 예상",
+    "stock": "재고 상태 및 월간 소진",
+    "grades": "출고빈도·품목손익·품목기여",
+    "risk": "수요급증 및 재고위험",
+    "inbound": "입고예정 및 재고부족",
+    "detail": "통합 재고 상세표",
+}
+
+
+def _dashboard_analysis_button(cache, render_mode, area):
+    proof = cache.get("_analysis_binding")
+    if render_mode != "primary" or not proof:
+        return
+    from app.ui.chat_middleware import _render_sims_llm_analysis_fragment
+
+    event = cache.get("dashboard_event_id")
+    if not (event and event == proof["event"]
+            and cache is st.session_state.get("__dashboard_lite_result")
+            and callable(st.session_state.get("__sims_llm_analysis_runner"))):
+        return
+    action = proof["action"]
+    key = f"dashboard:{event}" + (f":{area}" if area else "")
+    if not area:
+        st.caption("일일점검 전체 종합 분석")
+    _render_sims_llm_analysis_fragment(
+        key, "조회자료 분석", table_key=key, clicked_action=action, clicked_message_id=event,
+        analysis_ctx=dict(kind="SIMS_ANALYSIS_CONTEXT_V1", action=action, table_key=key),
+        context_source="dashboard_lite",
+        button_label=f"LLM 분석 · {DASHBOARD_ANALYSIS_AREAS[area]}" if area else "LLM 분석",
+    )
+
+
 def _render_dashboard_facts_v2(facts: dict[str, Any], cache: dict[str, Any], *, render_mode: str) -> None:
     """Preview-only layout that reuses already-built Dashboard facts and charts."""
     inventory = facts.get("inventory") or {}
@@ -5830,6 +5863,7 @@ def _render_dashboard_facts_v2(facts: dict[str, Any], cache: dict[str, Any], *, 
         with sales_chart_col:
             _render_sales_chart(facts)
         _render_sales_brief(facts)
+        _dashboard_analysis_button(cache, render_mode, "sales")
     with risk_tab:
         summary_col, chart_col = st.columns([35, 65])
         with summary_col:
@@ -5837,7 +5871,9 @@ def _render_dashboard_facts_v2(facts: dict[str, Any], cache: dict[str, Any], *, 
         with chart_col:
             _render_stock_chart(facts)
         _render_vendor_stock_risk(facts)
+        _dashboard_analysis_button(cache, render_mode, "inbound")
         _render_monthly_depletion_summary(facts)
+        _dashboard_analysis_button(cache, render_mode, "stock")
         if render_mode == "primary":
             st.button("위험 품목 보기", key=f"{_dashboard_analysis_detail_key(cache)}::open-risk", on_click=_set_dashboard_analysis_detail_context, args=(cache, "risk"))
     with followup_tab:
@@ -5846,12 +5882,15 @@ def _render_dashboard_facts_v2(facts: dict[str, Any], cache: dict[str, Any], *, 
             st.button("재고 후속관리 품목 보기", key=f"{_dashboard_analysis_detail_key(cache)}::open-followup", on_click=_set_dashboard_analysis_detail_context, args=(cache, "followup"))
     with demand_tab:
         _render_demand_surge_detail_summary(facts)
+        _dashboard_analysis_button(cache, render_mode, "risk")
         if render_mode == "primary":
             st.button("수요 변화 품목 보기", key=f"{_dashboard_analysis_detail_key(cache)}::open-demand", on_click=_set_dashboard_analysis_detail_context, args=(cache, "demand"))
     with detail_tab:
         with st.expander("상세 자료 및 다운로드", expanded=False):
             _render_dashboard_analysis_detail(facts, cache, render_mode=render_mode)
             _render_inventory_status_detail(facts, cache, render_mode=render_mode)
+            _dashboard_analysis_button(cache, render_mode, "grades")
+            _dashboard_analysis_button(cache, render_mode, "detail")
     for section, rows in (("risk", len(inventory.get("risk_targets") or [])), ("followup", len(inventory.get("readiness_rows") or [])), ("demand", len(_dashboard_analysis_rows(facts, "demand")))):
         log.info("[dashboard.layout_section] layout_mode=v2 section=%s compact_mode=%s rendered=True source_rows=%s result_rows=%s elapsed_ms=0", section, render_mode != "primary", rows, rows)
 
@@ -5886,6 +5925,7 @@ def _render_dashboard_facts(
             with st.container(key=f"dashboard_sales_chart_card__{render_namespace}"):
                 _render_sales_chart(facts)
         _render_sales_brief(facts)
+        _dashboard_analysis_button(cache, render_mode, "sales")
 
     with st.container(key=f"dashboard_inventory_summary__{render_namespace}"):
         inventory = facts.get("inventory") or {}
@@ -5936,6 +5976,7 @@ def _render_dashboard_facts(
 
         with st.container(key=f"dashboard_monthly_depletion__{render_namespace}"):
             _render_monthly_depletion_summary(facts)
+        _dashboard_analysis_button(cache, render_mode, "stock")
 
         st.caption("출고빈도·품목손익·품목기여등급: 회사 표준 재고범위 / 재고·입고예정·부족수량: 선택 재고위치")
         frequency_column, matrix_column = st.columns((1, 2), gap="medium", vertical_alignment="top")
@@ -5977,16 +6018,20 @@ def _render_dashboard_facts(
                         if top_reasons:
                             st.caption(" · ".join(f"{reason_labels.get(name, name)} {count:,}개" for name, count in top_reasons))
 
+        _dashboard_analysis_button(cache, render_mode, "grades")
         with st.container(key=f"dashboard_inventory_row__bottom__{render_namespace}"):
             bottom_left, bottom_right = st.columns(2, gap="medium", vertical_alignment="top")
             with bottom_left:
                 with st.container(key=f"dashboard_inventory_card__surge__{render_namespace}"):
                     _render_demand_surge_summary_card(facts, render_namespace=render_namespace)
+                _dashboard_analysis_button(cache, render_mode, "risk")
             with bottom_right:
                 with st.container(key=f"dashboard_inventory_card__vendor__{render_namespace}"):
                     _render_vendor_stock_risk_summary_card(facts, render_namespace=render_namespace)
+                _dashboard_analysis_button(cache, render_mode, "inbound")
 
         _render_inventory_status_detail(facts, cache or {}, render_mode=render_mode)
+        _dashboard_analysis_button(cache, render_mode, "detail")
 
 def _render_dashboard_result_in_primary_area(cache: dict[str, Any]) -> None:
     """Render the active result inline at its chat-history message position."""
@@ -6068,6 +6113,182 @@ def render_dashboard_lite_chat_item(cache: dict[str, Any], *, render_mode: str =
     _render_dashboard_layout_preview_toggle(cache, render_mode=render_mode)
     _render_dashboard_facts(dict(cache.get("facts") or {}), cache, render_mode="chat")
     return True
+
+
+def _analysis_source_digest(cache):
+    # Only the live result has these source rows. Do not persist a second copy.
+    facts = cache["facts"]
+    inventory = facts["inventory"]
+    digest = hashlib.sha256()
+    for source in (cache["_dashboard_request_guard"], cache["params"], cache["query_fingerprint"],
+                   facts["kind"], facts["period"], facts["filters"], facts["comparison_rules"],
+                   facts["sales"]["metrics"], facts["sales"]["chart_rows"],
+                   facts["sales"]["trend_counts"], facts["sales"]["trend_amounts"], facts["sales"]["trend_shares"],
+                   inventory["metrics"], inventory["inventory_status_summary"],
+                   inventory["inbound_summary"], inventory["vendor_stock_risk_summary"],
+                   inventory["monthly_depletion_summary"], inventory["stock_demand_surge_summary"],
+                   inventory["stock_risk_summary"], inventory["risk_detail_summary"], inventory["inventory_status_detail_rows"],
+                   inventory["risk_detail_rows"]):
+        digest.update(repr(source).encode("utf-8"))
+    return digest.digest()
+
+
+def dashboard_analysis_source(cache, room_id, event, action, *, area=""):
+    """Project the active query's facts and the last submitted detail, never the chat snapshot."""
+    from app.services.erp_table_query_service import query_scope
+    from app.services.dashboard_lite_facts import FACTS_KIND
+    from app.services.dashboard_request_coordinator import DASHBOARD_SESSION_TOKEN_KEY
+    from app.ui.sims_analysis_profiles import build_sims_analysis_profile
+
+    proof = cache.get("_analysis_binding")
+    if not proof or (area and area not in DASHBOARD_ANALYSIS_AREAS):
+        raise PermissionError
+    scope = dict(proof["scope"])
+    namespace = _dashboard_render_namespace(cache, render_mode="inventory-status-detail")
+    applied_key = f"__dashboard_lite_inventory_detail_applied::{namespace}"
+    applied = None if area == "sales" else st.session_state.get(applied_key)
+    filters = dict(applied) if applied is not None else None
+
+    def check():
+        if not (cache is st.session_state.get("__dashboard_lite_result")
+                and not cache.get("expired") and not cache["facts"].get("expired")
+                and not cache["facts"].get("truncated")
+                and proof is cache.get("_analysis_binding") and proof["cache_id"] == id(cache)
+                and event and event == proof["event"] == cache["dashboard_event_id"]
+                and action == proof["action"] and room_id == cache["room_id"]
+                and cache["company_id"] == str(scope["company_id"])
+                and cache["_dashboard_request_guard"]["session_token"] == st.session_state.get(DASHBOARD_SESSION_TOKEN_KEY)
+                and dashboard_request_publish_allowed(cache, current_room_id=room_id)
+                and (area == "sales" or st.session_state.get(applied_key) == filters)
+                and _analysis_source_digest(cache) == proof["digest"]):
+            raise PermissionError
+        query_scope(proof["permission"], expected=scope)
+
+    check()
+    facts = cache["facts"]
+    inv, sales = facts["inventory"], facts["sales"]
+    summary = inv["inventory_status_summary"]
+    depletion = inv["monthly_depletion_summary"]
+    total = summary["total_product_count"]
+    if (facts["kind"] != FACTS_KIND or not facts["period"].get("evaluation_month")
+            or not sales["metrics"] or not inv["metrics"]
+            or not isinstance(sales["chart_rows"], list)
+            or total != len(inv["inventory_status_detail_rows"])
+            or total != depletion["total_product_count"]
+            or sum(summary["status_counts"].values()) != total
+            or inv["risk_detail_summary"]["source_rows"] != len(inv["risk_detail_rows"])):
+        raise PermissionError
+    selected = facts["filters"]
+    conditions = {
+        "기간": facts["period"], "공급 기준": selected.get("product_supplier_scope_mode"),
+        "적용 조건별 선택 수": {k: len(v) for k, v in selected.items() if isinstance(v, list) and v
+                          and k != "manufacturer_test_codes" and (area != "sales" or k != "included_stock_locations")},
+    }
+    title = DASHBOARD_ANALYSIS_AREAS.get(area, "전체 종합 분석")
+    sections, meaning = {}, {}
+    def include(*areas):
+        return not area or area in areas
+
+    if include("sales"):
+        meaning["매출"] = "제약사 집계. 진척률 분모는 월말 예상액이며 목표액은 미제공. 제품별 매출 연결 없음."
+        if sales["trend_counts"]:
+            sections["제약사 매출 추세별 집계"] = {
+                "제약사 수": sales["trend_counts"], "매출액(원)": sales["trend_amounts"],
+                "매출액 비중(%)": sales["trend_shares"]}
+        chart = [[r["period"], r["kind"], r["value"], r["partial_period"]] for r in sales["chart_rows"]]
+        if not area:
+            sections["월별 매출 [기간,구분,원,부분월]"] = chart
+    for label, source, areas in (("매출", sales, ("sales",)), ("재고", inv, ("risk", "inbound"))):
+        if include(*areas):
+            sections[label] = {
+                f"{m['grain']} 기준 {m['label']}({m['unit']})": {
+                    "값": m["value"], "산식": m["aggregation"], "시점": m["time_basis"]}
+                for m in source["metrics"].values()
+            }
+    if area == "sales":
+        frame = pd.DataFrame(chart, columns=["월", "실적·예상 구분", "금액(원)", "부분월 여부"])
+        detail = "월별 매출 차트"
+        meaning["행 단위"] = "월 × 차트 계열(실적·예상은 합산 대상 아님)"
+    else:
+        frame = _build_integrated_inventory_detail_frame(inv)
+        products = set(frame["제품코드"]) if total else set()
+        if len(frame) != total or any(row["제품코드"] not in products for row in inv["risk_detail_rows"]):
+            raise PermissionError
+        detail = "관리 품목 전체"
+        if filters is not None:
+            if not filters or not total:
+                raise PermissionError
+            frame = _filter_integrated_inventory_detail_rows(frame, **filters)
+            detail = "제출한 상세 조건(예상수요 없음 제외)"
+            conditions["상세 조건"] = {k: "적용" if k in ("search_text", "vendor_key") else v
+                                   for k, v in filters.items() if v and v != "전체"}
+        conditions["재고 상세"] = detail
+        meaning["행 단위"] = "제품별 재고 상세"
+        if area != "grades":
+            conditions["재고"] = selected.get("stock_mode")
+            meaning["재고"] = "선택 위치 기준. 재고상태와 위험보정 판정은 별도 기준."
+        if include("grades", "detail"):
+            meaning["등급"] = ("회사 표준 재고범위. 출고빈도는 출고 발생 기준으로 단가·손익·기여와 별개. "
+                             "빈도 F: 최근 3개월 이내 신제품, X: 최근 3개월 정상 출고 없음.")
+        # Shared product key, but never expose a different area's measures or vendor identity.
+        groups = {
+            "stock": ("재고상태", "월간 소진상태", "평가월 예상수요", "당월현재출고수량", "당월기준예상출고수량",
+                      "월예상 달성률", "월잔여예상수요", "재고보유영업일"),
+            "grades": ("출고빈도등급", "품목손익등급", "품목기여등급", "3개월 출고발생수"),
+            "risk": ("수요급증여부", "수요급증상위분류", "수요급증세부분류", "당월현재출고수량", "당월기준예상출고수량"),
+            "inbound": ("입고예정 포함 재고상태", "입고예정수량", "입고예정 반영 가용재고",
+                        "입고 자료상태", "최근 정상 입고일", "입고 경과일"),
+        }
+        fields = {"제품코드", "제품명"}
+        for group, columns in groups.items():
+            if include(group, "detail"):
+                fields.update(columns)
+        if area != "grades":
+            fields.update(("현재재고수량", "현재재고금액", "재고평가단가"))
+        if include("risk", "inbound", "detail"):
+            fields.update(("위험 품목 여부", "위험 유형", "위험보정잔여예상수요", "위험보정재고준비율",
+                           "위험보정부족예상수량", "위험보정부족예상금액"))
+        frame = frame[[c for c in frame if c in fields]]
+        if include("stock", "inbound"):
+            sections["재고 상태(품목 수)"] = {k: summary[k] for k in (
+                "total_product_count", "expected_demand_product_count", "status_counts", "pending_available",
+                "pending_status_counts", "pending_changed_product_count") if k in summary}
+        if include("stock"):
+            sections["월간 소진"] = {k: depletion[k] for k in (
+                "status_counts", "evaluation_status", "elapsed_business_days", "business_days_total") if k in depletion}
+        if include("grades"):
+            sections["등급(품목 수)"] = {k: summary[k] for k in (
+                "frequency_counts", "profit_grade_counts", "contribution_grade_counts", "snapshot_status") if k in summary}
+            matrix = _valid_profit_contribution_grade_matrix(summary)
+            if matrix is not None:
+                sections["손익별 기여등급(품목 수, 등급자료 부족 제외)"] = matrix
+        if include("risk"):
+            sections["수요급증"] = {k: v for k, v in inv["stock_demand_surge_summary"].items() if k.endswith("품목수")}
+        if include("risk", "inbound"):
+            sections["위험보정 기준(재고상태와 별도, 금액 원)"] = [
+                {k: r[k] for k in ("재고위험상태", "품목수", "부족예상금액", "과잉후보금액", "현재재고금액")}
+                for r in inv["stock_risk_summary"]]
+            sections["부족위험 상세 행수"] = {k: v for k, v in inv["risk_detail_summary"].items()
+                                       if k in ("source_rows", "emergency_rows", "warning_rows", "zero_amount_rows")}
+        if include("inbound"):
+            sections["입고 이력(예정과 구분)"] = {k: v for k, v in inv["inbound_summary"].items()
+                                      if k in ("cycle_days", "vendor_days", "delayed_products", "insufficient_products")}
+            sections["주요매입처 부족(금액 원)"] = {k: v for k, v in inv["vendor_stock_risk_summary"].items()
+                                       if k in ("basis_days", "vendor_count", "assigned_rows", "unassigned_rows",
+                                                "assigned_adjusted_shortage_amount", "unassigned_adjusted_shortage_amount")}
+        if area == "detail":
+            sections["선택 상세 행수"] = len(frame)
+        if not area:
+            meaning["비교 기준"] = facts["comparison_rules"]
+    profile = build_sims_analysis_profile(action, columns=list(frame))
+    profile["screen_purpose"] = title
+    scope_label = "전체 집계 · " if area != "detail" else ""
+    if area not in ("sales", "detail"):
+        scope_label += f"관리 {total:,}품목 · "
+    label = "선택 상세" if area == "detail" else "전체 조회 집계(상세 필터와 별개)"
+    return frame, dict(profile=profile, title=f"{proof['title']} · {title}", conditions=conditions, parent=None,
+                       sections=sections, section_label=label, scope=f"{title} · {scope_label}{detail}",
+                       meaning=meaning), check
 
 
 def build_dashboard_lite_result_payload(
@@ -6158,6 +6379,19 @@ def build_dashboard_lite_result_payload(
             "source_call_count": int(facts.get("source_call_count") or 0),
         },
     }
+    # Bind once at creation, after the compact history projection has been made.
+    if guard_receipt["identity_required"]:
+        from app.services.erp_table_query_service import query_scope
+        from app.services.ssai_permission_policy import get_required_permission
+        try:
+            permission = get_required_permission(category="분석/KPI", action=action)
+            scope = query_scope(permission, fresh=False)
+            if scope["user_id"] == resolved_user_id and str(scope["company_id"]) == resolved_company_id:
+                result_cache["_analysis_binding"] = dict(
+                    scope=scope, permission=permission, action=action, title=payload["title"],
+                    cache_id=id(result_cache), event=event_id, digest=_analysis_source_digest(result_cache))
+        except (PermissionError, KeyError, TypeError, ValueError):
+            log.info("[analysis.attachment] stage=bind reason=dashboard_scope_or_facts")
     return payload, result_cache
 
 

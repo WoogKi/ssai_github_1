@@ -8,7 +8,8 @@
 
 ## 현재 공식 문서
 
-- **최신 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제5판 (2026-12-21)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261221_v5.md) (63차 공통 분석 검증 및 9단계 진행 상태, §8.11)
+- **최신 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제6판 (2026-12-22)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261222_v6.md) (73차 후속: 1·2호기 공통 LLM 분석의 환경별 분기 제거. 개발·운영은 소스 배포 시점으로 구분하며 2호기 배포는 대기 중)
+- **이전 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제5판 (2026-12-21)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261221_v5.md) (63차 개발 이력과 69차 첨부 분석 전환 현황, §8.11)
 - **이전 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제4판 (2026-12-21)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261221_v4.md) (60차 공통 분석 합의·9단계 계획, §8.10 참조)
 - **이전 통합 개발계획서**: [SIMS AI 통합 개발·운영 현황 및 향후 실행계획 제3판 (2026-12-20)](00_roadmap/SIMS_AI_MASTER_PROGRESS_AND_ROADMAP_20261220_v3.md) (56차 배포 기준, 이후 일정은 계획)
 - Knowledge 권한: [읽기·관리·회사격리·소스 최신성 계약](02_design/KNOWLEDGE_ACCESS_POLICY_CONTRACT.md)

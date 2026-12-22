@@ -3868,6 +3868,11 @@ def _build_sims_analysis_context_from_df(
         else ("출고빈도등급", "재고상태", "발주거래처명", "발주처명", "매출처명", "매입처명", "거래처명")
     )
     group_col = next((col for col in group_candidates if col in safe_sample_df.columns), "")
+    if not group_col:
+        # Reuse the existing complete-group calculation only for small dimensions.
+        group_col = next((col for col in safe_sample_df.columns
+                          if str(col).endswith(("분류", "등급", "상태", "구분"))
+                          and 1 < base_df[col].nunique(dropna=False) <= 12), "")
     whole_facts = build_whole_table_facts(base_df, action=action, query=query_scope_summary,
                                           group_column=group_col, complete_groups=True)
     if analysis_scope in {"display_only", "partial_source"}:
@@ -4376,6 +4381,182 @@ def _select_sims_analysis_ctx_for_table(
             return dict(ctx), "rebuilt"
 
     return None, "missing"
+
+
+def _analysis_frame_version(frame):
+    # A stash key alone cannot detect replacement or an in-place change.
+    digest = hashlib.sha256(str(tuple(frame.dtypes)).encode())
+    # Bind ordered labels as well as values.
+    index = frame.index
+    dtypes = tuple(index.dtypes) if isinstance(index, pd.MultiIndex) else (index.dtype,)
+    digest.update(repr((type(index), tuple(index.names), dtypes)).encode())
+    # pandas may hash mixed object labels such as 1 and "1" identically.
+    labels = index.map(repr) if index.inferred_type.startswith("mixed") else index
+    digest.update(pd.util.hash_pandas_object(labels, index=False).values.tobytes())
+    for col in frame:
+        digest.update(pd.util.hash_pandas_object(frame[col], index=False).values.tobytes())
+    return digest.hexdigest()
+
+
+def _analysis_meaning(meta, profile, columns):
+    """Describe the selected result, not the original grain of a derived table."""
+    if meta.get("current_table_followup"):
+        return {"행 단위": "현재표 처리 결과", "구분": sanitize_llm_text(meta.get("result_grain") or "")}
+    summary = str(meta.get("summary_type") or "")
+    grain = {
+        "product_summary": "품목별", "product_forecast": "품목별", "product_stock_shortage": "품목별",
+        "supplier_stock_shortage": "매입처별 배정", "salesperson_forecast": "영업사원별",
+        "customer_forecast": "매출처별", "region_forecast": "지역별",
+    }.get(summary)
+    if meta.get("balance_facts"):
+        grain = meta.get("balance_dimension") or "거래처별"
+    elif profile["profile_id"] == "order_inbound_comparison":
+        from app.services.order_inbound_comparison import KEY
+        grain = "원천별 상세(집계구분 참조)" if "원천" in columns else " × ".join((KEY[0], KEY[3], KEY[5]))
+    elif profile["profile_id"] == "master":
+        grain = "마스터 등록 행"
+    meaning = {"행 단위": grain} if grain else {}
+    if meta.get("analysis_type") == "goods_master" and "삭제/사용여부" in columns:
+        meaning["삭제/사용여부"] = "제품 목록에는 E도 포함. 사용중 필터는 별도 사용구분 0 기준."
+    if summary == "supplier_stock_shortage":
+        meaning.update({k: int(meta[k]) for k in ("product_count", "supplier_count")
+                        if isinstance(meta.get(k), int)})
+    if summary.endswith("_forecast"):
+        meaning["진척률"] = "해당 월 현재매출 / 예상매출 (%)"
+    roles = meta.get("analysis_roles") or {}
+    for key, label in (("date", "업무일"), ("amount", "금액"), ("category", "구분")):
+        if isinstance(roles.get(key), str) and roles[key] in columns:
+            meaning[label] = roles[key]
+    if meta.get("balance_facts"):
+        meaning["잔고"] = "이월과 기말은 시점 금액, 입출금과 매출·매입은 기간 금액(원)"
+    for key in ("evaluation_month", "date_from", "date_to", "month_from", "month_to", "policy_date"):
+        if meta.get(key):
+            meaning[key] = sanitize_llm_text(meta[key])
+    return meaning
+
+
+def _bind_analysis_source(payload):
+    """Bind fresh delivery only. A history render cannot grant a new owner."""
+    from app.services import erp_table_query_service as query
+    from app.services.ssai_permission_policy import ACTION_PERMISSION_MAP, get_required_permission
+    from app.sims.nlq.action_inventory import implemented_actions
+    from app.sims.meta.erp_table_feature_registry import get_action_spec
+
+    state = st.session_state
+    meta, action = payload["meta"], payload["action"]
+    key = meta["table_key"]
+    def rejected(reason):
+        log.info("[analysis.attachment] stage=bind reason=%s", reason)
+
+    proof = state.get("__sims_export_table_provenance_by_key", {}).get(key)
+    if not proof or not _result_analysis_enabled(action):
+        return rejected("missing_proof_or_disabled")
+    registered = get_action_spec(action)
+    permission = (registered[0].required_permission if registered else
+                  ACTION_PERMISSION_MAP.get(action.replace("사용자 목록", "사용자목록")))
+    if not permission:
+        # Some registered NLQ actions share a panel category but have no standalone menu.
+        spec = next((s for s in implemented_actions() if s.canonical_action == action), None)
+        if spec:
+            permission = get_required_permission(category=spec.panel_category, action=action)
+    if not permission:
+        return rejected("unmapped_action")
+    scope_key = (registered[0].result_scope_key if registered else "") or "query_scope"
+    scope = meta.get(scope_key)
+    if (query.scoped_action(action) or scope_key != "query_scope") and not scope:
+        return rejected("missing_scope")
+    if query.scoped_action(action) and (not proof.get("full_source_verified")
+                                        or proof.get("source_room_id") != state.get("current_room")):
+        return rejected("unverified_source_or_room")
+    scope = query.query_scope(permission, expected=scope, fresh=False)
+    frame = state["sims_export_tables"][key]
+    parent = proof.get("source_table_key")
+    if (not payload.get("id") or proof["event_id"] != payload["id"] or proof["action"] != action
+            or (proof["user_id"], proof["company_id"], proof["room_id"]) !=
+               (scope["user_id"], str(scope["company_id"]), state.get("current_room"))
+            or bool(meta.get("current_table_followup")) != bool(parent) or key == parent):
+        return rejected("event_or_owner_mismatch")
+    if (_expected_analysis_row_count(meta, 0) != len(frame)
+            or int(meta.get("db_total_count") or 0) > len(frame)
+            or any(meta.get(k) for k in ("fetch_limited", "limit_hit", "source_limit_hit",
+                                         "full_source_limit_hit", "download_source_status"))
+            or meta.get("full_source_ready") is False or meta.get("full_source_verified") is False
+            or meta.get("full_source_truncated") not in (None, False, "false", "False")
+            or (meta.get("full_source_bounded") and meta.get("full_source_truncated") is None)):
+        return rejected("incomplete_source")
+    profile = build_sims_analysis_profile(action, meta=meta, columns=list(frame))
+    if not parent and (meta.get("balance_facts") or meta.get("summary_type")):
+        profile["screen_purpose"] = sanitize_llm_text(action)
+    proof["attachment_analysis"] = dict(
+        meaning=_analysis_meaning(meta, profile, frame.columns),
+        permission=permission, scope=dict(scope), frame_id=id(frame), version=_analysis_frame_version(frame),
+        title=sanitize_llm_text(payload.get("title") or action), profile=profile,
+        conditions=build_query_scope_summary(params=payload.get("params"), meta=meta, profile=profile),
+        parent=parent, rows=len(frame), action=action, message=payload["id"], room=proof["room_id"],
+    )
+
+
+def _selected_analysis_source(room, key, action, message_id):
+    """Return the clicked result and a guard for every model boundary, without a fetch path."""
+    from app.services import erp_table_query_service as query
+    from app.services.chat_company_scope_policy import room_matches_company
+    state = st.session_state
+    if key.startswith("dashboard:"):
+        from app.sims.views.dashboard_lite import dashboard_analysis_source, DASHBOARD_ANALYSIS_AREAS
+        cache = state.get("__dashboard_lite_result") or {}
+        room_id = state.get("current_room")
+        event_key, separator, area = key[len("dashboard:"):].partition(":")
+        def check_room():
+            if not (_result_analysis_enabled(action)
+                    and message_id and event_key == message_id
+                    and (not separator or area in DASHBOARD_ANALYSIS_AREAS)
+                    and room_id and room_id == state.get("current_room")
+                    and room is _get_current_room_from_session()
+                    and room_matches_company(room, cache.get("company_id"))):
+                raise PermissionError
+        check_room()
+        frame, bound, check_cache = dashboard_analysis_source(cache, room_id, message_id, action, area=area)
+        def check_dashboard():
+            check_room()
+            check_cache()
+        return frame, bound, check_dashboard
+    proof = state.get("__sims_export_table_provenance_by_key", {}).get(key) or {}
+    recorded = proof.get("attachment_analysis")
+    if not recorded:
+        log.info("[analysis.attachment] stage=select reason=missing_binding")
+        raise PermissionError
+    bound = dict(recorded)
+    scope = dict(bound["scope"])
+    meta = dict(table_key=key, row_count_total=bound["rows"], current_table_followup=bool(bound["parent"]))
+
+    def check():
+        if not (_result_analysis_enabled(action)
+                and room is _get_current_room_from_session() and room_matches_company(room, scope["company_id"])
+                and state.get("current_room") == proof["room_id"] == bound["room"]
+                and proof["user_id"] == scope["user_id"] and proof["company_id"] == str(scope["company_id"])
+                and message_id and proof["event_id"] == message_id == bound["message"]
+                and action == proof["action"] == bound["action"] and proof["table_key"] == key
+                and proof.get("source_table_key") == bound["parent"]
+                and state.get("__sims_export_table_provenance_by_key", {}).get(key) is proof
+                and proof.get("attachment_analysis") == bound
+                and (not query.scoped_action(action) or
+                     (proof.get("query_scope") == scope and proof.get("full_source_verified") is True
+                      and proof.get("source_room_id") == bound["room"]))):
+            log.info("[analysis.attachment] stage=select reason=scope_or_message_mismatch")
+            raise PermissionError
+        query.query_scope(bound["permission"], expected=scope)
+        source = _resolve_payload_full_download_source({"action": action}, meta)
+        frame = source["df"]
+        if not (source["provenance_status"] == "verified" and source["source_status"] == "full"
+                and source["source_table_key"] == key and id(frame) == bound["frame_id"]
+                and frame is state.get("sims_export_tables", {}).get(key) and frame.columns.is_unique
+                and list(frame) == proof["columns"] and len(frame) == bound["rows"] == proof["rows"]
+                and _analysis_frame_version(frame) == bound["version"]):
+            log.info("[analysis.attachment] stage=select reason=source_changed_or_incomplete")
+            raise PermissionError
+        return frame
+
+    return check(), bound, check
 
 
 def _result_analysis_enabled(action):
@@ -6009,6 +6190,7 @@ def _render_sims_llm_analysis_fragment(
     clicked_message_id: str = "",
     analysis_ctx: Optional[Dict[str, Any]] = None,
     context_source: str = "",
+    button_label: str = "LLM 분석",
 ) -> None:
     """
     LLM 분석 버튼 전용 fragment.
@@ -6021,7 +6203,7 @@ def _render_sims_llm_analysis_fragment(
     runner = st.session_state.get("__sims_llm_analysis_runner")
 
     if st.button(
-        "LLM 분석",
+        button_label,
         key=f"sims_llm_analysis_fragment_btn_{key_suffix}",
         width="stretch",
     ):
@@ -8344,6 +8526,7 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
                     )
                     if expected_rows_for_followup > display_rows_for_followup and not full_source_ready:
                         item_for_export = {
+                            "id": payload.get("id"),
                             "action": action_for_export,
                             "title": payload.get("title"),
                             "params": payload.get("params") or meta.get("params") or {},
@@ -8622,7 +8805,12 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
         # R is the sole visible/exportable card. S owns the next Current Table operation.
         for store_name in ("sims_export_tables", "__sims_export_tables_by_key"):
             ss.setdefault(store_name, {})[source_key] = source_frame
-        _stash_sims_export_provenance(source_key, source_frame, detail_source, source_meta)
+        # For an unprojected query the router passes the same object as both R and S.
+        # Only the normalized card has the generated chat event ID.
+        source_item = detail_source
+        if detail_source is result and source_key == meta.get("table_key") and not detail_source.get("id"):
+            source_item = dict(detail_source, id=payload.get("id"))
+        _stash_sims_export_provenance(source_key, source_frame, source_item, source_meta)
         provenance = ss["__sims_export_table_provenance_by_key"][source_key]
         provenance["revision_params"] = dict(detail_source["params"])
         if payload["meta"].get("source_aggregate") or payload["meta"].get("turnover_params"):
@@ -8640,6 +8828,12 @@ def wssz(result: Any, action: Optional[str] = None, *, detail_source=None,
                 and meta.get("table_key") and isinstance(result, dict) and "_comparison_input" in result):
             ss["__sims_comparison_input"] = (meta["table_key"], meta["query_scope"],
                                              ss.get("current_room"), result["_comparison_input"])
+    if payload.get("type") == "table" and isinstance(result, dict):
+        try:
+            if (result.get("action") or (result.get("meta") or {}).get("action") or action) == action_name:
+                _bind_analysis_source(payload)
+        except Exception as exc:
+            log.warning("[analysis.attachment] source unavailable error_type=%s", type(exc).__name__)
     ss.setdefault("__chat_inbox", [])
     ss["__chat_inbox"].append(payload)
     drain_inbox_to_chat()
@@ -10682,9 +10876,14 @@ def _render_chat_item_body(item: Dict[str, Any], *, order_fragment=False) -> Non
         if role not in ("assistant", "user"):
             role = "assistant"
         with st.chat_message(role):
-            from app.sims.views.dashboard_lite import render_dashboard_lite_chat_item
+            from app.sims.views.dashboard_lite import render_dashboard_lite_chat_item, _dashboard_analysis_button
 
-            render_dashboard_lite_chat_item(render_cache, render_mode=render_mode)
+            event = meta.get("dashboard_event_id")
+            if not event or event != item.get("id") or event != render_cache.get("dashboard_event_id"):
+                # Legacy fingerprint matches may render but cannot authorize analysis.
+                render_cache = {k: v for k, v in render_cache.items() if k != "_analysis_binding"}
+            if render_dashboard_lite_chat_item(render_cache, render_mode=render_mode):
+                _dashboard_analysis_button(render_cache, render_mode, "")
         return
 
     if not order_fragment and not _should_render_sims_message_once(item, meta, data):
